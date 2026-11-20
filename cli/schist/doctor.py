@@ -1774,8 +1774,18 @@ def check_hub_vault_yaml(hub_path: Optional[str]) -> CheckResult:
             f"vault.yaml at HEAD does not parse, so the hook refuses every push: "
             f"{type(e).__name__}: {e}. Fix: rewrite it on the hub (docs/hub-spoke-setup.md, "
             "Troubleshooting, \"REJECTED: failed to load vault.yaml\").")
-    head = subprocess.run(["git", "--git-dir", str(hub), "symbolic-ref", "-q", "HEAD"],
-                          capture_output=True, timeout=10)
+    try:
+        head = subprocess.run(["git", "--git-dir", str(hub), "symbolic-ref", "-q", "HEAD"],
+                              capture_output=True, timeout=10)
+    except (subprocess.SubprocessError, OSError) as e:
+        # vault.yaml was read and parsed above, so a git that stalls or
+        # vanishes now leaves the HEAD question open rather than answering it.
+        return CheckResult(
+            "WARN", label,
+            f"vault.yaml at HEAD reads and parses as the hook reads it, but the detached-HEAD "
+            f"check could not run ({type(e).__name__}). Fix: run "
+            f"`git --git-dir {shlex.quote(str(hub_path))} symbolic-ref HEAD` by hand; a detached HEAD makes "
+            "the hook refuse every ref update from an identity without '*' write.")
     if head.returncode != 0:
         return CheckResult(
             "WARN", label,

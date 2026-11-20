@@ -2947,6 +2947,49 @@ class TestCheckHubVaultYaml:
         from schist.doctor import check_hub_vault_yaml
         assert check_hub_vault_yaml(str(hub)).status == "PASS"
 
+    def test_a_git_that_stalls_on_the_head_check_warns_instead_of_crashing(self, hub, monkeypatch):
+        """vault.yaml reads and parses, then the detached-HEAD probe times out.
+        The doctor run must degrade to a WARN, not raise (#883). The read
+        itself calls `symbolic-ref` too, so only the later call stalls."""
+        import subprocess
+        from schist.doctor import check_hub_vault_yaml
+        real_run = subprocess.run
+        seen = []
+
+        def run(cmd, *a, **kw):
+            if "symbolic-ref" in cmd:
+                seen.append(cmd)
+                if len(seen) > 1:
+                    raise subprocess.TimeoutExpired(cmd=cmd, timeout=10)
+            return real_run(cmd, *a, **kw)
+
+        monkeypatch.setattr(subprocess, "run", run)
+        r = check_hub_vault_yaml(str(hub))
+        assert len(seen) == 2, "the stall must hit the probe after the read"
+        assert r.status == "WARN", r.message
+        assert "detached-HEAD" in r.message and "TimeoutExpired" in r.message
+        assert "symbolic-ref HEAD" in r.message
+
+    def test_the_stalled_probe_fix_command_quotes_a_path_with_spaces(self, hub, tmp_path, monkeypatch):
+        import subprocess
+        from schist.doctor import check_hub_vault_yaml
+        spaced = tmp_path / "my hub"
+        spaced.symlink_to(hub)
+        real_run = subprocess.run
+        seen = []
+
+        def run(cmd, *a, **kw):
+            if "symbolic-ref" in cmd:
+                seen.append(cmd)
+                if len(seen) > 1:
+                    raise subprocess.TimeoutExpired(cmd=cmd, timeout=10)
+            return real_run(cmd, *a, **kw)
+
+        monkeypatch.setattr(subprocess, "run", run)
+        r = check_hub_vault_yaml(str(spaced))
+        assert r.status == "WARN", r.message
+        assert f"--git-dir '{spaced}' symbolic-ref HEAD" in r.message
+
     def test_a_vault_yaml_that_is_not_utf8_fails(self, hub):
         from schist.doctor import check_hub_vault_yaml
         self._commit_vault_yaml(hub, b"name: v\n# caf\xe9\n")
