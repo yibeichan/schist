@@ -1388,9 +1388,12 @@ def check_hub_acl_drift(hub_path: Optional[str]) -> CheckResult:
         from schist.acl import _scope_matches, parse_vault_data
         text = _hub_file_text(hub, "vault.yaml")
         acl = parse_vault_data(yaml.safe_load(text))
-        expected_dirs = _hub_expected_dirs(hub)
     except Exception as e:  # noqa: BLE001 — surface as SKIP so doctor never crashes
         return CheckResult("SKIP", label, f"could not read/parse hub vault.yaml: {e}")
+    try:
+        expected_dirs = _hub_expected_dirs(hub)
+    except Exception as e:  # noqa: BLE001 — surface as SKIP so doctor never crashes
+        return CheckResult("SKIP", label, f"could not read/parse hub schist.yaml: {e}")
 
     names = sorted(acl.access.keys())
 

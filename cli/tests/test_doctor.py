@@ -4415,6 +4415,26 @@ class TestHubFilesThatAreNotUtf8:
         assert r.status == "SKIP"
         assert "vault.yaml on the hub is not valid UTF-8" in r.message
 
+    def test_acl_drift_check_blames_schist_yaml_when_it_is_the_bad_file(self, tmp_path):
+        """vault.yaml is fine here; the SKIP must not send the operator to it (#743)."""
+        from schist.doctor import check_hub_acl_drift
+        work = tmp_path / "hub-work"
+        subprocess.run(["git", "init", "-q", "-b", "main", str(work)], check=True)
+        (work / "vault.yaml").write_text(
+            "name: v\nvault_version: 1\nscope_convention: flat\n"
+            "participants:\n  - {name: a, type: agent}\n"
+            "access:\n  a: {read: ['*'], write: ['*']}\n")
+        (work / "schist.yaml").write_bytes(b"directories: caf\xe9\n")
+        for args in (["config", "user.email", "t@example.com"], ["config", "user.name", "t"],
+                     ["add", "vault.yaml", "schist.yaml"], ["commit", "-qm", "seed"]):
+            subprocess.run(["git", *args], cwd=work, check=True)
+        hub = tmp_path / "hub.git"
+        subprocess.run(["git", "clone", "-q", "--bare", str(work), str(hub)], check=True)
+        r = check_hub_acl_drift(str(hub))
+        assert r.status == "SKIP"
+        assert "schist.yaml on the hub is not valid UTF-8" in r.message
+        assert "hub vault.yaml" not in r.message
+
     def test_hub_acl_loader_names_the_file(self, tmp_path):
         from schist.doctor import _load_hub_acl
         hub = _hub_with_bytes(tmp_path, "vault.yaml", b"name: caf\xe9\n")
