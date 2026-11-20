@@ -3488,6 +3488,12 @@ _REQUIRED_DOCS_RE = re.compile(
     r"REQUIRED_DOCS_COLUMNS(?::[^=]*)?\s*=\s*new\s+Set\(\s*\[(.*?)\]\s*\)",
     re.DOTALL,
 )
+# Same shape for the `concepts` table (#494). The source form carries a
+# type annotation, which the optional colon arm tolerates.
+_REQUIRED_CONCEPTS_RE = re.compile(
+    r"REQUIRED_CONCEPTS_COLUMNS(?::[^=]*)?\s*=\s*new\s+Set\(\s*\[(.*?)\]\s*\)",
+    re.DOTALL,
+)
 _DOC_COL_STRING_RE = re.compile(r"""['"]([a-zA-Z_][a-zA-Z0-9_]*)['"]""")
 
 # Tool definitions in the compiled tool-registry.js are object literals whose
@@ -3813,6 +3819,22 @@ def _extract_mcp_required_columns(dist_dir: Path) -> Optional[set[str]]:
     return set(_DOC_COL_STRING_RE.findall(m.group(1)))
 
 
+def _extract_mcp_required_concepts_columns(dist_dir: Path) -> Optional[set[str]]:
+    """Read REQUIRED_CONCEPTS_COLUMNS from the MCP server's compiled
+    sqlite-reader.js. Returns None when the constant is not declared: dists
+    built before #494 cover only the `docs` table.
+    """
+    reader = dist_dir / "sqlite-reader.js"
+    try:
+        text = reader.read_text()
+    except (OSError, UnicodeDecodeError):
+        return None
+    m = _REQUIRED_CONCEPTS_RE.search(text)
+    if not m:
+        return None
+    return set(_DOC_COL_STRING_RE.findall(m.group(1)))
+
+
 def _extract_mcp_tool_names(dist_dir: Path) -> Optional[set[str]]:
     """Read the live tool names from the MCP server's compiled
     tool-registry.js. Returns None when the file can't be read or no tool
@@ -3876,6 +3898,15 @@ def _canonical_docs_columns() -> Optional[set[str]]:
     failure (missing schema.sql, malformed SQL — both are 'someone broke
     the install', distinct from skew).
     """
+    return _canonical_table_columns("docs")
+
+
+def _canonical_concepts_columns() -> Optional[set[str]]:
+    """Return the `concepts` table column set defined by the bundled schema.sql."""
+    return _canonical_table_columns("concepts")
+
+
+def _canonical_table_columns(table: str) -> Optional[set[str]]:
     schema_path = Path(__file__).parent / "schema.sql"
     if not schema_path.exists():
         return None
@@ -3883,7 +3914,7 @@ def _canonical_docs_columns() -> Optional[set[str]]:
         conn = sqlite3.connect(":memory:")
         try:
             conn.executescript(schema_path.read_text())
-            cols = {row[1] for row in conn.execute("PRAGMA table_info(docs)").fetchall()}
+            cols = {row[1] for row in conn.execute(f"PRAGMA table_info({table})").fetchall()}
         finally:
             conn.close()
     except sqlite3.Error:
@@ -4170,9 +4201,10 @@ def check_mcp_schema_alignment(vault_path: Optional[str]) -> CheckResult:
     misleading 'schist-ingest is older than this MCP server' error from
     ensureSchemaCurrent.
 
-    Specifically catches the case where MCP's REQUIRED_DOCS_COLUMNS lists
-    columns the current `schema.sql` does not define — i.e. the MCP dist
-    was compiled against an older schema that has since dropped columns.
+    Specifically catches the case where MCP's REQUIRED_DOCS_COLUMNS (or
+    REQUIRED_CONCEPTS_COLUMNS) lists columns the current `schema.sql` does
+    not define — i.e. the MCP dist was compiled against an older schema that
+    has since dropped columns.
     The reverse case (canonical schema has columns MCP doesn't list) is
     intentional — MCP only declares the columns it reads, not the full
     table — so we don't flag it.
@@ -4199,14 +4231,29 @@ def check_mcp_schema_alignment(vault_path: Optional[str]) -> CheckResult:
             "Reinstall schist: `uv tool install --reinstall --force <path-to-schist/cli>`.",
         )
 
-    retired = mcp_required - canonical
+    retired = sorted(mcp_required - canonical)
+    in_sync = f"{len(mcp_required)} required docs columns"
+
+    # The `concepts` table (#494). Dists built before it was declared have no
+    # constant to read; they are checked on `docs` alone, as before.
+    concepts_required = _extract_mcp_required_concepts_columns(dist_dir)
+    if concepts_required is not None:
+        canonical_concepts = _canonical_concepts_columns()
+        if canonical_concepts is None:
+            return CheckResult(
+                "FAIL", "MCP schema alignment",
+                "could not read canonical schema.sql",
+                "Reinstall schist: `uv tool install --reinstall --force <path-to-schist/cli>`.",
+            )
+        retired += [f"concepts.{c}" for c in sorted(concepts_required - canonical_concepts)]
+        in_sync += f", {len(concepts_required)} required concepts columns"
+
     if not retired:
-        return CheckResult("PASS", "MCP schema alignment",
-                           f"in sync ({len(mcp_required)} required docs columns)")
+        return CheckResult("PASS", "MCP schema alignment", f"in sync ({in_sync})")
 
     return CheckResult(
         "WARN", "MCP schema alignment",
-        f"MCP expects retired columns: {', '.join(sorted(retired))}",
+        f"MCP expects retired columns: {', '.join(retired)}",
         fix=(
             "Rebuild the MCP server dist to align with the installed schist-ingest: "
             f"`cd <schist>/mcp-server && npm run build`, then restart Claude Code / "

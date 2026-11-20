@@ -2047,15 +2047,51 @@ class TestCheckMcpSchemaAlignment:
     (mcp-server/src/sqlite-reader.ts:140-146).
     """
 
-    def _write_dist_with_columns(self, dist_dir: Path, cols: list[str]) -> None:
+    def _write_dist_with_columns(self, dist_dir: Path, cols: list[str],
+                                 concepts_cols: list[str] | None = None) -> None:
         """Stub a `sqlite-reader.js` containing a REQUIRED_DOCS_COLUMNS
-        Set literal matching the regex in doctor.py."""
+        Set literal matching the regex in doctor.py, plus a
+        REQUIRED_CONCEPTS_COLUMNS one when `concepts_cols` is given."""
         dist_dir.mkdir(parents=True, exist_ok=True)
         (dist_dir / "index.js").write_text("// stub\n")
         col_strs = ", ".join(f'"{c}"' for c in cols)
-        (dist_dir / "sqlite-reader.js").write_text(
-            f"const REQUIRED_DOCS_COLUMNS = new Set([\n  {col_strs},\n]);\n"
-        )
+        text = f"const REQUIRED_DOCS_COLUMNS = new Set([\n  {col_strs},\n]);\n"
+        if concepts_cols is not None:
+            cc = ", ".join(f'"{c}"' for c in concepts_cols)
+            text += f"export const REQUIRED_CONCEPTS_COLUMNS = new Set([\n  {cc},\n]);\n"
+        (dist_dir / "sqlite-reader.js").write_text(text)
+
+    def _run(self, tmp_path, monkeypatch, docs_cols, concepts_cols):
+        dist_dir = tmp_path / "mcp" / "dist"
+        self._write_dist_with_columns(dist_dir, docs_cols, concepts_cols)
+        self._write_claude_json(tmp_path, dist_dir)
+        monkeypatch.setattr("pathlib.Path.home", lambda: tmp_path)
+        return check_mcp_schema_alignment(None)
+
+    def test_warn_when_mcp_expects_a_concepts_column_the_schema_lacks(self, tmp_path, monkeypatch):
+        """#494: the same skew on the `concepts` table, which the docs-only
+        check passed."""
+        from schist.doctor import _canonical_concepts_columns, _canonical_docs_columns
+        concepts = _canonical_concepts_columns()
+        assert concepts is not None and {"slug", "title"} <= concepts
+        r = self._run(tmp_path, monkeypatch, sorted(_canonical_docs_columns()),
+                      sorted(concepts | {"summary"}))
+        assert r.status == "WARN", r.message
+        assert "concepts.summary" in r.message
+        assert r.fix is not None and "npm run build" in r.fix
+
+    def test_pass_when_concepts_columns_are_in_the_schema(self, tmp_path, monkeypatch):
+        from schist.doctor import _canonical_docs_columns
+        r = self._run(tmp_path, monkeypatch, sorted(_canonical_docs_columns()),
+                      ["slug", "title", "description", "tags"])
+        assert r.status == "PASS", r.message
+        assert "4 required concepts columns" in r.message
+
+    def test_a_dist_without_the_concepts_constant_is_checked_on_docs_alone(self, tmp_path, monkeypatch):
+        from schist.doctor import _canonical_docs_columns
+        r = self._run(tmp_path, monkeypatch, sorted(_canonical_docs_columns()), None)
+        assert r.status == "PASS", r.message
+        assert "concepts" not in r.message
 
     def _write_claude_json(self, tmp_path: Path, dist_dir: Path) -> None:
         (tmp_path / ".claude.json").write_text(json.dumps({
