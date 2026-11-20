@@ -5696,6 +5696,45 @@ class TestCheckMcpConnectionsRule:
         assert r.status == "WARN", r.message
         assert "rule v1" in r.message
 
+    @pytest.mark.parametrize("option", ["--import", "--env_file", "--cpu_prof_dir", "--cpu-prof_dir"])
+    def test_node_long_options_with_underscores_are_read_as_dashes(self, tmp_path, monkeypatch, option):
+        """node reads _ and - alike in long option names, so --cpu_prof_dir
+        takes the next argument as its value just as --cpu-prof-dir does."""
+        from schist.ingest import CONNECTIONS_RULE_VERSION
+        from schist.doctor import check_mcp_connections_rule
+
+        (tmp_path / "good").mkdir()
+        (tmp_path / "old").mkdir()
+        good = self._dist(tmp_path / "good", CONNECTIONS_RULE_VERSION)
+        (good / "x.js").write_text("")
+        bad = self._dist(tmp_path / "old", 1)
+        self._config(tmp_path, monkeypatch, {
+            "command": "node", "args": [option, str(good / "x.js"), str(bad / "index.js")],
+        })
+        r = check_mcp_connections_rule(None)
+        assert r.status == "WARN", r.message
+        assert "rule v1" in r.message
+
+    def test_node_eval_with_underscore_spelling_has_no_script(self):
+        from schist.doctor import _node_script
+
+        assert _node_script(["--eval", "1", "/g/dist/index.js"]) is None
+        assert _node_script(["--eval=1", "/g/dist/index.js"]) is None
+
+    def test_options_after_the_script_are_the_scripts_own(self, tmp_path, monkeypatch):
+        """A flag after an extensionless bin (-p 3000, --run x) is an argument
+        of the server, not a node option: it must not hide the server."""
+        from schist.doctor import check_mcp_connections_rule
+
+        dist = self._dist(tmp_path, 1)
+        link = tmp_path / "schist-mcp"
+        link.symlink_to(dist / "index.js")
+        for tail in (["-p", "3000"], ["--eval", "x"], ["--test"], ["--config", "c.js"]):
+            self._config(tmp_path, monkeypatch, {"command": "node", "args": [str(link), *tail]})
+            r = check_mcp_connections_rule(None)
+            assert r.status == "WARN", r.message
+            assert "rule v1" in r.message, (tail, r.message)
+
     def test_unwraps_an_env_wrapper(self, tmp_path, monkeypatch):
         from schist.doctor import check_mcp_connections_rule
 

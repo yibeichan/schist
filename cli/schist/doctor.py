@@ -3087,32 +3087,46 @@ def _package_version(dist_dir: Path) -> Optional[str]:
 
 
 def _node_script(args: list) -> Optional[str]:
-    """The script a node-style runner runs: the first argument ending in a
-    script suffix, else the first argument that is neither an option nor
-    the value of one. None when an option makes node run something other
-    than a file (`-e`, `-p`, `--run`, `--test`, ...), since then no
-    argument is the server."""
+    """The script a node-style runner runs: the first argument that is
+    neither an option nor the value of one. Options are read only up to
+    that argument (what follows is the script's own arguments), except
+    that when it is not an existing file (`bun run x.ts`, `tsx watch
+    x.ts`) the first later argument with a script suffix is taken. Long
+    option names are compared with `_` read as `-`, as node does. None
+    when an option makes node run something other than a file (`-e`,
+    `-p`, `--run`, `--test`, ...), since then no argument is the server."""
     args = [str(a) for a in args]
-    first = None
     skip_value = False
     options_done = False
+    first = None
+    later: list[str] = []
     for a in args:
+        if first is not None:
+            later.append(a)
+            continue
         if skip_value:
             skip_value = False
             continue
         if a == "--":
             options_done = True
             continue
-        if not options_done and a.split("=", 1)[0] in _NODE_NO_SCRIPT_OPTIONS:
-            return None
         if not options_done and a.startswith("-"):
-            skip_value = a in _NODE_VALUE_OPTIONS
+            name, eq, val = a.partition("=")
+            if name.startswith("--"):
+                name = name.replace("_", "-")
+            if name in _NODE_NO_SCRIPT_OPTIONS:
+                return None
+            skip_value = not eq and name in _NODE_VALUE_OPTIONS
             continue
-        if a.endswith(_SCRIPT_SUFFIXES):
-            return a
-        if first is None:
-            first = a
-    return first
+        first = a
+    if first is None:
+        return None
+    try:
+        if Path(first).expanduser().is_file():
+            return first
+    except (OSError, ValueError):
+        return first
+    return next((a for a in later if a.endswith(_SCRIPT_SUFFIXES)), first)
 
 
 def _mcp_server_dist_dir(entry: dict) -> Optional[Path]:
