@@ -3069,9 +3069,7 @@ def _node_script(args: list) -> Optional[str]:
     script suffix, else the first argument that is neither an option nor
     the value of one."""
     args = [str(a) for a in args]
-    for a in args:
-        if not a.startswith("-") and a.endswith(_SCRIPT_SUFFIXES):
-            return a
+    first = None
     skip_value = False
     for a in args:
         if skip_value:
@@ -3080,16 +3078,19 @@ def _node_script(args: list) -> Optional[str]:
         if a.startswith("-"):
             skip_value = a in _NODE_VALUE_OPTIONS
             continue
-        return a
-    return None
+        if a.endswith(_SCRIPT_SUFFIXES):
+            return a
+        if first is None:
+            first = a
+    return first
 
 
 def _mcp_server_dist_dir(entry: dict) -> Optional[Path]:
     """The dist/ directory of the server `entry` starts, or None when it
     cannot be found. Follows symlinks: `node <link>` where the link points
     into dist/, and a bare command (a bin link on PATH, found with
-    shutil.which and resolved). An `env` wrapper is unwrapped. Only an
-    npx-style runner of @schist/mcp-server falls back to the npm global
+    shutil.which and resolved). An `env` wrapper is unwrapped. Only npx
+    running @schist/mcp-server falls back to the npm global
     install (`npm root -g`), and check_mcp_connections_rule handles one
     that pins another version; any other command whose target has no
     markdown-parser.js near it is not found, since the global install may
@@ -3121,7 +3122,10 @@ def _mcp_server_dist_dir(entry: dict) -> Optional[Path]:
         if not packages and len(positional) > 1 and positional[0] in _NODE_RUNNERS:
             # `npx tsx <script>`: the script is the server.
             return dist_of(Path(positional[1]))
-        if not any(_SCHIST_NPM_SPEC.fullmatch(p) for p in packages or positional[:1]):
+        if runner != "npx" or not any(
+            _SCHIST_NPM_SPEC.fullmatch(p) for p in packages or positional[:1]
+        ):
+            # bunx and pnpx run their own cache, not the npm global tree.
             return None
         from .mcp_locate import _npm_global_entry
 

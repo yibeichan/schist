@@ -5641,6 +5641,18 @@ class TestCheckMcpConnectionsRule:
         assert r.status == "WARN", r.message
         assert "rule v1" in r.message
 
+    def test_skips_the_value_of_a_node_preload_with_a_script_suffix(self, tmp_path, monkeypatch):
+        from schist.doctor import check_mcp_connections_rule
+
+        dist = self._dist(tmp_path, 1)
+        (tmp_path / "pre.mjs").write_text("")
+        self._config(tmp_path, monkeypatch, {
+            "command": "node", "args": ["--import", str(tmp_path / "pre.mjs"), str(dist / "index.js")],
+        })
+        r = check_mcp_connections_rule(None)
+        assert r.status == "WARN", r.message
+        assert "rule v1" in r.message
+
     def test_unwraps_an_env_wrapper(self, tmp_path, monkeypatch):
         from schist.doctor import check_mcp_connections_rule
 
@@ -5685,13 +5697,16 @@ class TestCheckMcpConnectionsRule:
         lambda wrapper, dist: {"command": str(wrapper), "args": []},
         lambda wrapper, dist: {"command": "bash", "args": ["-c", f"node {dist / 'index.js'}"]},
         lambda wrapper, dist: {"command": "bunx", "args": ["@schist/mcp-server@0.3.0"]},
-    ], ids=["wrapper-script", "bash-c", "bunx-pinned"])
+        lambda wrapper, dist: {"command": "bunx", "args": ["@schist/mcp-server"]},
+        lambda wrapper, dist: {"command": "pnpx", "args": ["@schist/mcp-server"]},
+    ], ids=["wrapper-script", "bash-c", "bunx-pinned", "bunx-unpinned", "pnpx-unpinned"])
     def test_a_command_doctor_cannot_follow_is_not_read_from_the_global_install(
         self, tmp_path, monkeypatch, make_entry,
     ):
-        """The npm global install stands in only for an npx-style runner of
-        @schist/mcp-server at that version. A wrapper or shell command whose
-        server doctor cannot find must not PASS from an in-sync global."""
+        """The npm global install stands in only for npx running
+        @schist/mcp-server. A wrapper, a shell command, or bunx/pnpx (which
+        run their own cache, not the npm global tree) must not PASS from an
+        in-sync global."""
         from schist.doctor import check_mcp_connections_rule
         from schist.ingest import CONNECTIONS_RULE_VERSION
 
