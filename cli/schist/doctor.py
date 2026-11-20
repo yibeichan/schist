@@ -3000,6 +3000,28 @@ _NODE_VALUE_OPTIONS = frozenset({
     "--env-file", "--env-file-if-exists", "--input-type", "--conditions", "-C",
     "--title", "--disable-warning", "--watch-path", "--inspect-port",
     "--openssl-config", "--redirect-warnings",
+    # Listed by `node --help` as taking a value (`--opt=...`).
+    "--allow-fs-read", "--allow-fs-write", "--build-snapshot-config",
+    "--cpu-prof-dir", "--cpu-prof-interval", "--cpu-prof-name",
+    "--diagnostic-dir", "--disable-proto", "--dns-result-order",
+    "--experimental-config-file", "--experimental-default-type",
+    "--experimental-sea-config", "--heap-prof-dir", "--heap-prof-interval",
+    "--heap-prof-name", "--heapsnapshot-near-heap-limit",
+    "--heapsnapshot-signal", "--icu-data-dir", "--inspect-publish-uid",
+    "--localstorage-file", "--max-http-header-size", "--report-dir",
+    "--report-directory", "--report-filename", "--report-signal",
+    "--secure-heap", "--secure-heap-min", "--snapshot-blob",
+    "--tls-cipher-list", "--tls-keylog", "--trace-event-categories",
+    "--trace-event-file-pattern", "--unhandled-rejections", "--use-largepages",
+    "--v8-pool-size",
+})
+
+# node options after which node does not run the script argument: it
+# evaluates inline code, runs a package.json script, runs its test runner,
+# checks syntax, or opens a REPL. Any positional file is then not the server.
+_NODE_NO_SCRIPT_OPTIONS = frozenset({
+    "-e", "--eval", "-p", "--print", "-pe", "-ep", "--run", "--test",
+    "-c", "--check", "-i", "--interactive",
 })
 
 
@@ -3067,15 +3089,23 @@ def _package_version(dist_dir: Path) -> Optional[str]:
 def _node_script(args: list) -> Optional[str]:
     """The script a node-style runner runs: the first argument ending in a
     script suffix, else the first argument that is neither an option nor
-    the value of one."""
+    the value of one. None when an option makes node run something other
+    than a file (`-e`, `-p`, `--run`, `--test`, ...), since then no
+    argument is the server."""
     args = [str(a) for a in args]
     first = None
     skip_value = False
+    options_done = False
     for a in args:
         if skip_value:
             skip_value = False
             continue
-        if a.startswith("-"):
+        if a == "--":
+            options_done = True
+            continue
+        if not options_done and a.split("=", 1)[0] in _NODE_NO_SCRIPT_OPTIONS:
+            return None
+        if not options_done and a.startswith("-"):
             skip_value = a in _NODE_VALUE_OPTIONS
             continue
         if a.endswith(_SCRIPT_SUFFIXES):

@@ -5653,6 +5653,49 @@ class TestCheckMcpConnectionsRule:
         assert r.status == "WARN", r.message
         assert "rule v1" in r.message
 
+    @pytest.mark.parametrize("flags", [
+        ["-e", "console.log(1)"], ["--eval", "1"], ["--eval=1"], ["-p", "1"], ["--print", "1"],
+        ["-pe", "1"], ["--run", "start"], ["--test"], ["--check"],
+    ], ids=lambda f: " ".join(f))
+    def test_node_running_something_other_than_a_file_is_not_read_as_that_file(
+        self, tmp_path, monkeypatch, flags,
+    ):
+        """node -e "<code>" <dist>/index.js runs the code, not the file: an
+        in-sync build named there must not make doctor PASS."""
+        from schist.doctor import check_mcp_connections_rule
+        from schist.ingest import CONNECTIONS_RULE_VERSION
+
+        dist = self._dist(tmp_path, CONNECTIONS_RULE_VERSION)
+        self._config(tmp_path, monkeypatch, {
+            "command": "node", "args": [*flags, str(dist / "index.js")],
+        })
+        r = check_mcp_connections_rule(None)
+        assert r.status == "WARN", r.message
+        assert "cannot find the configured MCP server's files" in r.message
+
+    @pytest.mark.parametrize("option", [
+        "--cpu-prof-dir", "--diagnostic-dir", "--report-dir", "--unhandled-rejections",
+        "--dns-result-order", "--max-http-header-size", "--experimental-default-type",
+    ])
+    def test_skips_the_value_of_other_node_value_options(self, tmp_path, monkeypatch, option):
+        from schist.doctor import check_mcp_connections_rule
+
+        from schist.ingest import CONNECTIONS_RULE_VERSION
+
+        # The option's value is a script-suffixed file beside an in-sync
+        # build; the server node runs is the old one that follows.
+        (tmp_path / "good").mkdir()
+        (tmp_path / "old").mkdir()
+        good = self._dist(tmp_path / "good", CONNECTIONS_RULE_VERSION)
+        (good / "x.js").write_text("")
+        bad = self._dist(tmp_path / "old", 1)
+        self._config(tmp_path, monkeypatch, {
+            "command": "node", "args": [option, str(good / "x.js"), str(bad / "index.js")],
+        })
+        r = check_mcp_connections_rule(None)
+        assert r.status == "WARN", r.message
+        assert "rule v1" in r.message
+
     def test_unwraps_an_env_wrapper(self, tmp_path, monkeypatch):
         from schist.doctor import check_mcp_connections_rule
 
