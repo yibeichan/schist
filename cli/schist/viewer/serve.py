@@ -53,6 +53,7 @@ import http.cookies
 import http.server
 import json
 import os
+import re
 import secrets
 import shutil
 import socket
@@ -79,6 +80,7 @@ TOKEN_FILE = 'serve-token'
 # The commit a site was built from, and a fingerprint of the viewer code that
 # built it. Two files, so a server that predates the fingerprint still reads
 # the head file as it always has.
+STALE_TEMP_AGE_S = 600     # a temp this old, with no live pid here, is a dead server's
 HEAD_STAMP = 'viewer-built-head'
 VIEWER_STAMP = 'viewer-built-version'
 
@@ -179,8 +181,8 @@ class ViewerServer(http.server.ThreadingHTTPServer):
         cmd = [sys.executable, '-m', 'schist', f'--vault={self.vault}', f'--db={self.db}',
                'sync', 'pull', f'--lock-timeout={PULL_LOCK_TIMEOUT_S}']
         try:
-            r = self._run(cmd, capture_output=True, text=True, timeout=PULL_TIMEOUT_S,
-                          stdin=subprocess.DEVNULL)
+            r = self._run(cmd, capture_output=True, encoding='utf-8', errors='replace',
+                          timeout=PULL_TIMEOUT_S, stdin=subprocess.DEVNULL)
         except subprocess.TimeoutExpired:
             ok, message = False, f'pull timed out after {PULL_TIMEOUT_S} s; is the hub reachable?'
         else:
@@ -209,6 +211,30 @@ class ViewerServer(http.server.ThreadingHTTPServer):
             'pulls': self.pulls(),
             'last_pull': self.last_pull,
         }
+
+    def sweep_stale_temps(self) -> None:
+        """Remove the stamp temp files that a killed server left in the stamps'
+        directory (_write_atomic names them .<stamp>.<pid>.<tid>.tmp). Best
+        effort, it never raises. A temp stays unless its pid is not running
+        here and it is older than STALE_TEMP_AGE_S: the vault may be shared
+        with a server on another host, whose pid means nothing here."""
+        for stamp in (self.stamp, self.viewer_stamp):
+            pattern = re.compile(r'\.' + re.escape(stamp.name) + r'\.([0-9]{1,10})\.[0-9]+\.tmp')
+            try:
+                names = [p for p in stamp.parent.iterdir() if pattern.fullmatch(p.name)]
+            except OSError:
+                continue
+            for tmp in names:
+                try:
+                    if tmp.is_dir() and not tmp.is_symlink():
+                        continue
+                    if time.time() - tmp.lstat().st_mtime < STALE_TEMP_AGE_S:
+                        continue
+                    if _pid_alive(int(pattern.fullmatch(tmp.name).group(1))):
+                        continue
+                    tmp.unlink(missing_ok=True)
+                except (OSError, OverflowError, ValueError):
+                    continue
 
     @staticmethod
     def _read(path: Path) -> str | None:
@@ -259,6 +285,18 @@ class ViewerServer(http.server.ThreadingHTTPServer):
         except OSError as e:
             return False, f'could not install the built site in {self.out}: {e}'
         return True, r.stdout[-2000:]
+
+
+def _pid_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except (OverflowError, ValueError):   # not a pid this host could hold: not ours to judge
+        return True
+    except OSError:          # EPERM: it exists, under another user
+        return True
+    return True
 
 
 def _write_atomic(path: Path, text: str) -> None:
@@ -590,6 +628,7 @@ def serve(vault: str, db: str, out: str | None, host: str, port: int,
     agent = None if no_agent else agent_mod.Agent(Path(db), store, model=model, ollama_url=ollama_url)
     token = load_or_create_token(vault_p)
     srv = ViewerServer(vault_p, Path(db), out_p, host, port, agent, store, token, pull=not no_pull)
+    srv.sweep_stale_temps()
     built = srv.build_if_needed()
     if built is not None and not built[0]:
         if not (out_p / 'index.html').exists():
