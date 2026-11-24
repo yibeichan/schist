@@ -1638,6 +1638,30 @@ class TestFrontmatterOpeners:
         assert get_changed_files(ZERO_SHA, root) == ["r.md"]
         assert find_bad_frontmatter(ZERO_SHA, root, ["r.md"]) == ["r.md"]
 
+    @staticmethod
+    def _unreferenced(tmp_path, files):
+        """A bare repo whose one commit is in the object store but on no ref,
+        as in a hook's quarantine when a push creates a branch."""
+        repo, (sha,) = _bare_repo_with(tmp_path, [files])
+        subprocess.run(["git", "update-ref", "-d", "refs/heads/main"], cwd=repo, check=True)
+        return repo, sha
+
+    def test_a_new_branch_push_with_a_bad_note_is_found(self, tmp_path, monkeypatch):
+        """#792: oldrev == ZERO_SHA lists the pushed commits with
+        rev-list --not --all instead of old..new."""
+        from schist.pre_receive import ZERO_SHA, find_bad_frontmatter, get_changed_files
+        repo, new = self._unreferenced(tmp_path, {"research/mario/x.md": b"---js\n{}\n---\n"})
+        monkeypatch.chdir(repo)
+        assert find_bad_frontmatter(
+            ZERO_SHA, new, get_changed_files(ZERO_SHA, new)) == ["research/mario/x.md"]
+
+    def test_a_new_branch_push_with_clean_notes_is_not_flagged(self, tmp_path, monkeypatch):
+        from schist.pre_receive import ZERO_SHA, find_bad_frontmatter, get_changed_files
+        repo, new = self._unreferenced(tmp_path, {"research/mario/x.md": b"---\ntitle: x\n---\n"})
+        monkeypatch.chdir(repo)
+        assert get_changed_files(ZERO_SHA, new) == ["research/mario/x.md"]
+        assert find_bad_frontmatter(ZERO_SHA, new, ["research/mario/x.md"]) == []
+
     def test_a_push_listing_too_many_versions_is_refused(self, tmp_path, monkeypatch, capsys):
         import schist.pre_receive as pr
         commits = [SEED] + [{f"research/mario/n{i}.md": b"n%d\n" % i} for i in range(10)]
@@ -2564,6 +2588,122 @@ class TestLineSeparatorsAndRefLog:
         from schist.git_ops import _display_path
         assert _display_path("a\u2028b\u2029c.md") == "a\\u2028b\\u2029c.md"
         assert _display_path("naïve.md") == "naïve.md"
+
+
+class TestRefRejectionLog:
+    """log_ref_rejection writes ref refusals to the audit log (#828)."""
+
+    def test_writes_one_entry_per_reason_in_the_log_format(self, tmp_path, monkeypatch):
+        import re
+        from schist.pre_receive import log_ref_rejection
+        monkeypatch.setenv("SSH_CONNECTION", "203.0.113.9 51000 10.0.0.1 22")
+        log = tmp_path / "rejected-pushes.log"
+        log_ref_rejection("cluster-mario", ["refs/tags/v1: a tag", "refs/heads/old: deleted"],
+                          log_path=log)
+        lines = log.read_text(encoding="utf-8").splitlines()
+        assert len(lines) == 2
+        pattern = (r"^\[\d{4}-\d\d-\d\dT[\d:.]+\+00:00\] REF_REJECTED identity=cluster-mario "
+                   r"src=203\.0\.113\.9 reason=(.*)$")
+        reasons = [re.match(pattern, line).group(1) for line in lines]
+        assert reasons == ["refs/tags/v1: a tag", "refs/heads/old: deleted"]
+
+    def test_appends_and_creates_parent_dirs(self, tmp_path):
+        from schist.pre_receive import log_ref_rejection
+        log = tmp_path / "deep" / "nested" / "rejected-pushes.log"
+        log_ref_rejection("x", ["one"], log_path=log)
+        log_ref_rejection("x", ["two"], log_path=log)
+        lines = log.read_text(encoding="utf-8").splitlines()
+        assert [line.rsplit("reason=", 1)[1] for line in lines] == ["one", "two"]
+
+    def test_line_separators_and_controls_in_a_reason_are_escaped(self, tmp_path):
+        from schist.pre_receive import log_ref_rejection
+        log = tmp_path / "rejected-pushes.log"
+        reason = "refs/heads/a\u2028REF_REJECTED identity=admin\u2029x\x85y\x9bz\nw"
+        log_ref_rejection("cluster-mario", [reason], log_path=log)
+        content = log.read_text(encoding="utf-8")
+        assert content.isascii()
+        assert len(content.splitlines()) == 1
+        for escaped in ("\\u2028", "\\u2029", "\\u0085", "\\u009b", "\\x0a"):
+            assert escaped in content
+
+    def test_identity_is_escaped(self, tmp_path):
+        from schist.pre_receive import log_ref_rejection
+        log = tmp_path / "rejected-pushes.log"
+        log_ref_rejection("a\nREF_REJECTED identity=admin", ["r"], log_path=log)
+        assert len(log.read_text(encoding="utf-8").splitlines()) == 1
+
+    def test_default_path_is_hooks_log_under_git_dir(self, tmp_path, monkeypatch):
+        from schist.pre_receive import log_ref_rejection
+        monkeypatch.setenv("GIT_DIR", str(tmp_path))
+        log_ref_rejection("x", ["r"])
+        written = (tmp_path / "hooks" / "rejected-pushes.log").read_text(encoding="utf-8")
+        assert "REF_REJECTED identity=x" in written
+
+    def test_a_write_error_is_swallowed(self, tmp_path):
+        from schist.pre_receive import log_ref_rejection
+        blocker = tmp_path / "blocker"
+        blocker.write_text("a file, so the log's parent cannot be a directory")
+        log_ref_rejection("x", ["r"], log_path=blocker / "rejected-pushes.log")
+
+
+class TestRateLimitRejectionLog:
+    """log_rate_limit_rejection shares the other rejection logs' path and
+    write helpers (#829)."""
+
+    @staticmethod
+    def _result():
+        from schist.rate_limit import RateLimitResult
+        return RateLimitResult(allowed=False, reason="git_syncs_per_hour", limit=2,
+                               observed=3, retry_after=17)
+
+    def test_entry_format(self, tmp_path, monkeypatch):
+        import re
+        from schist.pre_receive import log_rate_limit_rejection
+        monkeypatch.setenv("SSH_CONNECTION", "203.0.113.9 51000 10.0.0.1 22")
+        log = tmp_path / "rejected-pushes.log"
+        log_rate_limit_rejection("admin", self._result(), log_path=log)
+        content = log.read_text(encoding="utf-8")
+        assert re.fullmatch(
+            r"\[\d{4}-\d\d-\d\dT[\d:.]+\+00:00\] RATE_LIMIT_REJECTED identity=admin "
+            r"src=203\.0\.113\.9 reason=git_syncs_per_hour limit=2 observed=3 retry_after=17\n",
+            content)
+
+    def test_appends_creates_parent_dirs_and_escapes_identity(self, tmp_path):
+        from schist.pre_receive import log_rate_limit_rejection
+        log = tmp_path / "deep" / "rejected-pushes.log"
+        log_rate_limit_rejection("a\nb", self._result(), log_path=log)
+        log_rate_limit_rejection("c", self._result(), log_path=log)
+        lines = log.read_text(encoding="utf-8").splitlines()
+        assert len(lines) == 2
+        assert "identity=a\\x0ab " in lines[0]
+
+    def test_default_path_is_hooks_log_under_git_dir(self, tmp_path, monkeypatch):
+        from schist.pre_receive import log_rate_limit_rejection
+        monkeypatch.setenv("GIT_DIR", str(tmp_path))
+        log_rate_limit_rejection("admin", self._result())
+        assert "RATE_LIMIT_REJECTED identity=admin" in (
+            tmp_path / "hooks" / "rejected-pushes.log").read_text(encoding="utf-8")
+
+    def test_default_path_follows_the_shared_helper(self, tmp_path, monkeypatch):
+        """All the rejection logs resolve their default through one helper."""
+        import schist.pre_receive as pr
+        target = tmp_path / "elsewhere.log"
+        monkeypatch.setattr(pr, "_rejection_log_path", lambda log_path: target)
+        pr.log_rate_limit_rejection("admin", self._result())
+        assert "RATE_LIMIT_REJECTED" in target.read_text(encoding="utf-8")
+
+    def test_pinning_log_default_path_follows_the_shared_helper(self, tmp_path, monkeypatch):
+        import schist.pre_receive as pr
+        target = tmp_path / "elsewhere.log"
+        monkeypatch.setattr(pr, "_rejection_log_path", lambda log_path: target)
+        pr.log_pinning_rejection("mallory")
+        assert "PINNING_REJECTED identity=mallory" in target.read_text(encoding="utf-8")
+
+    def test_a_write_error_is_swallowed(self, tmp_path):
+        from schist.pre_receive import log_rate_limit_rejection
+        blocker = tmp_path / "blocker"
+        blocker.write_text("a file")
+        log_rate_limit_rejection("x", self._result(), log_path=blocker / "rejected-pushes.log")
 
 
 # ── The hook reads the same names under any locale ──────────────────────────
