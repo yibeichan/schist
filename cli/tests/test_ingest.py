@@ -2817,3 +2817,31 @@ def test_near_misses_after_a_problem_report_no_later_heading_as_ignored() -> Non
     # Without a problem the later heading is still reported.
     clean = split_connection_lines("## Connections\n- a: b\n## Connections\n")
     assert (2, later) in connections_heading_near_misses(clean, scan_connections(clean).heading)
+
+
+def test_edge_count_ignores_duplicate_connection_lines(tmp_path: Path, capsys) -> None:
+    """A note listing the same connection twice stores one edge row (the
+    table's UNIQUE key makes INSERT OR IGNORE a no-op), so the printed edge
+    count must say one, not two."""
+    from schist.ingest import ingest
+
+    vault = tmp_path / "vault"
+    (vault / "notes").mkdir(parents=True)
+    (vault / "notes" / "a.md").write_text(
+        "---\ntitle: A\n---\n\nBody.\n\n## Connections\n\n"
+        "- extends: notes/b\n- extends: notes/b\n",
+        encoding="utf-8",
+    )
+    db = vault / ".schist" / "schist.db"
+    db.parent.mkdir(parents=True, exist_ok=True)
+
+    ingest(str(vault), str(db))
+
+    conn = sqlite3.connect(db)
+    try:
+        rows = conn.execute("SELECT count(*) FROM edges").fetchone()[0]
+    finally:
+        conn.close()
+
+    assert rows == 1
+    assert "1 edges" in capsys.readouterr().out
