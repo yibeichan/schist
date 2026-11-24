@@ -35,6 +35,17 @@ from .ingest import (
 )
 
 
+# `schist add` refuses a title whose slug starts with a date (#118); the viewer's
+# proposal queue applies the same check when a proposal is filed. The regex is
+# kept byte-identical to tools.ts for #338 parity; the `^-*` branch is
+# unreachable here (slugify strips edge dashes) and live in TS.
+TITLE_DATE_PREFIX_RE = re.compile(r'^-*\d{4}-\d{2}-\d{2}(-|$)')
+TITLE_DATE_PREFIX_ERROR = (
+    'title must not start with a YYYY-MM-DD date prefix — '
+    'the filename already prefixes the date.'
+)
+
+
 def _reject_escaping_relpath(value: str, what: str):
     """Reject an absolute or `..`-carrying path argument before it is joined
     onto the vault root (#411). os.path.join DISCARDS the vault prefix when
@@ -311,12 +322,8 @@ def add(args, vault_path: str, db_path: str):
     # #338 parity; the `^-*` branch is unreachable HERE (slugify strips edge
     # dashes) and live in TS (trim() leaves the dash a whitespace-leading
     # title slugs to).
-    if re.match(r'^-*\d{4}-\d{2}-\d{2}(-|$)', slug):
-        print(
-            'Error: title must not start with a YYYY-MM-DD date prefix — '
-            'the filename already prefixes the date.',
-            file=sys.stderr,
-        )
+    if TITLE_DATE_PREFIX_RE.match(slug):
+        print(f'Error: {TITLE_DATE_PREFIX_ERROR}', file=sys.stderr)
         sys.exit(1)
 
     # #411: containment for --dir. Textual check BEFORE the join (an absolute
