@@ -18,6 +18,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`schist doctor` checks a new content axis against the hub's write grants and the spoke's sparse checkout.** Adding a directory to `schist.yaml` also needs a `write` grant on the hub and `git sparse-checkout add` on each cone-mode spoke, and each gap was found only by running into it. `schist doctor --hub-path <hub>` now WARNs ("Hub axis grants") for axes without writers, axes with only wildcard writers, and a write grant that is not a content axis, a path inside one, or `shared/...`. `schist doctor` on a spoke with scope `global` and a cone-mode sparse checkout WARNs ("Spoke sparse checkout") for each axis missing from the cone and prints the `git sparse-checkout add` command.
 
 ### Changed
+- **The MCP `search_notes` and `list_concepts` tag filters accept the `#tag` form.** Tags are stored without a leading `#`, but the filters matched the caller's value as written, so `tags: ["#graph"]` always returned nothing. Both tools now normalize the filter as `create_note` normalizes tags on write, and reject an empty or non-string tag with a validation error.
+- The MCP concept guards recognize a capitalized `Concepts/` directory when creating and updating notes and adding connections.
 - **SCHEMA.md describes every frontmatter block ingest recognizes.** It said the frontmatter follows python-frontmatter and opens only with `---`. Ingest also takes a JSON `{` … `}` block and a TOML `+++` block as frontmatter; without python-frontmatter's TOML handler it reads no keys from the `+++` block but still leaves it out of the stored body, where python-frontmatter alone would keep it.
 
 ### Fixed

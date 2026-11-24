@@ -4,6 +4,7 @@
 
 import type { VaultConfig } from "./types.js";
 import { OUTPUT_SCHEMAS } from "./output-contract.js";
+import { isConceptDirName } from "./note-id.js";
 
 export function makeReadTools(config: VaultConfig) {
   return [
@@ -202,7 +203,7 @@ export function makeWriteTools(config: VaultConfig) {
           },
           directory: {
             type: "string",
-            enum: config.directories.filter((directory) => directory !== "concepts"),
+            enum: config.directories.filter((directory) => !isConceptDirName(directory)),
             description: "Document directory. Concept nodes must be created with create_concept.",
           },
           confidence: {

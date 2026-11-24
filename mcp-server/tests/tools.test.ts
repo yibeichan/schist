@@ -7234,3 +7234,53 @@ describe("stripConnectionsTo checks its result", () => {
     expect(() => stripConnectionsTo(text, ["dead"])).toThrow(ConnectionWriteError);
   });
 });
+
+// ---------------------------------------------------------------------------
+// Concept guards on a capitalised Concepts/ dir (#475)
+// ---------------------------------------------------------------------------
+
+describe("concept guards casefold the top-level directory (#475)", () => {
+  async function conceptsVault(): Promise<{ vault: string; config: Awaited<ReturnType<typeof loadVaultConfig>> }> {
+    const vault = await makeTempVault();
+    await fs.writeFile(
+      path.join(vault, "schist.yaml"),
+      "name: Test Vault\nwrite_branch: drafts\ndirectories:\n  - notes\n  - Concepts\nstatuses:\n  - draft\n  - final\nconnection_types:\n  - extends\n  - supports\n",
+    );
+    await fs.mkdir(path.join(vault, "Concepts"), { recursive: true });
+    await fs.writeFile(path.join(vault, "Concepts", "foo.md"), "---\ntitle: Foo\n---\nbody\n");
+    await execFile("git", ["add", "schist.yaml", "Concepts/foo.md"], { cwd: vault });
+    await execFile("git", ["commit", "-m", "add Concepts dir"], { cwd: vault });
+    return { vault, config: await loadVaultConfig(vault) };
+  }
+
+  it("create_note refuses directory Concepts", async () => {
+    const { vault, config } = await conceptsVault();
+    const res = await create_note(
+      vault, { owner: TEST_AGENT, title: "Doc", body: "b", directory: "Concepts" }, config,
+    ) as { error?: string; message?: string };
+    expect(res.error).toBe("VALIDATION_ERROR");
+    expect(res.message).toContain("cannot target");
+  }, 30000);
+
+  it("add_connection refuses Concepts/foo.md as a source", async () => {
+    const { vault, config } = await conceptsVault();
+    const res = await add_connection(
+      vault,
+      { owner: TEST_AGENT, source: "Concepts/foo.md", target: "notes/x.md", type: "extends" },
+      config,
+    ) as { error?: string; message?: string };
+    expect(res.error).toBe("VALIDATION_ERROR");
+    expect(res.message).toContain("Concept nodes cannot be connection sources");
+  }, 30000);
+
+  it("update_note applies the concept-only restrictions to Concepts/foo.md", async () => {
+    const { vault, config } = await conceptsVault();
+    const res = await update_note(
+      vault,
+      { owner: TEST_AGENT, id: "Concepts/foo.md", frontmatter_patch: { status: "final" } },
+      config,
+    ) as { error?: string; message?: string };
+    expect(res.error).toBe("VALIDATION_ERROR");
+    expect(res.message).toContain("Concept frontmatter may only update");
+  }, 30000);
+});
