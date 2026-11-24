@@ -4276,6 +4276,23 @@ describe("default.yaml drift detection", () => {
 // create_note — ACL enforcement against vault.yaml (#155)
 // ---------------------------------------------------------------------------
 
+it("create_note keeps a '## Connections' inside a code fence or mid-line when adding connections (#732)", async () => {
+  const vault = await makeTempVault();
+  const config = await loadVaultConfig(vault);
+  const body = "Intro mentions ## Connections inline.\n\n```ts\nconst s = \"new body\\n\\n## Connections\\n\";\n## Connections\n- extends: fake\n```\n\n## Next section\n\nkept text\n";
+  const created = await create_note(
+    vault,
+    { owner: TEST_AGENT, title: "Fence732", body, directory: "notes", connections: [{ target: "notes/x.md", type: "extends" }] },
+    config,
+  ) as { id: string };
+  const text = await fs.readFile(path.join(vault, created.id), "utf-8");
+  expect(text).toContain("kept text");
+  expect(text).toContain("Intro mentions ## Connections inline.");
+  expect(text).toContain("- extends: fake");
+  expect(text).toContain("## Next section");
+  expect(text.trimEnd().endsWith("- extends: notes/x.md")).toBe(true);
+}, 30000);
+
 describe("create_note ACL enforcement (#155)", () => {
   // Hermeticity: the ACL identity now resolves from SCHIST_IDENTITY / GL_USER
   // (mirroring the hub), falling back to owner only when neither is set. These
