@@ -1063,6 +1063,8 @@ class TestCheckHubPreReceiveHook:
         h.chmod(0o755)
         (hub / "config").chmod(0o000)
         try:
+            if os.access(hub / "config", os.R_OK):  # pragma: no cover - root ignores mode bits
+                pytest.skip("running as root: chmod 000 does not make the config unreadable")
             r = check_hub_pre_receive_hook(str(hub))
         finally:
             (hub / "config").chmod(0o644)

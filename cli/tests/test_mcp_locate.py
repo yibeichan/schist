@@ -86,16 +86,23 @@ class TestFindMcpServerEntry:
         with patch("subprocess.run", run):
             assert mcp_locate.find_mcp_server_entry() is None
 
-    def test_a_configured_prefix_wins_over_a_matching_node_prefix(self, tmp_path, monkeypatch):
+    @pytest.mark.parametrize("env_var, other", [
+        ("NPM_CONFIG_PREFIX", "npm_config_prefix"),
+        # npm puts the lowercase form into the environment of its child processes.
+        ("npm_config_prefix", "NPM_CONFIG_PREFIX"),
+    ])
+    def test_a_configured_prefix_wins_over_a_matching_node_prefix(
+            self, tmp_path, monkeypatch, env_var, other):
         """Two UUID-named prefixes side by side redact to the same root; with
-        NPM_CONFIG_PREFIX set, that prefix is where npm installed."""
+        the prefix set in the environment, in either case, that prefix is
+        where npm installed."""
         monkeypatch.setattr(mcp_locate, "_checkout_entry", lambda: tmp_path / "absent.js")
         npm_prefix = tmp_path / "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
         node_prefix = tmp_path / "0f8fad5b-d9cb-469f-a165-70867728950e"
         wanted = _global_install(npm_prefix / "lib" / "node_modules")
         _global_install(node_prefix / "lib" / "node_modules")
-        monkeypatch.setenv("NPM_CONFIG_PREFIX", str(npm_prefix))
-        monkeypatch.delenv("npm_config_prefix", raising=False)
+        monkeypatch.setenv(env_var, str(npm_prefix))
+        monkeypatch.delenv(other, raising=False)
 
         def run(cmd, *a, **k):
             out = {("npm", "root", "-g"): str(tmp_path / "***" / "lib" / "node_modules"),

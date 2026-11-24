@@ -65,7 +65,8 @@ def test_the_environment_still_supplies_the_vault(vaults):
     ["search", "--vault", "{a}", "x"],
     ["context", "--vault", "{a}"],
     ["sync", "push", "--vault", "{a}"],
-], ids=["doctor", "search", "context", "sync-push"])
+    ["sync", "pull", "--vault", "{a}"],
+], ids=["doctor", "search", "context", "sync-push", "sync-pull"])
 def test_documented_forms_parse(vaults, argv):
     """The docs write these; argparse used to exit 2 on each."""
     alpha, _ = vaults

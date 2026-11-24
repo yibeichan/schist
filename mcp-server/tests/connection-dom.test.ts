@@ -240,3 +240,20 @@ test("this test runs the marked and DOMPurify versions the page loads", () => {
   }
   expect(purify.version).toBe(pkg.devDependencies.dompurify);
 });
+
+test("every library the page loads is allowed by its Content-Security-Policy at the same version", () => {
+  const csp = /<meta http-equiv="Content-Security-Policy" content="([^"]*)"/.exec(page)?.[1] ?? "";
+  const allowed = new Set(csp.match(/https:\/\/cdn\.jsdelivr\.net\/npm\/[^\s;"']+/g) ?? []);
+  const loaded = new Set(
+    [...page.matchAll(/<script src="(https:\/\/cdn\.jsdelivr\.net\/npm\/[^"]+)"/g)].map((m) => m[1]),
+  );
+  // d3, lunr, marked and DOMPurify.
+  expect(loaded.size).toBe(4);
+  expect(allowed).toEqual(loaded);
+  for (const name of ["d3", "lunr"]) {
+    const versions = [...page.matchAll(new RegExp(`cdn\\.jsdelivr\\.net/npm/${name}@([^/"\\s]+)/`, "g"))].map((m) => m[1]);
+    // The script tag and the Content-Security-Policy each name the file.
+    expect(versions).toHaveLength(2);
+    expect(new Set(versions).size).toBe(1);
+  }
+});
