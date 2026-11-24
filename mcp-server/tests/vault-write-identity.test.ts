@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 /**
- * #63 — vault-write tools (create_note, add_connection) must call
+ * #63 — vault-write tools (create_note, create_concept, add_connection) must call
  * validateOwner on each call AND stamp the validated identity onto
  * frontmatter (source_agent) + the git commit message.
  *
@@ -22,6 +22,7 @@ import {
   loadVaultConfig,
   create_note,
   add_connection,
+  create_concept,
 } from "../src/tools.js";
 
 const execFile = promisify(execFileCb);
@@ -40,6 +41,7 @@ async function makeTempVault(extraYaml = ""): Promise<string> {
     "write_branch: drafts",
     "directories:",
     "  - notes",
+    "  - concepts",
     "statuses:",
     "  - draft",
     "connection_types:",
@@ -93,6 +95,19 @@ describe("#63 vault-write identity enforcement", () => {
       expect(result.message).toMatch(/SCHIST_AGENT_ID or SCHIST_ALLOWED_AGENTS/);
     });
 
+    test("create_concept returns CONFIG_ERROR", async () => {
+      const vault = await makeTempVault();
+      const config = await loadVaultConfig(vault);
+      const result = (await create_concept(
+        vault,
+        { owner: "anything", slug: "foo", title: "Foo", body: "" },
+        config,
+      )) as { error: string; message: string };
+      expect(result.error).toBe("CONFIG_ERROR");
+      expect(result.message).toMatch(/SCHIST_AGENT_ID or SCHIST_ALLOWED_AGENTS/);
+      await expect(fs.access(path.join(vault, "concepts"))).rejects.toMatchObject({ code: "ENOENT" });
+    }, 30000);
+
     test("add_connection returns CONFIG_ERROR", async () => {
       const vault = await makeTempVault();
       const config = await loadVaultConfig(vault);
@@ -123,6 +138,20 @@ describe("#63 vault-write identity enforcement", () => {
       expect(result.error).toBe("VALIDATION_ERROR");
       expect(result.message).toMatch(/Owner 'atwood' does not match SCHIST_AGENT_ID 'octopus'/);
     });
+
+    test("create_concept rejects mismatched owner and writes nothing", async () => {
+      process.env.SCHIST_AGENT_ID = "octopus";
+      const vault = await makeTempVault();
+      const config = await loadVaultConfig(vault);
+      const result = (await create_concept(
+        vault,
+        { owner: "atwood", slug: "foo", title: "Foo", body: "" },
+        config,
+      )) as { error: string; message: string };
+      expect(result.error).toBe("VALIDATION_ERROR");
+      expect(result.message).toMatch(/Owner 'atwood' does not match SCHIST_AGENT_ID 'octopus'/);
+      await expect(fs.access(path.join(vault, "concepts"))).rejects.toMatchObject({ code: "ENOENT" });
+    }, 30000);
 
     test("add_connection rejects mismatched owner before doing any IO", async () => {
       // No source note exists; if identity gate runs first we get VALIDATION_ERROR,
@@ -247,6 +276,37 @@ describe("#63 vault-write identity enforcement", () => {
 
       expect(sourceAgent).toBe(commitOwner);
     });
+
+    test("create_concept stamps source_agent and the commit subject with the validated agent", async () => {
+      process.env.SCHIST_ALLOWED_AGENTS = "octopus,atwood";
+      const vault = await makeTempVault();
+      const config = await loadVaultConfig(vault);
+      const result = (await create_concept(
+        vault,
+        { owner: "atwood ", slug: "stamped", title: "Stamped", body: "A definition." },
+        config,
+      )) as { id: string; commitSha: string };
+      expect(result.id).toBe("concepts/stamped.md");
+      expect(result.commitSha).toBeDefined();
+
+      const content = await fs.readFile(path.join(vault, result.id), "utf-8");
+      expect(content).toMatch(/^source_agent: atwood$/m);
+      const { stdout } = await execFile("git", ["log", "-1", "--format=%s"], { cwd: vault });
+      expect(stdout.trim()).toMatch(/^feat\(schist\): write Stamped — by atwood$/);
+    }, 30000);
+
+    test("create_concept rejects an owner outside the allowlist", async () => {
+      process.env.SCHIST_ALLOWED_AGENTS = "octopus,eleven";
+      const vault = await makeTempVault();
+      const config = await loadVaultConfig(vault);
+      const result = (await create_concept(
+        vault,
+        { owner: "atwood", slug: "foo", title: "Foo", body: "" },
+        config,
+      )) as { error: string; message: string };
+      expect(result.error).toBe("VALIDATION_ERROR");
+      expect(result.message).toMatch(/'atwood' not in SCHIST_ALLOWED_AGENTS/);
+    }, 30000);
 
     test("create_note rejects an owner outside the allowlist", async () => {
       process.env.SCHIST_ALLOWED_AGENTS = "octopus,eleven";
