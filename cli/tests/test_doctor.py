@@ -606,6 +606,21 @@ class TestCheckSchistYaml:
         r = check_schist_yaml(str(tmp_path))
         assert r.status == "PASS"
 
+    def test_utf8_participant_names_pass_under_an_ascii_locale(
+        self, tmp_path, run_in_ascii_locale
+    ):
+        """#866: a locale-codec read reported valid YAML as an invalid file."""
+        (tmp_path / "schist.yaml").write_bytes(
+            "participants:\n  - Björn\n".encode("utf-8")
+        )
+        out = run_in_ascii_locale(
+            "import sys; from schist.doctor import check_schist_yaml; "
+            "r = check_schist_yaml(sys.argv[1]); print(r.status, r.message)",
+            str(tmp_path),
+        )
+        assert out.returncode == 0, out.stderr
+        assert out.stdout.strip() == "PASS valid"
+
     def test_missing(self, tmp_path):
         r = check_schist_yaml(str(tmp_path))
         assert r.status == "FAIL"

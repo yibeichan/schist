@@ -428,7 +428,7 @@ def check_schist_yaml(vault_path: Optional[str]) -> CheckResult:
         return CheckResult("FAIL", "schist.yaml", "not found",
                            f"Run `schist init {vault_path}` to scaffold.")
     try:
-        with open(yml) as f:
+        with open(yml, encoding="utf-8") as f:
             yaml.safe_load(f)
         return CheckResult("PASS", "schist.yaml", "valid")
     except Exception as e:
@@ -792,10 +792,10 @@ def _installed_hook_version(hook_path: Path) -> Optional[str]:
     would also fail.
     """
     try:
-        text = hook_path.read_text()
+        text = hook_path.read_text(encoding="utf-8", errors="replace")
     except FileNotFoundError:
         return None
-    except (OSError, UnicodeDecodeError) as e:
+    except OSError as e:
         raise HookReadError(f"cannot read {hook_path}: {e}") from e
     m = _HOOK_VERSION_RE.search(text)
     return m.group(1) if m else None

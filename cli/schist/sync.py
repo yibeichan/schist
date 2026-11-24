@@ -246,8 +246,11 @@ def _hook_pinned(hook_path: Path) -> bool:
     marker — the opt-out signal users set on intentionally-customized hooks.
     """
     try:
-        text = hook_path.read_text()
-    except (FileNotFoundError, OSError, UnicodeDecodeError):
+        # errors="replace": the marker line is ASCII, so a stray non-UTF-8 byte
+        # elsewhere in a customised hook must not hide it (an unreadable
+        # opt-out would read as "not pinned" and the hook would be overwritten).
+        text = hook_path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
         return False
     m = _HOOK_VERSION_LINE.search(text)
     return bool(m and m.group(1) == "pinned")
@@ -444,14 +447,26 @@ def _ensure_ignore_lines(path: Path, lines: list[str], comment: str | None = Non
     """
     path.parent.mkdir(parents=True, exist_ok=True)
     try:
-        existing = path.read_text().splitlines()
+        raw = path.read_bytes()
     except FileNotFoundError:
-        existing = []
+        raw = b""
+    if raw.startswith((b"\xff\xfe", b"\xfe\xff")) or b"\x00" in raw:
+        # UTF-16 (a PowerShell redirect writes it): appending ASCII lines would
+        # corrupt the tail, and git ignores such a file anyway.
+        print(
+            f"Error: {path} is not UTF-8 text (UTF-16 or binary); not appending to it. "
+            "Re-save it as UTF-8 and re-run.",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+    # errors="replace": the file is only appended to, never rewritten, so a
+    # byte that is not UTF-8 costs a comparison, not the user's content.
+    existing = raw.decode("utf-8", errors="replace").splitlines()
     present = {line.strip() for line in existing}
     missing = [line for line in lines if line not in present]
     if not missing:
         return
-    with open(path, "a") as f:
+    with open(path, "a", encoding="utf-8") as f:
         if existing and existing[-1].strip():
             f.write("\n")
         if comment:
@@ -1632,7 +1647,7 @@ def _build_hub_in_staging(
     # 2. Install pre-receive hook
     hook_path = staging / "hooks" / "pre-receive"
     hook_path.parent.mkdir(parents=True, exist_ok=True)
-    hook_path.write_text(PRE_RECEIVE_HOOK)
+    hook_path.write_text(PRE_RECEIVE_HOOK, encoding="utf-8")
     hook_path.chmod(0o755)
 
     # 3. Sanity-check: schist must be importable for the hook to work at
@@ -1704,14 +1719,15 @@ def _build_hub_in_staging(
                 raise _InitError(f"{' '.join(cmd)} failed: {r.stderr.strip()}")
 
         (seed / "vault.yaml").write_text(
-            yaml.dump(vault_data, default_flow_style=False, sort_keys=False)
+            yaml.dump(vault_data, default_flow_style=False, sort_keys=False),
+            encoding="utf-8",
         )
 
         # Spokes clone this repo as their working tree, and their runtime
         # SQLite state lives under <spoke>/.schist/ — it must never be
         # committed or pushed (#309). Cone-mode sparse checkout always
         # materializes root-level files, so every spoke inherits this.
-        (seed / ".gitignore").write_text(".schist/\n")
+        (seed / ".gitignore").write_text(".schist/\n", encoding="utf-8")
 
         for cmd in (
             ["git", "add", "vault.yaml", ".gitignore"],
@@ -1867,10 +1883,11 @@ def _build_standalone_in_staging(
         (sub / ".gitkeep").write_text("")
 
     # Runtime SQLite state lives under .schist/ and must never be committed.
-    (staging / ".gitignore").write_text(".schist/\n")
+    (staging / ".gitignore").write_text(".schist/\n", encoding="utf-8")
 
     (staging / "vault.yaml").write_text(
-        yaml.dump(vault_data, default_flow_style=False, sort_keys=False)
+        yaml.dump(vault_data, default_flow_style=False, sort_keys=False),
+        encoding="utf-8",
     )
 
     env = os.environ.copy()

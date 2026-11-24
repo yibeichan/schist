@@ -32,7 +32,7 @@ def is_spoke(vault_path: str) -> bool:
 
 def load_spoke_config(vault_path: str) -> SpokeConfig:
     path = spoke_config_path(vault_path)
-    with open(path) as f:
+    with open(path, encoding="utf-8") as f:
         data = yaml.safe_load(f)
     return SpokeConfig(
         hub=data["hub"],
@@ -51,5 +51,5 @@ def save_spoke_config(vault_path: str, config: SpokeConfig) -> None:
         "scope": config.scope,
         "scope_convention": config.scope_convention,
     }
-    with open(path, "w") as f:
+    with open(path, "w", encoding="utf-8") as f:
         yaml.dump(data, f, default_flow_style=False)

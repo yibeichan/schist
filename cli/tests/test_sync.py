@@ -14,6 +14,7 @@ from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
+import yaml
 
 from schist import git_ops as git_ops_mod
 from schist.spoke_config import SpokeConfig, save_spoke_config
@@ -1747,6 +1748,91 @@ class TestSchistGitignore:
         text = path.read_text()
         assert "*.swp" in text
         assert ".schist/" in text.splitlines()
+
+
+class TestUtf8FileIoUnderAsciiLocale:
+    """#869, #848: files the init paths read and write are UTF-8 whatever the
+    locale codec is."""
+
+    def test_ensure_ignore_lines_reads_and_appends_utf8(self, tmp_path, run_in_ascii_locale):
+        path = tmp_path / ".gitignore"
+        path.write_bytes("# Björn's scratch\n*.swp\n".encode("utf-8"))
+        out = run_in_ascii_locale(
+            "import sys; from pathlib import Path; from schist.sync import _ensure_ignore_lines; "
+            "_ensure_ignore_lines(Path(sys.argv[1]), ['.schist/'], comment='n' + chr(0xe9) + 'e')",
+            str(path),
+        )
+        assert out.returncode == 0, out.stderr
+        assert path.read_bytes().decode("utf-8") == (
+            "# Björn's scratch\n*.swp\n\n# née\n.schist/\n"
+        )
+
+    def test_ensure_ignore_lines_tolerates_a_non_utf8_existing_file(
+        self, tmp_path, run_in_ascii_locale
+    ):
+        path = tmp_path / ".gitignore"
+        path.write_bytes(b"# Bj\xf6rn\n*.swp\n")
+        out = run_in_ascii_locale(
+            "import sys; from pathlib import Path; from schist.sync import _ensure_ignore_lines; "
+            "_ensure_ignore_lines(Path(sys.argv[1]), ['*.swp', '.schist/'])",
+            str(path),
+        )
+        assert out.returncode == 0, out.stderr
+        # Append-only: the bytes already on disk are not rewritten.
+        assert path.read_bytes() == b"# Bj\xf6rn\n*.swp\n\n.schist/\n"
+
+    def test_a_pinned_hook_with_non_ascii_text_stays_pinned(self, tmp_path, run_in_ascii_locale):
+        hook = tmp_path / "post-commit"
+        hook.write_bytes(
+            "#!/bin/sh\n# schist-hook-version: pinned\n# Kündigung\n".encode("utf-8")
+        )
+        out = run_in_ascii_locale(
+            "import sys; from pathlib import Path; from schist.sync import _hook_pinned; "
+            "print(_hook_pinned(Path(sys.argv[1])))",
+            str(hook),
+        )
+        assert out.returncode == 0, out.stderr
+        assert out.stdout.strip() == "True"
+
+
+    def test_a_pinned_hook_with_a_non_utf8_byte_stays_pinned_and_doctor_agrees(self, tmp_path):
+        from schist.doctor import _installed_hook_version
+        from schist.sync import _hook_pinned
+
+        hook = tmp_path / "post-commit"
+        hook.write_bytes(b"#!/bin/sh\n# schist-hook-version: pinned\n# K\xfcndigung\n")
+        assert _hook_pinned(hook) is True
+        assert _installed_hook_version(hook) == "pinned"
+
+    def test_a_utf16_ignore_file_is_refused_not_appended_to(self, tmp_path):
+        from schist.sync import _ensure_ignore_lines
+
+        path = tmp_path / ".gitignore"
+        original = "*.swp\n".encode("utf-16")
+        path.write_bytes(original)
+        with pytest.raises(SystemExit) as exc:
+            _ensure_ignore_lines(path, [".schist/"])
+        assert exc.value.code == 1
+        assert path.read_bytes() == original
+
+    def test_init_hub_writes_the_utf8_hook_and_vault_yaml(
+        self, tmp_path, run_in_ascii_locale
+    ):
+        from schist.sync import PRE_RECEIVE_HOOK
+
+        hub = tmp_path / "hub.git"
+        out = run_in_ascii_locale(
+            "import sys; from types import SimpleNamespace; from schist.sync import init_hub; "
+            "init_hub(SimpleNamespace(name='vault', participant=['alpha']), sys.argv[1])",
+            str(hub),
+        )
+        assert out.returncode == 0, out.stderr
+        assert (hub / "hooks" / "pre-receive").read_bytes().decode("utf-8") == PRE_RECEIVE_HOOK
+        shown = subprocess.run(
+            ["git", "-C", str(hub), "show", "main:vault.yaml"],
+            capture_output=True, check=True,
+        ).stdout.decode("utf-8")
+        assert yaml.safe_load(shown)["name"] == "vault"
 
 
 def test_rebuild_index_leaves_live_db_on_lock_contention(tmp_path, monkeypatch):
