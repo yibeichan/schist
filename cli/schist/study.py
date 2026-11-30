@@ -425,13 +425,13 @@ def _unstage(vault_path: Path, rel: str) -> str | None:
     try:
         reset = subprocess.run(
             ['git', '--literal-pathspecs', 'reset', '-q', '--', rel], cwd=vault_path,
-            capture_output=True, text=True, timeout=60,
+            capture_output=True, timeout=60, **git_ops._GIT_TEXT,
         )
         if reset.returncode != 0:
             return (reset.stdout + reset.stderr).strip()[:200] or "git reset failed"
         staged = subprocess.run(
             ['git', '--literal-pathspecs', 'diff', '--cached', '--quiet', '--', rel], cwd=vault_path,
-            capture_output=True, text=True, timeout=60,
+            capture_output=True, timeout=60, **git_ops._GIT_TEXT,
         )
     except (OSError, subprocess.SubprocessError) as exc:
         return str(exc)[:200]

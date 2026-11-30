@@ -198,6 +198,8 @@ def _inactive_hooks_warning(vault_path: Path) -> str | None:
             pass
     if configured == "":
         where = "core.hooksPath is set to an empty value, so Git runs no hooks"
+    elif os.path.isabs(configured):
+        where = f"core.hooksPath is set to '{configured}', so Git runs hooks from there"
     else:
         where = (
             f"core.hooksPath is set to '{configured}' (a relative value is "
