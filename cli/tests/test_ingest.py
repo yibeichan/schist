@@ -2845,3 +2845,21 @@ def test_edge_count_ignores_duplicate_connection_lines(tmp_path: Path, capsys) -
 
     assert rows == 1
     assert "1 edges" in capsys.readouterr().out
+
+
+def test_has_connections_heading_ignores_example_in_fence_with_separator() -> None:
+    """A closed fence holding U+0085 and a `## Connections` example line is
+    not a heading (a concept body may carry it); a real heading after the
+    fence, an unclosed fence and a fence line an unmarked separator could
+    expose still count (#901)."""
+    from schist.ingest import has_connections_heading
+
+    nel = "\u0085"
+    assert not has_connections_heading(
+        f"Concept definition.\n\n```text\nexample{nel}text\n## Connections\n```\n"
+    )
+    assert has_connections_heading(
+        f"```\n{nel}\n## Connections\n```\n## Connections\n- a: b\n"
+    )
+    assert has_connections_heading(f"```\n{nel}\n## Connections\n- a: b\n")
+    assert has_connections_heading(f"```\nx{nel}```\n## Connections\n- a: b\n```\n")

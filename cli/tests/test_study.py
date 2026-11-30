@@ -9,6 +9,7 @@ lock, hash and path guards."""
 from __future__ import annotations
 
 import datetime as dt
+import os
 import subprocess
 from pathlib import Path
 
@@ -783,3 +784,16 @@ def test_lint_cli_strict_exits_1_for_a_warning(vault, capsys):
     assert exc.value.code == 1
     out = capsys.readouterr().out
     assert 'needs work' in out and '1 cards, 1 with warnings' in out
+
+
+def test_unstage_survives_git_output_that_is_not_utf8(tmp_path, monkeypatch):
+    """git's error text can hold bytes that are not valid UTF-8; decoding them
+    must not raise out of the rollback path."""
+    bindir = tmp_path / "fakebin"
+    bindir.mkdir()
+    git = bindir / "git"
+    git.write_text("#!/bin/sh\nprintf 'bad \\377 path' >&2\nexit 1\n")
+    git.chmod(0o755)
+    monkeypatch.setenv("PATH", bindir.as_posix() + os.pathsep + os.environ["PATH"])
+    message = study._unstage(tmp_path, "notes/card.md")
+    assert message is not None and message.startswith("bad")
