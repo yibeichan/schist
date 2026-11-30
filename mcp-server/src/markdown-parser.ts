@@ -368,6 +368,28 @@ export function connectionLineMatch(line: string): RegExpMatchArray | null {
   return match;
 }
 
+/** True when every reader finds the fence at lines[i..close] where the rule
+ * does: no line inside it, split at the characters a reader may take for a
+ * line break (NON_MARKDOWN_SEPARATOR_RE), leaves a piece that starts like a
+ * fence line and could close it early, and the line with the characters
+ * deleted does not start like one either. The opener and the closer hold no such
+ * character. ingest.py _fence_extent_agreed is its twin. */
+function fenceExtentAgreed(lines: string[], i: number, close: number): boolean {
+  for (let j = i + 1; j < close; j++) {
+    const parts = lines[j].split(NON_MARKDOWN_SEPARATOR_RE);
+    for (let p = 1; p < parts.length; p++) {
+      const t = parts[p].replace(/^[ \t]+/, "");
+      if (t.startsWith("```") || t.startsWith("~~~")) return false;
+    }
+    // A reader that deletes the characters joins fence characters they split.
+    if (parts.length > 1) {
+      const joined = parts.join("").replace(/^[ \t]+/, "");
+      if (joined.startsWith("```") || joined.startsWith("~~~")) return false;
+    }
+  }
+  return true;
+}
+
 /** Apply the connection rule to `lines` (LF-split), ignoring lines before
  * `start` (a writer passes noteBodyStartLine). One pass. ingest.py
  * scan_connections is its twin. */
@@ -377,6 +399,9 @@ export function scanConnections(lines: string[], start = 0): ConnectionScan {
   let end = n;
   let edges: ConnectionScan["edges"] = [];
   let problem: ConnectionScan["problem"] = null;
+  // Where the search for a later heading starts when the problem sits in a
+  // fence all readers agree on: after that fence.
+  let resume = -1;
   let i = start;
   scan: while (i < n) {
     const line = lines[i];
@@ -390,6 +415,7 @@ export function scanConnections(lines: string[], start = 0): ConnectionScan {
       for (let j = i; j <= close; j++) {
         if (NON_MARKDOWN_SEPARATOR_RE.test(lines[j])) {
           problem = { index: j, reason: lineProblem(lines[j], false)! };
+          if (fenceExtentAgreed(lines, i, close)) resume = close + 1;
           break scan;
         }
       }
@@ -420,7 +446,7 @@ export function scanConnections(lines: string[], start = 0): ConnectionScan {
   if (problem !== null) {
     edges = [];
     if (heading === -1) {
-      for (let k = problem.index + 1; k < n; k++) {
+      for (let k = resume === -1 ? problem.index + 1 : resume; k < n; k++) {
         if (isConnectionsHeading(lines[k])) {
           heading = k;
           break;

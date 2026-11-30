@@ -1,5 +1,5 @@
 {
-  "description": "Pins the connection rule in cli/schist/ingest.py (CONNECTION_RE, scan_connections, connection_body) and mcp-server/src/markdown-parser.ts (the same names in camelCase). `lines`: CONNECTION_RE on one line. `bodies`: the edges a body yields, the 0-based line of the first problem (null when there is none; a problem means no edges), the 0-based line of the ## Connections heading (null when there is none; after a problem, the first later line of that shape, fenced or not) and the 0-based line that ends the section (the line count when nothing ends it). `files`: whole note files, written to disk as UTF-8 bytes and read back the way each side reads notes (Python read_text, TS readNoteText); `body` is connection_body of the text, which ingest stores in docs.body for the viewer, and `edges` what ingest indexes. mcp-server/tests/connection-marked.test.ts also checks every body and file here against marked 12.0.2. `byte_files`: note files given as bytes (hex): whether they decode as UTF-8 (ingest skips a note that does not; the MCP server refuses it) and the edges ingest indexes.",
+  "description": "Pins the connection rule in cli/schist/ingest.py (CONNECTION_RE, scan_connections, connection_body) and mcp-server/src/markdown-parser.ts (the same names in camelCase). `lines`: CONNECTION_RE on one line. `bodies`: the edges a body yields, the 0-based line of the first problem (null when there is none; a problem means no edges), the 0-based line of the ## Connections heading (null when there is none; after a problem, the first later line of that shape, fenced or not, except that a problem inside a closed fence whose extent readers cannot disagree on (no piece after a separator starts like a fence line) resumes the search after that fence) and the 0-based line that ends the section (the line count when nothing ends it). `files`: whole note files, written to disk as UTF-8 bytes and read back the way each side reads notes (Python read_text, TS readNoteText); `body` is connection_body of the text, which ingest stores in docs.body for the viewer, and `edges` what ingest indexes. mcp-server/tests/connection-marked.test.ts also checks every body and file here against marked 12.0.2. `byte_files`: note files given as bytes (hex): whether they decode as UTF-8 (ingest skips a note that does not; the MCP server refuses it) and the edges ingest indexes.",
   "lines": [
     {
       "name": "plain edge",
@@ -2272,20 +2272,108 @@
       "end": 5
     },
     {
-      "name": "a problem inside a fence: the first heading-shaped line after the problem is the heading, even inside that fence",
+      "name": "a problem inside a fence: a heading-shaped line only inside that fence is not the heading (#901)",
+      "body": "Concept definition.\n\n```text\nexample\u0085text\n## Connections\n```\n",
+      "edges": [],
+      "problem": 3,
+      "heading": null,
+      "end": 6
+    },
+    {
+      "name": "a problem inside a fence: a heading-shaped line only inside that fence, U+2028 and a tilde fence",
+      "body": "~~~\na\u2028b\n## Connections\n~~~\ntext",
+      "edges": [],
+      "problem": 1,
+      "heading": null,
+      "end": 5
+    },
+    {
+      "name": "a problem inside a fence: the heading after that fence is the heading",
       "body": "```\n\u0085\n## Connections\n```\n## Connections\n- a: b",
+      "edges": [],
+      "problem": 1,
+      "heading": 4,
+      "end": 6
+    },
+    {
+      "name": "a problem inside a fence: a heading-shaped line in a later fence is still the heading",
+      "body": "```\n\u0085\n```\n```\n## Connections\n```\n",
+      "edges": [],
+      "problem": 1,
+      "heading": 4,
+      "end": 6
+    },
+    {
+      "name": "a problem inside a fence: a fence-like piece after the separator leaves the extent ambiguous, so the heading line in it is the heading",
+      "body": "```\nx\u0085```\n## Connections\n- a: b\n```",
+      "edges": [],
+      "problem": 1,
+      "heading": 2,
+      "end": 5
+    },
+    {
+      "name": "a problem inside a fence: a tilde-like piece after the separator leaves the extent ambiguous",
+      "body": "~~~\nx\u2028~~~\n## Connections\n~~~",
       "edges": [],
       "problem": 1,
       "heading": 2,
       "end": 4
     },
     {
-      "name": "a problem inside a fence: a heading-shaped line only inside that fence is the heading",
-      "body": "```\n\u0085\n## Connections\n```\ntext",
+      "name": "a problem in an unclosed fence: the heading-shaped line after it is the heading",
+      "body": "```\n\u0085\n## Connections\n- a: b",
+      "edges": [],
+      "problem": 0,
+      "heading": 2,
+      "end": 4
+    },
+    {
+      "name": "a problem outside any fence: a heading-shaped line in a later fence is the heading",
+      "body": "x\u0085\n```\n## Connections\n```",
+      "edges": [],
+      "problem": 0,
+      "heading": 2,
+      "end": 4
+    },
+    {
+      "name": "a problem inside a fence after the section heading: the fenced heading is not the heading",
+      "body": "## Connections\n- a: b\n```\n\u0085\n## Connections\n```",
+      "edges": [],
+      "problem": 3,
+      "heading": 0,
+      "end": 4
+    },
+    {
+      "name": "a problem inside a fence: a backtick, U+0085 and two backticks join into a closing fence for a reader that deletes the separator",
+      "body": "```\nx\u0085y\n`\u0085``\n## Connections\n```\n",
+      "edges": [],
+      "problem": 1,
+      "heading": 3,
+      "end": 5
+    },
+    {
+      "name": "a problem inside a fence: a backtick, VT and two backticks join into a closing fence",
+      "body": "```\n`\u000b``\n## Connections\n```\n",
       "edges": [],
       "problem": 1,
       "heading": 2,
-      "end": 5
+      "end": 4
+    },
+    {
+      "name": "a problem inside a fence: a tilde, U+2028 and two tildes join into a closing fence",
+      "body": "~~~\n~\u2028~~\n## Connections\n~~~\n",
+      "edges": [],
+      "problem": 1,
+      "heading": 2,
+      "end": 4
+    },
+    {
+      "name": "a problem inside a fence: an indented backtick, FS and two backticks join into a closing fence",
+      "body": "```\n  `\u001c``\n## Connections\n```\n",
+      "edges": [],
+      "problem": 1,
+      "heading": 2,
+      "end": 4
     }
   ],
   "files": [
