@@ -1257,3 +1257,16 @@ def test_write_path_probe_reports_timeout(tmp_path, monkeypatch):
     monkeypatch.setattr(subprocess, "run", stall)
     with pytest.raises(SystemExit, match="could not check changes to note.md"):
         git_ops.require_clean_write_path(str(tmp_path), "note.md")
+
+
+def test_uncommitted_markdown_reports_a_rename_by_its_destination_only(tmp_path):
+    repo = tmp_path / "v"
+    repo.mkdir()
+    _init_repo(repo)
+    (repo / "old.md").write_text("one\ntwo\nthree\nfour\n")
+    subprocess.run(["git", "add", "old.md"], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "seed"], cwd=repo, check=True)
+    subprocess.run(["git", "mv", "old.md", "new.md"], cwd=repo, check=True)
+    (repo / "other.md").write_text("x\n")
+
+    assert sorted(git_ops.uncommitted_markdown(str(repo))) == ["new.md", "other.md"]

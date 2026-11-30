@@ -2145,8 +2145,8 @@ def check_hub_sshd_acceptenv(hub_path: Optional[str]) -> CheckResult:
     # usually fails for a non-root doctor run — that's fine, fall through.
     offenders: list[str] = []
     try:
-        eff = subprocess.run([SSHD_BINARY, "-T"], capture_output=True, text=True,
-                             timeout=10)
+        eff = subprocess.run([SSHD_BINARY, "-T"], capture_output=True,
+                             **git_ops._GIT_TEXT, timeout=10)
     except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
         eff = None
     if eff is not None and eff.returncode == 0:
@@ -3580,15 +3580,165 @@ def _mcp_config_entries(vault_path: Optional[str]):
         yield entry
 
 
+# node options that take the next argument as their value, so it is not
+# the script: `node -r dotenv/config dist/index.js`.
+_NODE_VALUE_OPTIONS = frozenset({
+    "-r", "--require", "--import", "--loader", "--experimental-loader",
+    "--env-file", "--env-file-if-exists", "--input-type", "--conditions", "-C",
+    "--title", "--disable-warning", "--watch-path", "--inspect-port",
+    "--openssl-config", "--redirect-warnings",
+    # Listed by `node --help` as taking a value (`--opt=...`).
+    "--allow-fs-read", "--allow-fs-write", "--build-snapshot-config",
+    "--cpu-prof-dir", "--cpu-prof-interval", "--cpu-prof-name",
+    "--diagnostic-dir", "--disable-proto", "--dns-result-order",
+    "--experimental-config-file", "--experimental-default-type",
+    "--experimental-sea-config", "--heap-prof-dir", "--heap-prof-interval",
+    "--heap-prof-name", "--heapsnapshot-near-heap-limit",
+    "--heapsnapshot-signal", "--icu-data-dir", "--inspect-publish-uid",
+    "--localstorage-file", "--max-http-header-size", "--report-dir",
+    "--report-directory", "--report-filename", "--report-signal",
+    "--secure-heap", "--secure-heap-min", "--snapshot-blob",
+    "--tls-cipher-list", "--tls-keylog", "--trace-event-categories",
+    "--trace-event-file-pattern", "--unhandled-rejections", "--use-largepages",
+    "--v8-pool-size",
+})
+
+# node options after which node does not run the script argument: it
+# evaluates inline code, runs a package.json script, runs its test runner,
+# checks syntax, or opens a REPL. Any positional file is then not the server.
+_NODE_NO_SCRIPT_OPTIONS = frozenset({
+    "-e", "--eval", "-p", "--print", "-pe", "-ep", "--run", "--test",
+    "-c", "--check", "-i", "--interactive",
+})
+
+
+def _unwrap_env(command: str, args: list) -> tuple[str, list]:
+    """The command and args an `env` wrapper runs: `env [-i] [-u NAME]
+    [NAME=VALUE ...] node dist/index.js` runs `node dist/index.js`. Any other
+    command is returned unchanged. `env -S` (one string to split) is not
+    split, so its entry finds no server."""
+    if _runner_name(command) != "env":
+        return command, args
+    rest = [str(a) for a in args]
+    while rest:
+        a = rest[0]
+        if a in ("-S", "--split-string") or a.startswith("--split-string="):
+            return "", []
+        if a in ("-u", "--unset", "-C", "--chdir"):
+            rest = rest[2:]
+        elif a.startswith("-") or "=" in a:
+            rest = rest[1:]
+        else:
+            return a, rest[1:]
+    return "", []
+
+
+def _runner_packages(args: list) -> tuple[list[str], list[str]]:
+    """The packages an npx-style runner is told to run (`-p`/`--package`
+    values) and its positional arguments, as _schist_evidence reads them."""
+    packages: list[str] = []
+    positional: list[str] = []
+    it = iter(str(a) for a in args)
+    for a in it:
+        if a in ("-p", "--package"):
+            packages.append(next(it, ""))
+        elif a.startswith("--package="):
+            packages.append(a.split("=", 1)[1])
+        elif a in _NPX_VALUE_OPTIONS:
+            next(it, None)
+        elif not a.startswith("-"):
+            positional.append(a)
+    return packages, positional
+
+
+def _npx_pinned_version(args: list) -> Optional[str]:
+    """The version an npx-style entry pins for @schist/mcp-server
+    (`@schist/mcp-server@0.3.0`, as the package run or a `--package` value),
+    or None when it pins none."""
+    packages, positional = _runner_packages(args)
+    for spec in packages or positional[:1]:
+        m = _SCHIST_NPM_SPEC.fullmatch(spec)
+        if m and m.group(1):
+            return m.group(1)[1:]
+    return None
+
+
+def _package_version(dist_dir: Path) -> Optional[str]:
+    """The version in the package.json beside `dist_dir`, or None."""
+    try:
+        data = json.loads((dist_dir.parent / "package.json").read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, ValueError):
+        return None
+    version = data.get("version") if isinstance(data, dict) else None
+    return version if isinstance(version, str) else None
+
+
+def _node_script(args: list, runner: str = "node") -> Optional[str]:
+    """The script a node-style runner runs: the first argument that is
+    neither an option nor the value of one. Options are read only up to
+    that argument (what follows is the script's own arguments), except
+    that when it is not an existing file (`bun run x.ts`, `tsx watch
+    x.ts`; only for bun and tsx, whose first argument may be a
+    subcommand) the first later argument with a script suffix is taken. For
+    node the first argument is the script, so a missing one stays missing. Long
+    option names are compared with `_` read as `-`, as node does. None
+    when an option makes node run something other than a file (`-e`,
+    `-p`, `--run`, `--test`, ...), since then no argument is the server."""
+    args = [str(a) for a in args]
+    skip_value = False
+    options_done = False
+    first = None
+    later: list[str] = []
+    for a in args:
+        if first is not None:
+            later.append(a)
+            continue
+        if skip_value:
+            skip_value = False
+            continue
+        if a == "--":
+            options_done = True
+            continue
+        if not options_done and a.startswith("-"):
+            name, eq, val = a.partition("=")
+            if name.startswith("--"):
+                name = name.replace("_", "-")
+            if name in _NODE_NO_SCRIPT_OPTIONS:
+                return None
+            skip_value = not eq and name in _NODE_VALUE_OPTIONS
+            continue
+        first = a
+    if first is None:
+        return None
+    try:
+        if Path(first).expanduser().is_file():
+            return first
+    except (OSError, ValueError):
+        return first
+    if runner not in ("bun", "tsx"):
+        return first
+    return next((a for a in later if a.endswith(_SCRIPT_SUFFIXES)), first)
+
+
 def _mcp_server_dist_dir(entry: dict) -> Optional[Path]:
     """The dist/ directory of the server `entry` starts, or None when it
     cannot be found. Follows symlinks: `node <link>` where the link points
     into dist/, and a bare command (a bin link on PATH, found with
-    shutil.which and resolved). `npx` and a command whose target has no
-    dist/ fall back to the npm global install (`npm root -g`)."""
+    shutil.which and resolved). An `env` wrapper is unwrapped. An npx-style
+    runner of a package is not found (it runs from the runner's own cache),
+    and neither is a command whose target has no markdown-parser.js near it."""
+    cwd = entry.get("cwd") if isinstance(entry.get("cwd"), str) and entry.get("cwd") else None
+
     def dist_of(path: Path) -> Optional[Path]:
         try:
-            real = path.expanduser().resolve(strict=True)
+            path = path.expanduser()
+            if not path.is_absolute():
+                # A relative path is read from the client's directory, which
+                # doctor knows only from the entry's `cwd` field.
+                if cwd is None:
+                    return None
+                path = Path(cwd).expanduser() / path
+            real = path.resolve(strict=True)
         except (OSError, RuntimeError, ValueError):
             # ValueError: a path with a NUL byte, from a hand-edited config.
             return None
@@ -3599,33 +3749,39 @@ def _mcp_server_dist_dir(entry: dict) -> Optional[Path]:
                 return d
             if (d / "dist" / "markdown-parser.js").is_file():
                 return d / "dist"
-        return real.parent
+        return None
 
     command = str(entry.get("command") or "")
     args = entry.get("args") if isinstance(entry.get("args"), list) else []
-    base = Path(command).name
-    if base in ("node", "node.exe", "nodejs") or not command:
-        for a in args:
-            a = str(a)
-            if a.startswith("-"):
-                continue
-            found = dist_of(Path(a))
-            if found is not None:
-                return found
-            break
+    command, args = _unwrap_env(command, args)
+    runner = _runner_name(command)
+    if runner in _NODE_RUNNERS or not command:
+        script = _node_script(args, runner)
+        return None if script is None else dist_of(Path(script))
+    if runner in _PACKAGE_RUNNERS:
+        packages, positional = _runner_packages(args)
+        if not packages and len(positional) > 1 and positional[0] in _NODE_RUNNERS:
+            # `npx tsx <script>`: the script is the server.
+            return dist_of(Path(positional[1]))
+        # npx, bunx and pnpx run the package from their own cache, which
+        # doctor cannot read; the npm global install is not what they run.
         return None
-    if base not in ("npx", "npx.cmd"):
-        on_path = shutil.which(command) if os.sep not in command else command
-        if on_path:
-            found = dist_of(Path(on_path))
-            if found is not None:
-                return found
-    from .mcp_locate import _npm_global_entry
+    on_path = shutil.which(command) if os.sep not in command else command
+    return None if not on_path else dist_of(Path(on_path))
 
-    npm = _npm_global_entry()
-    if npm is not None and npm.is_file():
-        return npm.resolve().parent
-    return None
+
+def _relative_server_path(entry: dict, command: str, args: list, runner: str) -> bool:
+    """Whether the entry names its server by a relative path and gives no
+    `cwd`, so the file it starts depends on the client's directory."""
+    if isinstance(entry.get("cwd"), str) and entry.get("cwd"):
+        return False
+    if runner in _NODE_RUNNERS or not command:
+        script = _node_script(args, runner)
+    elif os.sep in command:
+        script = command
+    else:
+        return False
+    return bool(script) and not Path(script).expanduser().is_absolute()
 
 
 def _extract_mcp_required_columns(dist_dir: Path) -> Optional[set[str]]:
@@ -3749,7 +3905,7 @@ def _gui_launch_path() -> str:
         try:
             out = subprocess.run(
                 ["launchctl", "getenv", "PATH"],
-                capture_output=True, text=True, timeout=5,
+                capture_output=True, **git_ops._GIT_TEXT, timeout=5,
             )
             # Unset prints nothing and still exits 0 — treat blank as unset
             # rather than as an empty PATH (`core.hooksPath=""` lesson: the
@@ -3932,6 +4088,36 @@ def check_mcp_connections_rule(vault_path: Optional[str]) -> CheckResult:
     # A configured server whose rule cannot be read is reported, not
     # skipped: an old server is exactly the skew this check is for.
     dist_dir = _mcp_server_dist_dir(entry)
+    command, args = _unwrap_env(
+        str(entry.get("command") or ""),
+        entry.get("args") if isinstance(entry.get("args"), list) else [],
+    )
+    runner = _runner_name(command)
+    pinned = _npx_pinned_version(args) if runner in _PACKAGE_RUNNERS else None
+    if pinned is not None:
+        installed = None if dist_dir is None else _package_version(dist_dir)
+        if installed != pinned:
+            return CheckResult(
+                "WARN", name,
+                f"{runner} runs @schist/mcp-server@{pinned} from its own cache, which doctor "
+                "cannot read, so its ## Connections rule is unknown"
+                + ("" if installed is None else f" (the npm global install is {installed})"),
+                fix=(
+                    "Pin the MCP config to the version installed with the CLI, or drop the "
+                    "pin, then restart the MCP client."
+                ),
+            )
+    if dist_dir is None and _relative_server_path(entry, command, args, runner):
+        return CheckResult(
+            "WARN", name,
+            "the configured MCP server is started from a relative path "
+            f"({entry.get('command')!r} {entry.get('args')!r}) and doctor does not know the "
+            "MCP client's working directory, so its ## Connections rule is unknown",
+            fix=(
+                "Use an absolute path to the server script in the MCP config (or set the "
+                "entry's `cwd`), then restart the MCP client."
+            ),
+        )
     if dist_dir is None:
         return CheckResult(
             "WARN", name,

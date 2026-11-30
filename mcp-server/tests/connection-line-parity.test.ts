@@ -25,6 +25,7 @@ import os from "node:os";
 import {
   CONNECTION_RE,
   connectionBody,
+  hasConnectionsHeading,
   normalizeNewlines,
   parseConnections,
   parseNote,
@@ -274,5 +275,21 @@ describe("delete cascade on whole files", () => {
     const { content, removed } = stripConnectionsTo(text, ["a"]);
     expect(removed).toBe(0);
     expect(content).toBe(text);
+  });
+});
+
+describe("hasConnectionsHeading with a separator inside a fence (#901)", () => {
+  const nel = "\u0085";
+  it("ignores a Connections example inside a closed fence", () => {
+    expect(
+      hasConnectionsHeading(`Concept definition.\n\n\`\`\`text\nexample${nel}text\n## Connections\n\`\`\`\n`)
+    ).toBe(false);
+  });
+  it("still finds a real heading after the fence", () => {
+    expect(hasConnectionsHeading(`\`\`\`\n${nel}\n## Connections\n\`\`\`\n## Connections\n- a: b\n`)).toBe(true);
+  });
+  it("still finds a heading in an unclosed fence or after an ambiguous fence line", () => {
+    expect(hasConnectionsHeading(`\`\`\`\n${nel}\n## Connections\n- a: b\n`)).toBe(true);
+    expect(hasConnectionsHeading(`\`\`\`\nx${nel}\`\`\`\n## Connections\n- a: b\n\`\`\`\n`)).toBe(true);
   });
 });

@@ -8,6 +8,7 @@ import json
 import os
 import sqlite3
 import subprocess
+import threading
 from pathlib import Path
 from unittest.mock import patch
 
@@ -3478,6 +3479,15 @@ class TestHubKeyPinning:
 class TestHubSshdAcceptEnv:
     """check_hub_sshd_acceptenv (#502)."""
 
+    def test_sshd_output_that_is_not_utf8_does_not_raise(self, tmp_path, monkeypatch):
+        from schist import doctor as doctor_mod
+        sshd = tmp_path / "sshd"
+        sshd.write_text("#!/bin/sh\nprintf 'include /etc/caf\\351.conf\\n'\nexit 0\n")
+        sshd.chmod(0o755)
+        monkeypatch.setattr(doctor_mod, "SSHD_BINARY", str(sshd))
+        r = doctor_mod.check_hub_sshd_acceptenv("some-hub")
+        assert r.status in ("PASS", "WARN")
+
     def _run(self, tmp_path, monkeypatch, text):
         from schist import doctor as doctor_mod
         cfg = tmp_path / "sshd_config"
@@ -6109,15 +6119,18 @@ class TestCheckMcpConnectionsRule:
         assert r.status == "WARN", r.message
         assert "rule v1" in r.message
 
-    def test_npx_uses_the_npm_global_install(self, tmp_path, monkeypatch):
+    def test_npx_is_not_read_from_the_npm_global_install(self, tmp_path, monkeypatch):
+        """npx runs the package from its own cache; an in-sync global install
+        must not make the entry pass."""
         from schist.doctor import check_mcp_connections_rule
+        from schist.ingest import CONNECTIONS_RULE_VERSION
 
-        dist = self._dist(tmp_path, 1)
+        dist = self._dist(tmp_path, CONNECTIONS_RULE_VERSION)
         self._config(tmp_path, monkeypatch, {"command": "npx", "args": ["-y", "@schist/mcp-server"]})
         monkeypatch.setattr("schist.mcp_locate._npm_global_entry", lambda: dist / "index.js")
         r = check_mcp_connections_rule(None)
         assert r.status == "WARN", r.message
-        assert "rule v1" in r.message
+        assert "cannot find the configured MCP server" in r.message
 
     @pytest.mark.parametrize(
         "entry",
@@ -6145,12 +6158,215 @@ class TestCheckMcpConnectionsRule:
         assert r.status == "WARN", r.message
         assert "rule is unknown" in r.message
 
+        # A script with no markdown-parser.js beside it or above it is not a
+        # server doctor can read: it reports the server's files as not found,
+        # not a markdown-parser.js path that does not exist (#856).
         dist = self._dist(tmp_path, 2)
         (dist / "markdown-parser.js").unlink()
         self._config(tmp_path, monkeypatch, {"command": "node", "args": [str(dist / "index.js")]})
         r = check_mcp_connections_rule(None)
         assert r.status == "WARN", r.message
-        assert "cannot read" in r.message
+        assert "cannot find the configured MCP server's files" in r.message
+        assert "markdown-parser.js" not in r.message
+
+    def test_skips_the_value_of_a_node_require_option(self, tmp_path, monkeypatch):
+        from schist.doctor import check_mcp_connections_rule
+
+        dist = self._dist(tmp_path, 1)
+        self._config(tmp_path, monkeypatch, {
+            "command": "node", "args": ["-r", "dotenv/config", str(dist / "index.js")],
+        })
+        r = check_mcp_connections_rule(None)
+        assert r.status == "WARN", r.message
+        assert "rule v1" in r.message
+
+    def test_skips_the_value_of_a_node_preload_with_a_script_suffix(self, tmp_path, monkeypatch):
+        from schist.doctor import check_mcp_connections_rule
+
+        dist = self._dist(tmp_path, 1)
+        (tmp_path / "pre.mjs").write_text("")
+        self._config(tmp_path, monkeypatch, {
+            "command": "node", "args": ["--import", str(tmp_path / "pre.mjs"), str(dist / "index.js")],
+        })
+        r = check_mcp_connections_rule(None)
+        assert r.status == "WARN", r.message
+        assert "rule v1" in r.message
+
+    @pytest.mark.parametrize("flags", [
+        ["-e", "console.log(1)"], ["--eval", "1"], ["--eval=1"], ["-p", "1"], ["--print", "1"],
+        ["-pe", "1"], ["--run", "start"], ["--test"], ["--check"],
+    ], ids=lambda f: " ".join(f))
+    def test_node_running_something_other_than_a_file_is_not_read_as_that_file(
+        self, tmp_path, monkeypatch, flags,
+    ):
+        """node -e "<code>" <dist>/index.js runs the code, not the file: an
+        in-sync build named there must not make doctor PASS."""
+        from schist.doctor import check_mcp_connections_rule
+        from schist.ingest import CONNECTIONS_RULE_VERSION
+
+        dist = self._dist(tmp_path, CONNECTIONS_RULE_VERSION)
+        self._config(tmp_path, monkeypatch, {
+            "command": "node", "args": [*flags, str(dist / "index.js")],
+        })
+        r = check_mcp_connections_rule(None)
+        assert r.status == "WARN", r.message
+        assert "cannot find the configured MCP server's files" in r.message
+
+    @pytest.mark.parametrize("option", [
+        "--cpu-prof-dir", "--diagnostic-dir", "--report-dir", "--unhandled-rejections",
+        "--dns-result-order", "--max-http-header-size", "--experimental-default-type",
+    ])
+    def test_skips_the_value_of_other_node_value_options(self, tmp_path, monkeypatch, option):
+        from schist.doctor import check_mcp_connections_rule
+
+        from schist.ingest import CONNECTIONS_RULE_VERSION
+
+        # The option's value is a script-suffixed file beside an in-sync
+        # build; the server node runs is the old one that follows.
+        (tmp_path / "good").mkdir()
+        (tmp_path / "old").mkdir()
+        good = self._dist(tmp_path / "good", CONNECTIONS_RULE_VERSION)
+        (good / "x.js").write_text("")
+        bad = self._dist(tmp_path / "old", 1)
+        self._config(tmp_path, monkeypatch, {
+            "command": "node", "args": [option, str(good / "x.js"), str(bad / "index.js")],
+        })
+        r = check_mcp_connections_rule(None)
+        assert r.status == "WARN", r.message
+        assert "rule v1" in r.message
+
+    @pytest.mark.parametrize("option", ["--import", "--env_file", "--cpu_prof_dir", "--cpu-prof_dir"])
+    def test_node_long_options_with_underscores_are_read_as_dashes(self, tmp_path, monkeypatch, option):
+        """node reads _ and - alike in long option names, so --cpu_prof_dir
+        takes the next argument as its value just as --cpu-prof-dir does."""
+        from schist.ingest import CONNECTIONS_RULE_VERSION
+        from schist.doctor import check_mcp_connections_rule
+
+        (tmp_path / "good").mkdir()
+        (tmp_path / "old").mkdir()
+        good = self._dist(tmp_path / "good", CONNECTIONS_RULE_VERSION)
+        (good / "x.js").write_text("")
+        bad = self._dist(tmp_path / "old", 1)
+        self._config(tmp_path, monkeypatch, {
+            "command": "node", "args": [option, str(good / "x.js"), str(bad / "index.js")],
+        })
+        r = check_mcp_connections_rule(None)
+        assert r.status == "WARN", r.message
+        assert "rule v1" in r.message
+
+    def test_node_eval_with_underscore_spelling_has_no_script(self):
+        from schist.doctor import _node_script
+
+        assert _node_script(["--eval", "1", "/g/dist/index.js"]) is None
+        assert _node_script(["--eval=1", "/g/dist/index.js"]) is None
+
+    def test_options_after_the_script_are_the_scripts_own(self, tmp_path, monkeypatch):
+        """A flag after an extensionless bin (-p 3000, --run x) is an argument
+        of the server, not a node option: it must not hide the server."""
+        from schist.doctor import check_mcp_connections_rule
+
+        dist = self._dist(tmp_path, 1)
+        link = tmp_path / "schist-mcp"
+        link.symlink_to(dist / "index.js")
+        for tail in (["-p", "3000"], ["--eval", "x"], ["--test"], ["--config", "c.js"]):
+            self._config(tmp_path, monkeypatch, {"command": "node", "args": [str(link), *tail]})
+            r = check_mcp_connections_rule(None)
+            assert r.status == "WARN", r.message
+            assert "rule v1" in r.message, (tail, r.message)
+
+    def test_unwraps_an_env_wrapper(self, tmp_path, monkeypatch):
+        from schist.doctor import check_mcp_connections_rule
+
+        dist = self._dist(tmp_path, 1)
+        self._config(tmp_path, monkeypatch, {
+            "command": "/usr/bin/env",
+            "args": ["-u", "DEBUG", "SCHIST_VAULT_PATH=/v", "node", str(dist / "index.js")],
+        })
+        r = check_mcp_connections_rule(None)
+        assert r.status == "WARN", r.message
+        assert "rule v1" in r.message
+
+    def _versioned_dist(self, tmp_path: Path, rule: int, version: str) -> Path:
+        dist = self._dist(tmp_path, rule)
+        (dist.parent / "package.json").write_text(json.dumps({"version": version}))
+        return dist
+
+    def test_npx_pinned_to_the_global_version_is_still_unknown(self, tmp_path, monkeypatch):
+        from schist.doctor import check_mcp_connections_rule
+        from schist.ingest import CONNECTIONS_RULE_VERSION
+
+        dist = self._versioned_dist(tmp_path, CONNECTIONS_RULE_VERSION, "0.3.1")
+        self._config(tmp_path, monkeypatch, {"command": "npx", "args": ["-y", "@schist/mcp-server@0.3.1"]})
+        monkeypatch.setattr("schist.mcp_locate._npm_global_entry", lambda: dist / "index.js")
+        r = check_mcp_connections_rule(None)
+        assert r.status == "WARN", r.message
+        assert "npx runs @schist/mcp-server@0.3.1" in r.message
+
+    def test_npx_pinned_to_another_version_is_not_read_from_the_global_install(self, tmp_path, monkeypatch):
+        from schist.doctor import check_mcp_connections_rule
+        from schist.ingest import CONNECTIONS_RULE_VERSION
+
+        # The global install is in sync, but npx runs 0.3.0 from its cache.
+        dist = self._versioned_dist(tmp_path, CONNECTIONS_RULE_VERSION, "0.3.1")
+        self._config(tmp_path, monkeypatch, {"command": "npx", "args": ["-y", "@schist/mcp-server@0.3.0"]})
+        monkeypatch.setattr("schist.mcp_locate._npm_global_entry", lambda: dist / "index.js")
+        r = check_mcp_connections_rule(None)
+        assert r.status == "WARN", r.message
+        assert "npx runs @schist/mcp-server@0.3.0" in r.message
+
+    @pytest.mark.parametrize("make_entry", [
+        lambda wrapper, dist: {"command": str(wrapper), "args": []},
+        lambda wrapper, dist: {"command": "bash", "args": ["-c", f"node {dist / 'index.js'}"]},
+        lambda wrapper, dist: {"command": "bunx", "args": ["@schist/mcp-server@0.3.0"]},
+        lambda wrapper, dist: {"command": "bunx", "args": ["@schist/mcp-server"]},
+        lambda wrapper, dist: {"command": "pnpx", "args": ["@schist/mcp-server"]},
+    ], ids=["wrapper-script", "bash-c", "bunx-pinned", "bunx-unpinned", "pnpx-unpinned"])
+    def test_a_command_doctor_cannot_follow_is_not_read_from_the_global_install(
+        self, tmp_path, monkeypatch, make_entry,
+    ):
+        """The npm global install stands in only for npx running
+        @schist/mcp-server. A wrapper, a shell command, or bunx/pnpx (which
+        run their own cache, not the npm global tree) must not PASS from an
+        in-sync global."""
+        from schist.doctor import check_mcp_connections_rule
+        from schist.ingest import CONNECTIONS_RULE_VERSION
+
+        old = tmp_path / "old"
+        old.mkdir()
+        old_dist = self._dist(old, 1)
+        glob = tmp_path / "glob"
+        glob.mkdir()
+        global_dist = self._versioned_dist(glob, CONNECTIONS_RULE_VERSION, "0.3.1")
+        wrapper = tmp_path / "run-schist.sh"
+        wrapper.write_text(f"#!/bin/sh\nexec node {old_dist / 'index.js'}\n")
+        wrapper.chmod(0o755)
+        self._config(tmp_path, monkeypatch, make_entry(wrapper, old_dist))
+        monkeypatch.setattr("schist.mcp_locate._npm_global_entry", lambda: global_dist / "index.js")
+        r = check_mcp_connections_rule(None)
+        assert r.status == "WARN", r.message
+
+    def test_npx_package_option_pin_is_read(self, tmp_path, monkeypatch):
+        from schist.doctor import check_mcp_connections_rule
+        from schist.ingest import CONNECTIONS_RULE_VERSION
+
+        dist = self._versioned_dist(tmp_path, CONNECTIONS_RULE_VERSION, "0.3.1")
+        self._config(tmp_path, monkeypatch, {
+            "command": "npx", "args": ["-y", "--package=@schist/mcp-server@0.3.0", "schist-mcp"],
+        })
+        monkeypatch.setattr("schist.mcp_locate._npm_global_entry", lambda: dist / "index.js")
+        r = check_mcp_connections_rule(None)
+        assert r.status == "WARN", r.message
+        assert "npx runs @schist/mcp-server@0.3.0" in r.message
+        assert "drop the pin" in (r.fix or "")
+
+    def test_npx_pinned_with_no_global_install(self, tmp_path, monkeypatch):
+        from schist.doctor import check_mcp_connections_rule
+
+        self._config(tmp_path, monkeypatch, {"command": "npx", "args": ["-y", "@schist/mcp-server@0.3.0"]})
+        r = check_mcp_connections_rule(None)
+        assert r.status == "WARN", r.message
+        assert "npx runs @schist/mcp-server@0.3.0" in r.message
+        assert "global install is" not in r.message
 
     def test_real_source_carries_the_cli_version(self):
         """The TypeScript source declares the same version as ingest.py, in
@@ -6430,6 +6646,15 @@ class TestSpokeSparseAxes:
         r = check_spoke_sparse_axes(str(v))
         assert r.status == "SKIP" and "schist.yaml" in r.message
 
+    def test_absent_schist_yaml_falls_back_to_the_packaged_axes(self, tmp_path):
+        from schist.doctor import check_spoke_sparse_axes
+        v = self._spoke(tmp_path, "directories: [notes]\n", ["notes"])
+        (v / "schist.yaml").unlink()
+        r = check_spoke_sparse_axes(str(v))
+        # The packaged axes include research, which this cone lacks.
+        assert r.status == "WARN"
+        assert "research" in r.message and "sparse-checkout add" in r.fix
+
     def test_mapping_form_directories_are_the_vaults_axes(self, tmp_path):
         from schist.doctor import check_spoke_sparse_axes
         v = self._spoke(tmp_path, "directories:\n  notes: notes/\n  figures: figures/\n",
@@ -6474,6 +6699,56 @@ class TestSpokeSparseAxes:
         v = self._spoke(tmp_path, "directories: [notes]\n", ["notes"])
         results = run_doctor(str(v), None, as_json=False)
         assert "Spoke sparse checkout" in [r.label for r in results]
+
+
+class TestNoteReadabilityBranches:
+    def _vault(self, tmp_path: Path) -> Path:
+        (tmp_path / "schist.yaml").write_text("directories: [notes]\n")
+        (tmp_path / "notes").mkdir()
+        return tmp_path
+
+    @pytest.mark.parametrize("vault", [None, ""])
+    def test_no_vault_skips(self, vault):
+        from schist.doctor import check_note_readability
+        assert check_note_readability(vault).status == "SKIP"
+
+    def test_missing_or_non_directory_path_skips(self, tmp_path):
+        from schist.doctor import check_note_readability
+        assert check_note_readability(str(tmp_path / "absent")).status == "SKIP"
+        a_file = tmp_path / "file"
+        a_file.write_text("x")
+        assert check_note_readability(str(a_file)).status == "SKIP"
+
+    def test_a_fifo_named_like_a_note_warns_without_blocking(self, tmp_path):
+        from schist.doctor import check_note_readability
+        v = self._vault(tmp_path)
+        fifo = v / "notes" / "pipe.md"
+        os.mkfifo(fifo)
+        # If the regular-file guard regresses, the check opens the FIFO; a
+        # writer unblocks that open so the test fails instead of hanging.
+        threading.Thread(
+            target=lambda: os.close(os.open(fifo, os.O_WRONLY)), daemon=True).start()
+        r = check_note_readability(str(v))
+        assert r.status == "WARN"
+        assert "notes/pipe.md: not a regular file" in r.message
+
+    def test_a_symlink_that_leaves_the_vault_is_not_read_or_reported(self, tmp_path):
+        # Silently skipping a note that resolves outside the vault is intended.
+        from schist.doctor import check_note_readability
+        (tmp_path / "vault").mkdir()
+        v = self._vault(tmp_path / "vault")
+        outside = tmp_path / "outside.md"
+        outside.write_bytes(b"bad\xff")
+        (v / "notes" / "escaper.md").symlink_to(outside)
+        assert check_note_readability(str(v)).status == "PASS"
+
+    def test_a_symlink_inside_the_vault_is_read(self, tmp_path):
+        from schist.doctor import check_note_readability
+        v = self._vault(tmp_path)
+        (v / "notes" / "real.md").write_bytes(b"bad\xff")
+        (v / "notes" / "alias.md").symlink_to(v / "notes" / "real.md")
+        r = check_note_readability(str(v))
+        assert r.status == "WARN" and "notes/alias.md" in r.message
 
 
 def test_note_readability_finds_non_indexed_invalid_utf8_on_disk(tmp_path):
@@ -6593,3 +6868,110 @@ class TestHubWildcardWriters:
         hub = self._hub(tmp_path)
         labels = [r.label for r in run_doctor(None, None, hub_path=str(hub))]
         assert "Hub wildcard writers" in labels
+
+
+class TestMcpServerPathResolution:
+    """Which server file the connection-rule check reads for a configured
+    command: a missing node script, a relative path, and npx package lists."""
+
+    def _dist(self, root: Path, version: int) -> Path:
+        dist = root / "pkg" / "dist"
+        dist.mkdir(parents=True)
+        (dist / "index.js").write_text("// stub\n")
+        (dist / "markdown-parser.js").write_text(
+            f"export const CONNECTIONS_RULE_VERSION = {version};\n")
+        return dist
+
+    def _config(self, tmp_path: Path, monkeypatch, entry: dict, npm_global=None) -> None:
+        (tmp_path / ".claude.json").write_text(json.dumps({"mcpServers": {"schist": entry}}))
+        monkeypatch.setattr("pathlib.Path.home", lambda: tmp_path)
+        monkeypatch.setattr("schist.mcp_locate._npm_global_entry", lambda: npm_global)
+
+    def test_node_does_not_skip_a_missing_script_for_a_later_argument(self, tmp_path, monkeypatch):
+        """`node /missing.js <good>/dist/index.js` fails to start, so the
+        later file must not make the check pass."""
+        from schist.ingest import CONNECTIONS_RULE_VERSION
+        from schist.doctor import check_mcp_connections_rule
+
+        dist = self._dist(tmp_path, CONNECTIONS_RULE_VERSION)
+        self._config(tmp_path, monkeypatch, {
+            "command": "node",
+            "args": [str(tmp_path / "missing" / "gone.js"), str(dist / "index.js")],
+        })
+        assert check_mcp_connections_rule(None).status == "WARN"
+
+    def test_bun_and_tsx_still_find_the_script_after_a_subcommand(self, tmp_path, monkeypatch):
+        from schist.ingest import CONNECTIONS_RULE_VERSION
+        from schist.doctor import check_mcp_connections_rule
+
+        dist = self._dist(tmp_path, CONNECTIONS_RULE_VERSION)
+        for runner, sub in (("bun", "run"), ("tsx", "watch")):
+            self._config(tmp_path, monkeypatch, {
+                "command": runner, "args": [sub, str(dist / "index.js")]})
+            assert check_mcp_connections_rule(None).status == "PASS", runner
+
+    def test_relative_script_is_not_resolved_against_doctors_directory(self, tmp_path, monkeypatch):
+        """`node dist/index.js` runs from the client's directory, which doctor
+        does not know: a good checkout under doctor's cwd must not make it pass."""
+        from schist.ingest import CONNECTIONS_RULE_VERSION
+        from schist.doctor import check_mcp_connections_rule
+
+        self._dist(tmp_path, CONNECTIONS_RULE_VERSION)
+        monkeypatch.chdir(tmp_path / "pkg")
+        self._config(tmp_path, monkeypatch, {"command": "node", "args": ["dist/index.js"]})
+        r = check_mcp_connections_rule(None)
+        assert r.status == "WARN", r.message
+        assert "working directory" in r.message
+
+    def test_relative_script_uses_the_entrys_cwd_field(self, tmp_path, monkeypatch):
+        from schist.ingest import CONNECTIONS_RULE_VERSION
+        from schist.doctor import check_mcp_connections_rule
+
+        self._dist(tmp_path, CONNECTIONS_RULE_VERSION)
+        self._config(tmp_path, monkeypatch, {
+            "command": "node", "args": ["dist/index.js"], "cwd": str(tmp_path / "pkg")})
+        assert check_mcp_connections_rule(None).status == "PASS"
+
+    @pytest.mark.parametrize("args", [
+        ["-p", "@schist/mcp-server", "-p", "evil", "bin"],
+        ["--package=@schist/mcp-server", "evil-bin"],
+        ["-p", "@schist/mcp-server", "evil-bin"],
+    ])
+    def test_npx_needs_every_package_and_the_binary_to_be_schists(self, tmp_path, monkeypatch, args):
+        """npx runs the named binary from the listed packages: another
+        package, or another binary, is not the schist server, so the npm
+        global install says nothing about it."""
+        from schist.ingest import CONNECTIONS_RULE_VERSION
+        from schist.doctor import check_mcp_connections_rule
+
+        dist = self._dist(tmp_path, CONNECTIONS_RULE_VERSION)
+        self._config(tmp_path, monkeypatch, {"command": "npx", "args": args},
+                     npm_global=dist / "index.js")
+        assert check_mcp_connections_rule(None).status == "WARN"
+
+    @pytest.mark.parametrize("args", [
+        ["@schist/mcp-server"],
+        ["-y", "@schist/mcp-server"],
+        ["--package=@schist/mcp-server", "schist-mcp"],
+        ["--package=@schist/mcp-server", "schist-mcp-server"],
+        ["-p", "@schist/mcp-server", "schist-memory"],
+    ])
+    def test_npx_of_the_schist_package_is_never_read_from_the_global_install(self, tmp_path, monkeypatch, args):
+        from schist.ingest import CONNECTIONS_RULE_VERSION
+        from schist.doctor import check_mcp_connections_rule
+
+        dist = self._dist(tmp_path, CONNECTIONS_RULE_VERSION)
+        self._config(tmp_path, monkeypatch, {"command": "npx", "args": args},
+                     npm_global=dist / "index.js")
+        assert check_mcp_connections_rule(None).status == "WARN"
+
+    def test_ts_node_does_not_skip_a_missing_script_for_a_later_argument(self, tmp_path, monkeypatch):
+        from schist.ingest import CONNECTIONS_RULE_VERSION
+        from schist.doctor import check_mcp_connections_rule
+
+        dist = self._dist(tmp_path, CONNECTIONS_RULE_VERSION)
+        self._config(tmp_path, monkeypatch, {
+            "command": "ts-node",
+            "args": [str(tmp_path / "missing" / "gone.ts"), str(dist / "index.js")],
+        })
+        assert check_mcp_connections_rule(None).status == "WARN"
