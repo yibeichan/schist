@@ -165,7 +165,8 @@ class ViewerServer(http.server.ThreadingHTTPServer):
         return self._git('rev-parse', 'HEAD')
 
     def _git(self, *args: str) -> str:
-        r = subprocess.run(['git', '-C', str(self.vault), *args], capture_output=True, text=True)
+        r = subprocess.run(['git', '-C', str(self.vault), *args], capture_output=True,
+                           encoding='utf-8', errors='replace')
         return r.stdout.strip() if r.returncode == 0 else ''
 
     def pulls(self) -> bool:
@@ -268,7 +269,8 @@ class ViewerServer(http.server.ThreadingHTTPServer):
         if shutil.which('nice'):
             cmd = ['nice', '-n', '10', *cmd]
         try:
-            r = subprocess.run(cmd, capture_output=True, text=True, timeout=BUILD_TIMEOUT_S,
+            r = subprocess.run(cmd, capture_output=True, encoding='utf-8', errors='replace',
+                               timeout=BUILD_TIMEOUT_S,
                                stdin=subprocess.DEVNULL)
         except subprocess.TimeoutExpired:
             shutil.rmtree(self.staging, ignore_errors=True)

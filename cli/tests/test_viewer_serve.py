@@ -583,6 +583,50 @@ class TestServer:
         assert not srv.build_lock.locked() and not srv.staging.exists()
         assert (srv.out / 'index.html').read_bytes() == page
 
+    def test_non_utf8_build_failure_is_reported_not_raised(self, server, monkeypatch):
+        # A note name that is not UTF-8 reaches the build's stderr as raw bytes.
+        srv, base = server
+        real_run = subprocess.run
+        script = "import sys; sys.stderr.buffer.write(b'build failed: bad name \\xff\\xfe\\n'); sys.exit(1)"
+
+        def bad_build(cmd, **kw):
+            if 'build' in cmd:
+                return real_run([sys.executable, '-c', script], **kw)
+            return real_run(cmd, **kw)
+        monkeypatch.setattr(serve_mod.subprocess, 'run', bad_build)
+        code, body = _req(base + '/api/rebuild', 'POST', {'X-Schist-Rebuild': '1'})
+        out = json.loads(body)
+        assert code == 500 and out['ok'] is False and 'bad name' in out['log']
+        assert not srv.build_lock.locked()
+
+    def test_non_utf8_build_output_does_not_fail_a_good_build(self, server, monkeypatch):
+        srv, base = server
+        real_run = subprocess.run
+        script = ("import sys, pathlib; out = pathlib.Path(sys.argv[1]); out.mkdir(parents=True); "
+                  "(out / 'index.html').write_text('<html></html>'); "
+                  "sys.stdout.buffer.write(b'built \\xff\\xfe\\n')")
+
+        def good_build(cmd, **kw):
+            if 'build' in cmd:
+                return real_run([sys.executable, '-c', script, str(srv.staging)], **kw)
+            return real_run(cmd, **kw)
+        monkeypatch.setattr(serve_mod.subprocess, 'run', good_build)
+        code, body = _req(base + '/api/rebuild', 'POST', {'X-Schist-Rebuild': '1'})
+        out = json.loads(body)
+        assert code == 200 and out['ok'] is True and 'built' in out['log']
+
+    def test_non_utf8_git_output_does_not_raise(self, server, monkeypatch):
+        srv, _ = server
+        real_run = subprocess.run
+
+        def odd_git(cmd, **kw):
+            if cmd[0] == 'git':
+                return real_run([sys.executable, '-c',
+                                 "import sys; sys.stdout.buffer.write(b'ab\\xff\\n')"], **kw)
+            return real_run(cmd, **kw)
+        monkeypatch.setattr(serve_mod.subprocess, 'run', odd_git)
+        assert srv.vault_head().startswith('ab')
+
     def test_startup_removes_stamp_temps_of_dead_processes(self, server):
         srv, _ = server
         d = srv.stamp.parent
