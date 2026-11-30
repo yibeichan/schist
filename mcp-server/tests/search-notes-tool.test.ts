@@ -491,6 +491,43 @@ describe("search_notes tool — LIKE wildcards are escaped (#225 / #229)", () =>
     expect(r.results.map((row) => row.id)).toEqual(["notes/snake.md"]);
   });
 
+  it("tag filter written as #tag matches the stored normalized tag (#483)", async () => {
+    const db = new Database(path.join(vaultRoot, ".schist", "schist.db"));
+    try {
+      db.prepare(
+        `INSERT INTO docs (id, title, body, tags, scope) VALUES (?, ?, 'haystack body', ?, 'global')`,
+      ).run("notes/graph.md", "Graph", '["graph"]');
+    } finally {
+      db.close();
+    }
+    for (const tag of ["#graph", "##graph", " #graph ", "graph"]) {
+      const r = await search_notes(vaultRoot, { query: "haystack", tags: [tag] });
+      if (!("results" in r)) throw new Error(`unexpected error: ${JSON.stringify(r)}`);
+      expect(r.results.map((row) => row.id)).toEqual(["notes/graph.md"]);
+    }
+  });
+
+  it("rejects a tags filter with an empty or non-string element (#483)", async () => {
+    const r = await search_notes(vaultRoot, { query: "haystack", tags: ["  #  "] });
+    expect(r).toEqual({ error: "VALIDATION_ERROR", message: expect.stringContaining("non-empty tags") });
+  });
+
+  it("tags: null is the same as omitting the filter (#483)", async () => {
+    const db = new Database(path.join(vaultRoot, ".schist", "schist.db"));
+    try {
+      db.prepare(
+        `INSERT INTO docs (id, title, body, tags, scope) VALUES (?, ?, 'haystack body', ?, 'global')`,
+      ).run("notes/graph.md", "Graph", '["graph"]');
+    } finally {
+      db.close();
+    }
+    const omitted = await search_notes(vaultRoot, { query: "haystack" });
+    const nulled = await search_notes(vaultRoot, { query: "haystack", tags: null as unknown as string[] });
+    if (!("results" in omitted)) throw new Error(`unexpected error: ${JSON.stringify(omitted)}`);
+    expect(omitted.results.map((row) => row.id)).toEqual(["notes/graph.md"]);
+    expect(nulled).toEqual(omitted);
+  });
+
   it("scope=inherit sub-scope match escapes `_` so a sibling scope can't leak (#229)", async () => {
     const dir = await fs.mkdtemp(path.join(os.tmpdir(), "schist-sn-scopeesc-test-"));
     try {

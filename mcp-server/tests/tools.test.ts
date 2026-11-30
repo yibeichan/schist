@@ -16,7 +16,7 @@ import { get_note, loadVaultConfig, create_note, create_concept, update_note, de
 import { writeMutex } from "../src/git-writer.js";
 import Database from "better-sqlite3";
 import { INDEX_SCHEMA_VERSION, memoryDbPath } from "../src/sqlite-reader.js";
-import { frontmatterLength, parseConnections, parseNote } from "../src/markdown-parser.js";
+import { frontmatterLength, parseConnections, parseNote, isRoundTrippableTarget } from "../src/markdown-parser.js";
 import { localSchistWrapperScript, spawnHolder } from "./local-schist-bin.js";
 
 const __filename = fileURLToPath(import.meta.url);
@@ -4276,6 +4276,23 @@ describe("default.yaml drift detection", () => {
 // create_note — ACL enforcement against vault.yaml (#155)
 // ---------------------------------------------------------------------------
 
+it("create_note keeps a '## Connections' inside a code fence or mid-line when adding connections (#732)", async () => {
+  const vault = await makeTempVault();
+  const config = await loadVaultConfig(vault);
+  const body = "Intro mentions ## Connections inline.\n\n```ts\nconst s = \"new body\\n\\n## Connections\\n\";\n## Connections\n- extends: fake\n```\n\n## Next section\n\nkept text\n";
+  const created = await create_note(
+    vault,
+    { owner: TEST_AGENT, title: "Fence732", body, directory: "notes", connections: [{ target: "notes/x.md", type: "extends" }] },
+    config,
+  ) as { id: string };
+  const text = await fs.readFile(path.join(vault, created.id), "utf-8");
+  expect(text).toContain("kept text");
+  expect(text).toContain("Intro mentions ## Connections inline.");
+  expect(text).toContain("- extends: fake");
+  expect(text).toContain("## Next section");
+  expect(text.trimEnd().endsWith("- extends: notes/x.md")).toBe(true);
+}, 30000);
+
 describe("create_note ACL enforcement (#155)", () => {
   // Hermeticity: the ACL identity now resolves from SCHIST_IDENTITY / GL_USER
   // (mirroring the hub), falling back to owner only when neither is set. These
@@ -5316,9 +5333,23 @@ describe("delete_note", () => {
       // a claimant whose frontmatter cannot be read counts
       { files: { "concepts/broken.md": "---js\n{ concept: 'x' }\n---\nb\n", "Concepts/x.md": plain }, slug: "x", deleted: "Concepts/x.md", owner: false },
       { files: { "notes/alias.md": keyed("x"), "concepts/x.md": plain }, slug: "x", deleted: "concepts/x.md", owner: false },
+      // nested concept files (#918)
+      { files: two("concepts/x.md", "concepts/sub/x.md"), slug: "x", deleted: "concepts/sub/x.md", owner: false },
+      { files: two("concepts/x.md", "concepts/sub/x.md"), slug: "x", deleted: "concepts/x.md", owner: false },
+      { files: two("concepts/a/x.md", "concepts/b/x.md"), slug: "x", deleted: "concepts/a/x.md", owner: false },
+      { files: { "concepts/sub/x.md": plain }, slug: "x", deleted: "concepts/sub/x.md", owner: true },
       // sole claimants
       { files: { "concepts/x.md": plain, "concepts/other.md": plain }, slug: "x", deleted: "concepts/x.md", owner: true },
       { files: { "Concepts/BackProp.md": plain }, slug: "backprop", deleted: "Concepts/BackProp.md", owner: true },
+      // A TOML `+++` block with no concept key claims nothing (#910); one that
+      // could hold the key counts as a claimant, since ingest reads it when its
+      // python-frontmatter has a TOML handler.
+      { files: { "notes/toml.md": "+++\ntitle = 'T'\n+++\nb\n", "concepts/x.md": plain }, slug: "x", deleted: "concepts/x.md", owner: true },
+      { files: { "notes/toml.md": "+++\ntitle = 'T'\nconcept = 'x'\n+++\nb\n", "concepts/x.md": plain }, slug: "x", deleted: "concepts/x.md", owner: false },
+      { files: { "notes/toml.md": "+++\ntitle = 'T'\n\"concept\" = 'x'\n+++\nb\n", "concepts/x.md": plain }, slug: "x", deleted: "concepts/x.md", owner: false },
+      { files: { "notes/toml.md": "+++\ntitle = 'T'\n[concept]\na = 1\n+++\nb\n", "concepts/x.md": plain }, slug: "x", deleted: "concepts/x.md", owner: false },
+      { files: { "notes/toml.md": "+++\ntitle = 'T'\n[[concept]]\na = 1\n+++\nb\n", "concepts/x.md": plain }, slug: "x", deleted: "concepts/x.md", owner: false },
+      { files: { "notes/toml.md": "+++\ntitle = 'T'\n[\"concept\"]\na = 1\n+++\nb\n", "concepts/x.md": plain }, slug: "x", deleted: "concepts/x.md", owner: false },
     ];
     return cases;
   })();
@@ -5367,6 +5398,57 @@ describe("delete_note", () => {
     },
     30000,
   );
+
+  // The claimant check runs before the write lock; a second claimant that
+  // lands between that read and the lock must keep the bare reference (#898).
+  // The hook is the write mutex: deleteNote takes it after the cascade has read
+  // its tokens and before it takes the vault lock, so a claimant written from
+  // inside acquire() arrives at exactly that point.
+  it.each([
+    ["a second claimant arrives before the lock", true],
+    ["no second claimant arrives", false],
+  ])("cascade re-checks the sole claimant inside the lock: %s (#914)", async (_label, racing) => {
+    const vault = await makeTempVault();
+    await fs.writeFile(
+      path.join(vault, "schist.yaml"),
+      "name: Test Vault\nwrite_branch: drafts\ndirectories:\n  - notes\n  - concepts\nstatuses:\n  - draft\n  - final\nconnection_types:\n  - extends\n  - supports\n",
+    );
+    await fs.mkdir(path.join(vault, "notes"), { recursive: true });
+    await fs.mkdir(path.join(vault, "concepts"), { recursive: true });
+    const deleted = "concepts/x.md";
+    const linkerId = "notes/linker.md";
+    await fs.writeFile(path.join(vault, deleted), "---\ntitle: C\n---\nb\n");
+    await fs.writeFile(
+      path.join(vault, linkerId),
+      "---\ntitle: Linker\n---\nbody\n\n## Connections\n\n- extends: x\n- supports: concepts/x.md\n",
+    );
+    await execFile("git", ["add", "schist.yaml", deleted, linkerId], { cwd: vault });
+    await execFile("git", ["commit", "-m", "concept and linker"], { cwd: vault });
+    const config = await loadVaultConfig(vault);
+    await seedEdgesDb(vault, [
+      { source: linkerId, target: "x", type: "extends" },
+      { source: linkerId, target: deleted, type: "supports" },
+    ]);
+
+    const acquire = writeMutex.acquire.bind(writeMutex);
+    const spy = jest.spyOn(writeMutex, "acquire").mockImplementation(async (...a: []) => {
+      if (racing) await fs.writeFile(path.join(vault, "concepts", "aaa.md"), "---\ntitle: A\nconcept: x\n---\nb\n");
+      return acquire(...a);
+    });
+    try {
+      const res = await delete_note(vault, { owner: TEST_AGENT, id: deleted, cascade: true }, config) as {
+        deleted: boolean; repaired: string[];
+      };
+      expect(res.deleted).toBe(true);
+      expect(res.repaired).toEqual([linkerId]);
+      const text = await fs.readFile(path.join(vault, linkerId), "utf-8");
+      expect(text).not.toContain(`supports: ${deleted}`);
+      if (racing) expect(text).toContain("extends: x");
+      else expect(text).not.toContain("extends: x");
+    } finally {
+      spy.mockRestore();
+    }
+  }, 30000);
 
   describe("the claimant check reads only regular files, and only their head (#499)", () => {
     async function claimantVault(extra: (vault: string) => Promise<void>) {
@@ -5595,6 +5677,38 @@ describe("delete_note", () => {
       expect(res.message).toContain("rewrite its frontmatter as YAML between plain `---` lines");
       expect(res.message).not.toContain("cannot read");
       expect(res.message).not.toContain("not YAML");
+      await fs.access(path.join(vault, target.id));
+      expect(await fs.readFile(path.join(vault, linkerId), "utf-8")).toBe(linkerText);
+      expect((await execFile("git", ["rev-parse", "HEAD"], { cwd: vault })).stdout.trim()).toBe(head);
+    },
+    30000,
+  );
+
+  // A JSON `{` or TOML `+++` block: gray-matter reads no frontmatter there
+  // (it is body text to this server) while ingest reads the block.
+  it.each([
+    ["a JSON { } block", "{\n\"title\": \"old\"\n}\nbody"],
+    ["a TOML +++ block", "+++\ntitle = 'old'\n+++\nbody"],
+  ])(
+    "cascade refuses a linker whose frontmatter is %s, which ingest reads and this server reads as body text (#876, #882)",
+    async (_label, opening) => {
+      const vault = await makeTempVault();
+      const config = await loadVaultConfig(vault);
+      const target = await create_note(
+        vault, { owner: TEST_AGENT, title: "TargetBlock", body: "t", directory: "notes" }, config,
+      ) as { id: string };
+      const linkerId = "notes/block-linker.md";
+      const linkerText = `${opening}\n\n## Connections\n\n- extends: ${target.id}\n`;
+      const head = await commitOldLinker(vault, linkerId, linkerText, target.id);
+
+      const res = await delete_note(vault, { owner: TEST_AGENT, id: target.id, cascade: true }, config) as {
+        error?: string; message?: string;
+      };
+      expect(res.error).toBe("VALIDATION_ERROR");
+      expect(res.message).toContain(linkerId);
+      expect(res.message).toContain("Cascade cannot rewrite the frontmatter of");
+      expect(res.message).toContain("reads as body text");
+      expect(res.message).not.toMatch(/different lines/);
       await fs.access(path.join(vault, target.id));
       expect(await fs.readFile(path.join(vault, linkerId), "utf-8")).toBe(linkerText);
       expect((await execFile("git", ["rev-parse", "HEAD"], { cwd: vault })).stdout.trim()).toBe(head);
@@ -6412,6 +6526,37 @@ describe("connection-type vocabulary token filter (#413)", () => {
       expect(warned.length).toBe(
         fixture.entries.filter((e) => !e.kept && e.entry !== "").length
       );
+      // Each warning gives the reason for its own entry: the round-trip
+      // reason for a non-token, the indexable reason for a token that
+      // starts with anything but an ASCII letter or digit (#889).
+      const messages = warned.map((c) => String(c[0]));
+      for (const e of fixture.entries.filter((x) => !x.kept && x.entry !== "")) {
+        const msg = messages.find((m) => m.includes(`entry ${JSON.stringify(e.entry)}:`));
+        expect(msg).toBeDefined();
+        expect(msg).toContain(
+          isRoundTrippableTarget(e.entry)
+            ? "does not start with an ASCII letter or digit"
+            : "not a single whitespace-free token"
+        );
+      }
+    } finally {
+      errSpy.mockRestore();
+    }
+  }, 30000);
+
+  test("a non-ASCII-start type warns with the indexable reason, not the round-trip reason (#889)", async () => {
+    const vault = await makeTempVault();
+    await fs.writeFile(
+      path.join(vault, "schist.yaml"),
+      `connection_types: ${JSON.stringify(["extends", "\u00e9largit"])}\n`
+    );
+    const errSpy = jest.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const config = await loadVaultConfig(vault);
+      expect(config.connectionTypes).toEqual(["extends"]);
+      const warn = errSpy.mock.calls.map((c) => String(c[0])).join("\n");
+      expect(warn).toContain("does not start with an ASCII letter or digit");
+      expect(warn).not.toContain("whitespace-free token");
     } finally {
       errSpy.mockRestore();
     }
@@ -7233,4 +7378,54 @@ describe("stripConnectionsTo checks its result", () => {
     const text = "---\ntitle: t\n---\n## Connections\n- extends: dead\n\n## Connections\n- extends: other\n";
     expect(() => stripConnectionsTo(text, ["dead"])).toThrow(ConnectionWriteError);
   });
+});
+
+// ---------------------------------------------------------------------------
+// Concept guards on a capitalised Concepts/ dir (#475)
+// ---------------------------------------------------------------------------
+
+describe("concept guards casefold the top-level directory (#475)", () => {
+  async function conceptsVault(): Promise<{ vault: string; config: Awaited<ReturnType<typeof loadVaultConfig>> }> {
+    const vault = await makeTempVault();
+    await fs.writeFile(
+      path.join(vault, "schist.yaml"),
+      "name: Test Vault\nwrite_branch: drafts\ndirectories:\n  - notes\n  - Concepts\nstatuses:\n  - draft\n  - final\nconnection_types:\n  - extends\n  - supports\n",
+    );
+    await fs.mkdir(path.join(vault, "Concepts"), { recursive: true });
+    await fs.writeFile(path.join(vault, "Concepts", "foo.md"), "---\ntitle: Foo\n---\nbody\n");
+    await execFile("git", ["add", "schist.yaml", "Concepts/foo.md"], { cwd: vault });
+    await execFile("git", ["commit", "-m", "add Concepts dir"], { cwd: vault });
+    return { vault, config: await loadVaultConfig(vault) };
+  }
+
+  it("create_note refuses directory Concepts", async () => {
+    const { vault, config } = await conceptsVault();
+    const res = await create_note(
+      vault, { owner: TEST_AGENT, title: "Doc", body: "b", directory: "Concepts" }, config,
+    ) as { error?: string; message?: string };
+    expect(res.error).toBe("VALIDATION_ERROR");
+    expect(res.message).toContain("cannot target");
+  }, 30000);
+
+  it("add_connection refuses Concepts/foo.md as a source", async () => {
+    const { vault, config } = await conceptsVault();
+    const res = await add_connection(
+      vault,
+      { owner: TEST_AGENT, source: "Concepts/foo.md", target: "notes/x.md", type: "extends" },
+      config,
+    ) as { error?: string; message?: string };
+    expect(res.error).toBe("VALIDATION_ERROR");
+    expect(res.message).toContain("Concept nodes cannot be connection sources");
+  }, 30000);
+
+  it("update_note applies the concept-only restrictions to Concepts/foo.md", async () => {
+    const { vault, config } = await conceptsVault();
+    const res = await update_note(
+      vault,
+      { owner: TEST_AGENT, id: "Concepts/foo.md", frontmatter_patch: { status: "final" } },
+      config,
+    ) as { error?: string; message?: string };
+    expect(res.error).toBe("VALIDATION_ERROR");
+    expect(res.message).toContain("Concept frontmatter may only update");
+  }, 30000);
 });

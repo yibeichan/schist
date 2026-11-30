@@ -379,6 +379,29 @@ describe("list_concepts tool — cursor staleness on rebuild (#246)", () => {
 // ── filters: tags, search ──────────────────────────────────────────────────
 
 describe("list_concepts tool — filters", () => {
+  it("tag filter written as #tag matches the stored normalized tag (#483)", async () => {
+    await seed(vaultRoot, 2, { tags: ["neural"] });
+    for (const tag of ["#neural", "  ##neural", "neural"]) {
+      const r = await list_concepts(vaultRoot, { tags: [tag] });
+      if (!("concepts" in r)) throw new Error(`expected concepts, got ${JSON.stringify(r)}`);
+      expect(r.concepts.length).toBe(2);
+    }
+  });
+
+  it("rejects a tags filter with an empty or non-string element (#483)", async () => {
+    const r = await list_concepts(vaultRoot, { tags: ["#"] });
+    expect(r).toEqual({ error: "VALIDATION_ERROR", message: expect.stringContaining("non-empty tags") });
+  });
+
+  it("tags: null is the same as omitting the filter (#483)", async () => {
+    await seed(vaultRoot, 2, { tags: ["neural"] });
+    const omitted = await list_concepts(vaultRoot, {});
+    const nulled = await list_concepts(vaultRoot, { tags: null as unknown as string[] });
+    if (!("concepts" in omitted)) throw new Error(`expected concepts, got ${JSON.stringify(omitted)}`);
+    expect(omitted.concepts.length).toBe(2);
+    expect(nulled).toEqual(omitted);
+  });
+
   it("filters by tags — only concepts whose tags JSON contains the tag are returned", async () => {
     // Seed 3 concepts tagged ["neural"], plus 2 untagged.
     await seed(vaultRoot, 3, { tags: ["neural"] });

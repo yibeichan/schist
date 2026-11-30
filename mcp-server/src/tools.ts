@@ -14,7 +14,7 @@ import { withVaultLock, VaultLockTimeout, VaultLockFailed } from "./vault-lock.j
 import { buildNote, buildConnectionLine, insertConnectionLine, parseNote, parseNoteForRewrite, frontmatterLength, hasNonYamlOpener, SLUG_WS_CHARS, containsLineBoundary, isRoundTrippableTarget, hasConnectionsHeading, trimConnectionWs, splitConnectionLines, normalizeNewlines, scanConnections, scanNoteConnections, connectionsProblemOf, verifyNoteConnections, isBlank, decodeNoteBytes, NoteDecodeError, ConnectionWriteError, FrontmatterSplitError, isIndexableConnectionType } from "./markdown-parser.js";
 import type { Connection } from "./types.js";
 import { validateOwner, resolveActiveOwner } from "./agent-identity.js";
-import { noteIdShapeError } from "./note-id.js";
+import { isConceptDirName, noteIdShapeError } from "./note-id.js";
 import type { VaultConfig, ToolError, SearchMemoryResponse, SearchNotesResponse, QueryGraphResponse, ListConceptsResponse, GetContextResponse, SyncRetryResponse, SyncStatusResponse, PushFailureClass, ComposeBriefResponse, Note, SearchResult } from "./types.js";
 import { loadVaultAcl, canWrite, deriveScope, resolveAclIdentity } from "./vault-acl.js";
 import {
@@ -2381,6 +2381,14 @@ export async function search_notes(
   if (!ch.ok) return ch.error;
   const queryHash = ch.queryHash;
 
+  // #483: tags are stored normalized (no leading #), so filter on the same form.
+  let filterTags: string[] | undefined;
+  if (args.tags != null) {
+    const tagsError = validateTags(args.tags, "tags");
+    if (tagsError !== null) return tagsError;
+    filterTags = normalizeTags(args.tags);
+  }
+
   // Step 2: Cursor decoding + queryHash binding check. Spec: "Cursor binding
   // to queryHash" — current call's computed queryHash MUST equal the cursor's
   // encoded queryHash. Mismatch → CURSOR_QUERY_MISMATCH (distinct from
@@ -2428,7 +2436,7 @@ export async function search_notes(
     rows = sqliteReader.searchNotes(vaultRoot, args.query, {
       limit: effectiveLimit + 1,
       status: args.status,
-      tags: args.tags,
+      tags: filterTags,
       scope: args.scope,
       owner: args.owner,
       confidence: args.confidence,
@@ -2644,7 +2652,7 @@ function validateBodyConnectionTypes(
 }
 
 function isConceptNoteId(id: string): boolean {
-  return id.split("/")[0] === "concepts";
+  return isConceptDirName(id.split("/")[0]);
 }
 
 function hasConnectionsSection(body: string): boolean {
@@ -2821,7 +2829,7 @@ export async function create_note(
         message: `Directory "${directory}" not configured. Allowed top-level: ${config.directories.join(", ")}`,
       } satisfies ToolError;
     }
-    if (topLevel === "concepts") {
+    if (isConceptDirName(topLevel)) {
       return {
         error: "VALIDATION_ERROR",
         message:
@@ -3390,6 +3398,15 @@ async function readConceptKey(vaultRoot: string, rel: string): Promise<string | 
     let metadata: unknown;
     if (/^-{3,}$/.test(lines[0].trim())) metadata = yamlLoad(lines.slice(1, -1).join("\n"));
     else if (lines[0].trim() === "{") metadata = JSON.parse(header);
+    else if (/^\+{3,}$/.test(lines[0].trim())) {
+      // python-frontmatter reads a TOML block only when its `toml` package is
+      // installed in the ingest environment. A block that never mentions
+      // `concept` claims nothing either way; any line that does (a key or a
+      // table header such as `[concept]`) keeps the throw so the file counts
+      // as a claimant.
+      if (lines.slice(1, -1).some((l) => /concept/i.test(l))) throw new Error("unrecognized frontmatter");
+      return null;
+    }
     else throw new Error("unrecognized frontmatter");
     if (!metadata || typeof metadata !== "object" || !("concept" in metadata)) return null;
     return typeof metadata.concept === "string" ? normalizeConceptSlug(metadata.concept)
@@ -3938,14 +3955,12 @@ export async function update_note(
     // a replaced body carries its `## Connections` section to disk verbatim —
     // the same vocabulary bypass as create_note's raw-body path.
     //
-    // #363: unlike create_note, GRANDFATHER edges already present in the
-    // current on-disk body (trimmed exact-line match). This check runs after
-    // the read above (it needs the current body), so a bad body against a
-    // missing note now reports NOT_FOUND first. The grandfather set comes
-    // from the pre-lock read — same staleness window the commit subject
-    // already accepts; the transform still validates nothing in-lock, so a
-    // racing rewrite can at worst re-allow a line that was on disk moments
-    // ago, never a line that was never on disk.
+    // #363: unlike create_note, GRANDFATHER edges the index already holds for
+    // this note (ingest's own record; see tryIndexedEdgeKeys), not lines
+    // re-read from the file. This check runs after the read above, so a bad
+    // body against a missing note now reports NOT_FOUND first. The index is
+    // read before the lock, the same staleness window the commit subject
+    // already accepts; the transform validates nothing in-lock.
     if (args.body !== undefined) {
       // Grandfather only edges the index holds for this note (ingest's own
       // record), never lines re-read from the file: a reading of the file
@@ -4067,6 +4082,14 @@ export async function list_concepts(
   if (!ch.ok) return ch.error;
   const queryHash = ch.queryHash;
 
+  // #483: tags are stored normalized (no leading #), so filter on the same form.
+  let filterTags: string[] | undefined;
+  if (args.tags != null) {
+    const tagsError = validateTags(args.tags, "tags");
+    if (tagsError !== null) return tagsError;
+    filterTags = normalizeTags(args.tags);
+  }
+
   // Ingest generation for cursor staleness (#90); see search_notes.
   const generation = await vaultGeneration(vaultRoot);
   let offset = 0;
@@ -4100,7 +4123,7 @@ export async function list_concepts(
   let concepts: import("./types.js").Concept[];
   try {
     concepts = sqliteReader.listConcepts(vaultRoot, {
-      tags: args.tags,
+      tags: filterTags,
       search: args.search,
       limit: effectiveLimit + 1,
       offset,

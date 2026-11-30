@@ -5,6 +5,15 @@
 import * as path from "path";
 
 /**
+ * Whether a top-level directory name is the concept axis. Casefolded like the
+ * CLI's concept-axis guards (#473) and ingest's is_concept: on a
+ * case-insensitive filesystem a concept can sit at Concepts/<slug>.md.
+ */
+export function isConceptDirName(segment: string): boolean {
+  return segment.toLowerCase() === "concepts";
+}
+
+/**
  * Config-independent shape checks for a vault note id (`<dir>/….md`).
  *
  * Single source for the "id-like string" rule (docs/data-model.md, D4),
