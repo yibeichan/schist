@@ -119,6 +119,17 @@ class TestReadTools:
         assert note['title'] == 'Vault write lock' and note['concepts'] == ['locking']
         assert 'error' in agent_mod.read_note(ro, 'notes/nope.md')
 
+    @pytest.mark.parametrize('query', ['%', '_', '%%', 'lock%', 'l_cking'])
+    def test_find_concepts_treats_like_wildcards_literally(self, ro, query):
+        assert agent_mod.find_concepts(ro, query)['concepts'] == []
+
+    def test_find_concepts_escapes_the_escape_character(self, ro):
+        assert agent_mod.find_concepts(ro, chr(92))['concepts'] == []
+        assert agent_mod.find_concepts(ro, 'l' + chr(92) + 'ocking')['concepts'] == []
+
+    def test_find_concepts_still_matches_substrings(self, ro):
+        assert [c['slug'] for c in agent_mod.find_concepts(ro, 'LOCK')['concepts']] == ['locking']
+
     def test_related_both_directions(self, ro):
         out = agent_mod.related(ro, 'notes/sync.md')['connections']
         assert {'direction': 'in', 'type': 'related', 'id': 'notes/lock.md',
@@ -610,6 +621,24 @@ class TestAgentLoop:
         tool_msgs = [m for m in fake.requests[-1]['messages'] if m['role'] == 'tool']
         assert len(tool_msgs) == 3 and 'propose_note failed' in tool_msgs[2]['content']
 
+    @pytest.mark.parametrize('tags', [[], 'text', 3, None, {'models': None}, {'models': 3}, {'models': 'ab'},
+                                      {'models': [{'name': 5}]}, {'models': [{'name': ['x']}]},
+                                      {'models': [None, 3, 'x']}])
+    def test_a_malformed_tags_reply_means_unavailable(self, vault, db_path, tags):
+        def odd(req, timeout=None):
+            return io.BytesIO(json.dumps(tags).encode())
+        agent, _ = self._agent(vault, db_path, odd)
+        assert agent.status()['available'] is False
+        events = list(agent.run([{'role': 'user', 'content': 'hi'}]))
+        assert events[0]['type'] == 'error'
+
+    def test_a_failure_checking_ollama_becomes_an_error_event(self, vault, db_path):
+        def boom(req, timeout=None):
+            raise RuntimeError('odd')
+        agent, _ = self._agent(vault, db_path, boom)
+        events = list(agent.run([{'role': 'user', 'content': 'hi'}]))
+        assert [e['type'] for e in events] == ['error'] and 'odd' in events[0]['message']
+
     def test_ollama_down(self, vault, db_path):
         def down(req, timeout=None):
             raise urllib.error.URLError('refused')
@@ -737,6 +766,102 @@ class TestServer:
         assert code == 500 and out['ok'] is False and 'timed out' in out['log']
         assert not srv.build_lock.locked() and not srv.staging.exists()
         assert (srv.out / 'index.html').read_bytes() == page
+
+    def test_non_utf8_build_failure_is_reported_not_raised(self, server, monkeypatch):
+        # A note name that is not UTF-8 reaches the build's stderr as raw bytes.
+        srv, base = server
+        real_run = subprocess.run
+        script = "import sys; sys.stderr.buffer.write(b'build failed: bad name \\xff\\xfe\\n'); sys.exit(1)"
+
+        def bad_build(cmd, **kw):
+            if 'build' in cmd:
+                return real_run([sys.executable, '-c', script], **kw)
+            return real_run(cmd, **kw)
+        monkeypatch.setattr(serve_mod.subprocess, 'run', bad_build)
+        code, body = _req(base + '/api/rebuild', 'POST', {'X-Schist-Rebuild': '1'})
+        out = json.loads(body)
+        assert code == 500 and out['ok'] is False and 'bad name' in out['log']
+        assert not srv.build_lock.locked()
+
+    def test_non_utf8_build_output_does_not_fail_a_good_build(self, server, monkeypatch):
+        srv, base = server
+        real_run = subprocess.run
+        script = ("import sys, pathlib; out = pathlib.Path(sys.argv[1]); out.mkdir(parents=True); "
+                  "(out / 'index.html').write_text('<html></html>'); "
+                  "sys.stdout.buffer.write(b'built \\xff\\xfe\\n')")
+
+        def good_build(cmd, **kw):
+            if 'build' in cmd:
+                return real_run([sys.executable, '-c', script, str(srv.staging)], **kw)
+            return real_run(cmd, **kw)
+        monkeypatch.setattr(serve_mod.subprocess, 'run', good_build)
+        code, body = _req(base + '/api/rebuild', 'POST', {'X-Schist-Rebuild': '1'})
+        out = json.loads(body)
+        assert code == 200 and out['ok'] is True and 'built' in out['log']
+
+    def test_non_utf8_git_output_does_not_raise(self, server, monkeypatch):
+        srv, _ = server
+        real_run = subprocess.run
+
+        def odd_git(cmd, **kw):
+            if cmd[0] == 'git':
+                return real_run([sys.executable, '-c',
+                                 "import sys; sys.stdout.buffer.write(b'ab\\xff\\n')"], **kw)
+            return real_run(cmd, **kw)
+        monkeypatch.setattr(serve_mod.subprocess, 'run', odd_git)
+        assert srv.vault_head().startswith('ab')
+
+    def test_startup_removes_stamp_temps_of_dead_processes(self, server):
+        srv, _ = server
+        d = srv.stamp.parent
+        dead = subprocess.Popen([sys.executable, '-c', 'pass']); dead.wait()
+        stale = [d / f'.{n}.{dead.pid}.{tid}.tmp'
+                 for n in (serve_mod.HEAD_STAMP, serve_mod.VIEWER_STAMP) for tid in (1, 2)]
+        live = d / f'.{serve_mod.HEAD_STAMP}.{os.getpid()}.7.tmp'      # a running server's
+        other = d / f'.spoke.yaml.{dead.pid}.1.tmp'                      # not ours
+        young = d / f'.{serve_mod.HEAD_STAMP}.{dead.pid}.9.tmp'         # maybe another host's, in flight
+        for p in (*stale, live, other, young):
+            p.write_text('x')
+        old = time.time() - serve_mod.STALE_TEMP_AGE_S - 60
+        for p in (*stale, live, other):
+            os.utime(p, (old, old))
+        srv.sweep_stale_temps()
+        assert not any(p.exists() for p in stale)
+        assert live.exists() and other.exists() and young.exists() and srv.stamp.exists()
+
+    def test_the_sweep_never_stops_the_server(self, server, monkeypatch):
+        srv, _ = server
+        d = srv.stamp.parent
+        old = time.time() - serve_mod.STALE_TEMP_AGE_S - 60
+        names = [f'.{serve_mod.HEAD_STAMP}.99999999999.1.tmp',        # over 10 digits
+                 f'.{serve_mod.HEAD_STAMP}.9999999999.1.tmp',         # 10 digits, over a C int
+                 f'.{serve_mod.HEAD_STAMP}.{chr(0xb2)}.1.tmp',        # isdigit() but not int()
+                 f'.{serve_mod.HEAD_STAMP}.{chr(0x664)}.1.tmp']       # Arabic-Indic digit
+        for n in names:
+            (d / n).write_text('x'); os.utime(d / n, (old, old))
+        adir = d / f'.{serve_mod.VIEWER_STAMP}.4000000.1.tmp'
+        adir.mkdir()
+        os.utime(adir, (old, old))
+        srv.sweep_stale_temps()
+        assert all((d / n).exists() for n in names) and adir.is_dir()
+        # An unlink that fails is ignored.
+        dead = subprocess.Popen([sys.executable, '-c', 'pass']); dead.wait()
+        stale = d / f'.{serve_mod.HEAD_STAMP}.{dead.pid}.1.tmp'
+        stale.write_text('x'); os.utime(stale, (old, old))
+
+        def deny(self, missing_ok=False):
+            raise PermissionError('read-only')
+        monkeypatch.setattr(Path, 'unlink', deny)
+        srv.sweep_stale_temps()
+        assert stale.exists()
+
+    def test_the_sweep_survives_an_unreadable_directory(self, server, monkeypatch):
+        srv, _ = server
+
+        def deny(self):
+            raise PermissionError('no')
+        monkeypatch.setattr(Path, 'iterdir', deny)
+        srv.sweep_stale_temps()
 
     def test_rebuild_skip_and_cooldown(self, server):
         _, base = server
@@ -1024,6 +1149,21 @@ class TestPullBeforeRebuild:
             code, body = self._rebuild(base, timer=True)
             assert code == 200 and 'skipped' not in body
             assert body['built_head'] == body['vault_head'] == _git(vault, 'rev-parse', 'HEAD')
+        finally:
+            srv.shutdown(); srv.server_close()
+
+    def test_non_utf8_pull_output_is_reported_not_raised(self, vault, db_path):
+        # A hub or path name that is not UTF-8 reaches stderr as raw bytes.
+        script = ("import sys; sys.stderr.buffer.write(b'Error: pull failed - bad host \\xff\\xfe\\n'); "
+                  "sys.exit(1)")
+
+        def real(cmd, **kw):
+            return subprocess.run([sys.executable, '-c', script], **kw)
+        srv, base = _spoke_server(vault, db_path, real)
+        try:
+            code, body = self._rebuild(base)
+            assert code == 200 and body['pull']['ok'] is False
+            assert 'bad host' in body['pull']['message']
         finally:
             srv.shutdown(); srv.server_close()
 
@@ -1349,6 +1489,13 @@ class TestStartupBuild:
         _startup(srv.vault, srv.db, monkeypatch, capsys, lambda self: calls.append(1) or (True, ''))
         assert calls == [1]
 
+    def test_startup_sweeps_stale_temps(self, server, monkeypatch, capsys):
+        srv, _ = server
+        calls = []
+        monkeypatch.setattr(serve_mod.ViewerServer, 'sweep_stale_temps', lambda self: calls.append(1))
+        _startup(srv.vault, srv.db, monkeypatch, capsys, lambda self: (True, ''))
+        assert calls == [1]
+
     def test_a_failed_upgrade_rebuild_still_serves_the_old_site(self, server, monkeypatch, capsys):
         srv, _ = server
         srv.viewer_stamp.unlink()
@@ -1412,6 +1559,30 @@ class TestOllamaPortOwner:
     def test_other_ports_and_addresses_are_ignored(self, vault, db_path, tmp_path):
         rows = [('0100007F', 8080, '0A', os.getuid() + 1), ('0A00000A', 11434, '0A', os.getuid() + 1)]
         assert self._agent(vault, db_path, tmp_path, v4_rows=rows).status()['available'] is True
+
+    def test_a_row_whose_port_does_not_parse_is_skipped(self, vault, db_path, tmp_path):
+        agent = self._agent(vault, db_path, tmp_path)
+        table = tmp_path / 'tcp'
+        table.write_text('header\n   0: 0100007F:ZZZZ 00000000:0000 0A 00000000:00000000 '
+                         '00:00000000 00000000 1 0 1 1 0 100 0 0 10 0\n')
+        agent.proc_net = (str(table),)
+        assert agent.status()['available'] is True
+
+    def test_a_loopback_listener_on_our_port_with_an_unreadable_uid_is_refused(self, vault, db_path, tmp_path):
+        agent = self._agent(vault, db_path, tmp_path)
+        table = tmp_path / 'tcp'
+        table.write_text('header\n   0: 0100007F:2CAA 00000000:0000 0A 00000000:00000000 '
+                         '00:00000000 00000000 nan 0 1 1 0 100 0 0 10 0\n')
+        agent.proc_net = (str(table),)
+        st = agent.status()
+        assert st['available'] is False and 'cannot tell which user' in st['reason']
+
+    def test_a_proc_table_that_is_not_text_is_skipped(self, vault, db_path, tmp_path):
+        agent = self._agent(vault, db_path, tmp_path)
+        table = tmp_path / 'tcp'
+        table.write_bytes(b'header\n\xff\xfe\x80 not utf-8\n')
+        agent.proc_net = (str(table),)
+        assert agent.status()['available'] is True
 
     def test_no_proc_table_means_no_check(self, vault, db_path, tmp_path):
         agent = agent_mod.Agent(db_path, proposals_mod.ProposalStore(vault), opener=FakeOllama([]))
