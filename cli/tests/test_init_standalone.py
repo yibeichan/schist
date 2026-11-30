@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import os
+import shlex
 import shutil
 import subprocess
 from pathlib import Path
@@ -658,12 +659,21 @@ class TestPrintMcpConfig:
         assert "--env SCHIST_AGENT_ID=test-agent" in out
         assert "--env SCHIST_IDENTITY=test-agent" in out
         assert f"node {fake_mcp}" in out
-        # The runnable command line must not be raw JSON; the commented
-        # fallback is fine.
-        for line in out.splitlines():
-            if "mcp.servers" in line or '"mcp"' in line:
-                assert line.lstrip().startswith("#"), \
-                    f"raw (uncommented) JSON leaked into output: {line!r}"
+        # The runnable command line must not be raw JSON; everything after
+        # the fallback marker, to the end of the output, stays commented.
+        lines = out.splitlines()
+        marker = next(i for i, l in enumerate(lines) if l.startswith("# Fallback"))
+        for line in lines[marker:]:
+            assert not line.strip() or line.startswith("#"), \
+                f"raw (uncommented) text leaked into the fallback: {line!r}"
+        # The command parses as one shell line: the --env pairs and the
+        # `--` argv survive tokenizing.
+        cmd = next(l for l in lines if l.startswith("opencode mcp add"))
+        tokens = shlex.split(cmd)
+        assert tokens[:5] == ["opencode", "mcp", "add", "schist", "--global"]
+        assert f"SCHIST_VAULT_PATH={tmp_path}" in tokens
+        assert "SCHIST_AGENT_ID=test-agent" in tokens
+        assert tokens[tokens.index("--") + 1:] == ["node", str(fake_mcp)]
 
     def test_opencode_emits_commented_json_fallback(self, tmp_path, capsys):
         """The fallback block is the V2 shape `opencode.json` expects:
@@ -729,6 +739,10 @@ class TestPrintMcpConfig:
         out = capsys.readouterr().out
         assert f"'SCHIST_VAULT_PATH={spaced_dir}'" in out
         assert f"node '{fake_mcp}'" in out
+        cmd = next(l for l in out.splitlines() if l.startswith("opencode mcp add"))
+        tokens = shlex.split(cmd)
+        assert f"SCHIST_VAULT_PATH={spaced_dir}" in tokens
+        assert tokens[tokens.index("--") + 1:] == ["node", str(fake_mcp)]
 
     def test_unknown_format_errors(self, tmp_path, capsys):
         """Unknown --format value exits 1 with a stderr message — guards the
