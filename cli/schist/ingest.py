@@ -196,7 +196,9 @@ class ConnectionScan:
     """What the connection rule finds in a list of lines.
 
     heading: index of the `## Connections` heading, or None. When a problem
-        comes before it, the first later line of that shape.
+        comes before it, the first later line of that shape, fenced or not;
+        a problem inside a closed fence whose extent readers cannot disagree
+        on (_fence_extent_agreed) resumes the search after that fence.
     end: index of the line that ends the section, or len(lines).
     edges: (line index, {'type', 'target', 'context'}) for each edge line,
         always empty when `problem` is set.
@@ -257,6 +259,21 @@ def _fence_end(lines: list[str], i: int) -> int | None:
                 return j
             return None
     return None
+
+
+def _fence_extent_agreed(lines: list[str], i: int, close: int) -> bool:
+    """True when every reader finds the fence at lines[i..close] where the
+    rule does: no line inside it, split at the characters a reader may take
+    for a line break (_NON_MARKDOWN_SEPARATORS), leaves a piece that starts
+    like a fence line and could close it early. The opener and the closer
+    hold no such character (they match _FENCE_OPEN_RE and the closer's own
+    pattern in full)."""
+    for j in range(i + 1, close):
+        parts = _NON_MARKDOWN_SEPARATOR_RE.split(lines[j])
+        for part in parts[1:]:
+            if part.lstrip(' \t').startswith(('```', '~~~')):
+                return False
+    return True
 
 
 def _may_open_definition(s: str) -> bool:
@@ -368,6 +385,9 @@ def scan_connections(lines: list[str], start: int = 0) -> ConnectionScan:
     end = n
     edges: list[tuple[int, dict]] = []
     problem = None
+    # Where the search for a later heading starts when the problem sits in a
+    # fence all readers agree on: after that fence.
+    resume = None
     i = start
     while i < n:
         line = lines[i]
@@ -380,6 +400,8 @@ def scan_connections(lines: list[str], start: int = 0) -> ConnectionScan:
             for j in range(i, close + 1):
                 if _NON_MARKDOWN_SEPARATOR_RE.search(lines[j]):
                     problem = (j, _line_problem(lines[j], False))
+                    if _fence_extent_agreed(lines, i, close):
+                        resume = close + 1
                     break
             if problem is not None:
                 break
@@ -402,7 +424,7 @@ def scan_connections(lines: list[str], start: int = 0) -> ConnectionScan:
         edges = []
         if heading is None:
             # Report whether a heading follows, so the problem can be shown.
-            for k in range(problem[0] + 1, n):
+            for k in range(problem[0] + 1 if resume is None else resume, n):
                 if is_connections_heading(lines[k]):
                     heading = k
                     break
