@@ -3612,11 +3612,6 @@ _NODE_NO_SCRIPT_OPTIONS = frozenset({
 })
 
 
-# Binaries the schist packages install; with `npx -p <package> <bin>` only
-# these run schist's own code.
-_SCHIST_BIN_NAMES = frozenset({"schist-memory", "schist-mcp-server", "schist-mcp"})
-
-
 def _unwrap_env(command: str, args: list) -> tuple[str, list]:
     """The command and args an `env` wrapper runs: `env [-i] [-u NAME]
     [NAME=VALUE ...] node dist/index.js` runs `node dist/index.js`. Any other
@@ -3729,12 +3724,9 @@ def _mcp_server_dist_dir(entry: dict) -> Optional[Path]:
     """The dist/ directory of the server `entry` starts, or None when it
     cannot be found. Follows symlinks: `node <link>` where the link points
     into dist/, and a bare command (a bin link on PATH, found with
-    shutil.which and resolved). An `env` wrapper is unwrapped. Only npx
-    running @schist/mcp-server falls back to the npm global
-    install (`npm root -g`), and check_mcp_connections_rule handles one
-    that pins another version; any other command whose target has no
-    markdown-parser.js near it is not found, since the global install may
-    not be what it runs."""
+    shutil.which and resolved). An `env` wrapper is unwrapped. An npx-style
+    runner of a package is not found (it runs from the runner's own cache),
+    and neither is a command whose target has no markdown-parser.js near it."""
     cwd = entry.get("cwd") if isinstance(entry.get("cwd"), str) and entry.get("cwd") else None
 
     def dist_of(path: Path) -> Optional[Path]:
@@ -3771,21 +3763,8 @@ def _mcp_server_dist_dir(entry: dict) -> Optional[Path]:
         if not packages and len(positional) > 1 and positional[0] in _NODE_RUNNERS:
             # `npx tsx <script>`: the script is the server.
             return dist_of(Path(positional[1]))
-        specs = packages or positional[:1]
-        if runner != "npx" or not specs or not all(
-            _SCHIST_NPM_SPEC.fullmatch(p) for p in specs
-        ):
-            # bunx and pnpx run their own cache, not the npm global tree;
-            # another package among the -p values is not the schist server.
-            return None
-        if packages and positional and positional[0] not in _SCHIST_BIN_NAMES:
-            # `npx -p @schist/mcp-server other-bin` runs another binary.
-            return None
-        from .mcp_locate import _npm_global_entry
-
-        npm = _npm_global_entry()
-        if npm is not None and npm.is_file():
-            return npm.resolve().parent
+        # npx, bunx and pnpx run the package from their own cache, which
+        # doctor cannot read; the npm global install is not what they run.
         return None
     on_path = shutil.which(command) if os.sep not in command else command
     return None if not on_path else dist_of(Path(on_path))

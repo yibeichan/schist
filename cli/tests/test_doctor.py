@@ -6109,15 +6109,18 @@ class TestCheckMcpConnectionsRule:
         assert r.status == "WARN", r.message
         assert "rule v1" in r.message
 
-    def test_npx_uses_the_npm_global_install(self, tmp_path, monkeypatch):
+    def test_npx_is_not_read_from_the_npm_global_install(self, tmp_path, monkeypatch):
+        """npx runs the package from its own cache; an in-sync global install
+        must not make the entry pass."""
         from schist.doctor import check_mcp_connections_rule
+        from schist.ingest import CONNECTIONS_RULE_VERSION
 
-        dist = self._dist(tmp_path, 1)
+        dist = self._dist(tmp_path, CONNECTIONS_RULE_VERSION)
         self._config(tmp_path, monkeypatch, {"command": "npx", "args": ["-y", "@schist/mcp-server"]})
         monkeypatch.setattr("schist.mcp_locate._npm_global_entry", lambda: dist / "index.js")
         r = check_mcp_connections_rule(None)
         assert r.status == "WARN", r.message
-        assert "rule v1" in r.message
+        assert "cannot find the configured MCP server" in r.message
 
     @pytest.mark.parametrize(
         "entry",
@@ -6278,15 +6281,16 @@ class TestCheckMcpConnectionsRule:
         (dist.parent / "package.json").write_text(json.dumps({"version": version}))
         return dist
 
-    def test_npx_pinned_to_the_global_version_reads_the_global_install(self, tmp_path, monkeypatch):
+    def test_npx_pinned_to_the_global_version_is_still_unknown(self, tmp_path, monkeypatch):
         from schist.doctor import check_mcp_connections_rule
+        from schist.ingest import CONNECTIONS_RULE_VERSION
 
-        dist = self._versioned_dist(tmp_path, 1, "0.3.1")
+        dist = self._versioned_dist(tmp_path, CONNECTIONS_RULE_VERSION, "0.3.1")
         self._config(tmp_path, monkeypatch, {"command": "npx", "args": ["-y", "@schist/mcp-server@0.3.1"]})
         monkeypatch.setattr("schist.mcp_locate._npm_global_entry", lambda: dist / "index.js")
         r = check_mcp_connections_rule(None)
         assert r.status == "WARN", r.message
-        assert "rule v1" in r.message
+        assert "npx runs @schist/mcp-server@0.3.1" in r.message
 
     def test_npx_pinned_to_another_version_is_not_read_from_the_global_install(self, tmp_path, monkeypatch):
         from schist.doctor import check_mcp_connections_rule
@@ -6299,7 +6303,6 @@ class TestCheckMcpConnectionsRule:
         r = check_mcp_connections_rule(None)
         assert r.status == "WARN", r.message
         assert "npx runs @schist/mcp-server@0.3.0" in r.message
-        assert "the npm global install is 0.3.1" in r.message
 
     @pytest.mark.parametrize("make_entry", [
         lambda wrapper, dist: {"command": str(wrapper), "args": []},
@@ -6880,13 +6883,15 @@ class TestMcpServerPathResolution:
     @pytest.mark.parametrize("args", [
         ["@schist/mcp-server"],
         ["-y", "@schist/mcp-server"],
+        ["--package=@schist/mcp-server", "schist-mcp"],
+        ["--package=@schist/mcp-server", "schist-mcp-server"],
         ["-p", "@schist/mcp-server", "schist-memory"],
     ])
-    def test_npx_of_the_schist_package_still_reads_the_global_install(self, tmp_path, monkeypatch, args):
+    def test_npx_of_the_schist_package_is_never_read_from_the_global_install(self, tmp_path, monkeypatch, args):
         from schist.ingest import CONNECTIONS_RULE_VERSION
         from schist.doctor import check_mcp_connections_rule
 
         dist = self._dist(tmp_path, CONNECTIONS_RULE_VERSION)
         self._config(tmp_path, monkeypatch, {"command": "npx", "args": args},
                      npm_global=dist / "index.js")
-        assert check_mcp_connections_rule(None).status == "PASS"
+        assert check_mcp_connections_rule(None).status == "WARN"
