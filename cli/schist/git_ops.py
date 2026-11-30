@@ -1181,11 +1181,9 @@ def uncommitted_markdown(vault_path: str) -> list[str]:
         if len(entry) < 4:
             continue
         # A rename or copy entry is followed by its source path as a field of
-        # its own; the destination is the one that matters.
+        # its own; skip it, the destination is the one that matters.
         if entry[0:1] in (b'R', b'C') or entry[1:2] in (b'R', b'C'):
-            if i < len(fields):
-                paths.append(os.fsdecode(fields[i]))
-                i += 1
+            i += 1
         paths.append(os.fsdecode(entry[3:]))
     return paths
 

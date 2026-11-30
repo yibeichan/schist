@@ -8,6 +8,7 @@ import json
 import os
 import sqlite3
 import subprocess
+import threading
 from pathlib import Path
 from unittest.mock import patch
 
@@ -3478,6 +3479,15 @@ class TestHubKeyPinning:
 class TestHubSshdAcceptEnv:
     """check_hub_sshd_acceptenv (#502)."""
 
+    def test_sshd_output_that_is_not_utf8_does_not_raise(self, tmp_path, monkeypatch):
+        from schist import doctor as doctor_mod
+        sshd = tmp_path / "sshd"
+        sshd.write_text("#!/bin/sh\nprintf 'include /etc/caf\\351.conf\\n'\nexit 0\n")
+        sshd.chmod(0o755)
+        monkeypatch.setattr(doctor_mod, "SSHD_BINARY", str(sshd))
+        r = doctor_mod.check_hub_sshd_acceptenv("some-hub")
+        assert r.status in ("PASS", "WARN")
+
     def _run(self, tmp_path, monkeypatch, text):
         from schist import doctor as doctor_mod
         cfg = tmp_path / "sshd_config"
@@ -6430,6 +6440,15 @@ class TestSpokeSparseAxes:
         r = check_spoke_sparse_axes(str(v))
         assert r.status == "SKIP" and "schist.yaml" in r.message
 
+    def test_absent_schist_yaml_falls_back_to_the_packaged_axes(self, tmp_path):
+        from schist.doctor import check_spoke_sparse_axes
+        v = self._spoke(tmp_path, "directories: [notes]\n", ["notes"])
+        (v / "schist.yaml").unlink()
+        r = check_spoke_sparse_axes(str(v))
+        # The packaged axes include research, which this cone lacks.
+        assert r.status == "WARN"
+        assert "research" in r.message and "sparse-checkout add" in r.fix
+
     def test_mapping_form_directories_are_the_vaults_axes(self, tmp_path):
         from schist.doctor import check_spoke_sparse_axes
         v = self._spoke(tmp_path, "directories:\n  notes: notes/\n  figures: figures/\n",
@@ -6474,6 +6493,56 @@ class TestSpokeSparseAxes:
         v = self._spoke(tmp_path, "directories: [notes]\n", ["notes"])
         results = run_doctor(str(v), None, as_json=False)
         assert "Spoke sparse checkout" in [r.label for r in results]
+
+
+class TestNoteReadabilityBranches:
+    def _vault(self, tmp_path: Path) -> Path:
+        (tmp_path / "schist.yaml").write_text("directories: [notes]\n")
+        (tmp_path / "notes").mkdir()
+        return tmp_path
+
+    @pytest.mark.parametrize("vault", [None, ""])
+    def test_no_vault_skips(self, vault):
+        from schist.doctor import check_note_readability
+        assert check_note_readability(vault).status == "SKIP"
+
+    def test_missing_or_non_directory_path_skips(self, tmp_path):
+        from schist.doctor import check_note_readability
+        assert check_note_readability(str(tmp_path / "absent")).status == "SKIP"
+        a_file = tmp_path / "file"
+        a_file.write_text("x")
+        assert check_note_readability(str(a_file)).status == "SKIP"
+
+    def test_a_fifo_named_like_a_note_warns_without_blocking(self, tmp_path):
+        from schist.doctor import check_note_readability
+        v = self._vault(tmp_path)
+        fifo = v / "notes" / "pipe.md"
+        os.mkfifo(fifo)
+        # If the regular-file guard regresses, the check opens the FIFO; a
+        # writer unblocks that open so the test fails instead of hanging.
+        threading.Thread(
+            target=lambda: os.close(os.open(fifo, os.O_WRONLY)), daemon=True).start()
+        r = check_note_readability(str(v))
+        assert r.status == "WARN"
+        assert "notes/pipe.md: not a regular file" in r.message
+
+    def test_a_symlink_that_leaves_the_vault_is_not_read_or_reported(self, tmp_path):
+        # Silently skipping a note that resolves outside the vault is intended.
+        from schist.doctor import check_note_readability
+        (tmp_path / "vault").mkdir()
+        v = self._vault(tmp_path / "vault")
+        outside = tmp_path / "outside.md"
+        outside.write_bytes(b"bad\xff")
+        (v / "notes" / "escaper.md").symlink_to(outside)
+        assert check_note_readability(str(v)).status == "PASS"
+
+    def test_a_symlink_inside_the_vault_is_read(self, tmp_path):
+        from schist.doctor import check_note_readability
+        v = self._vault(tmp_path)
+        (v / "notes" / "real.md").write_bytes(b"bad\xff")
+        (v / "notes" / "alias.md").symlink_to(v / "notes" / "real.md")
+        r = check_note_readability(str(v))
+        assert r.status == "WARN" and "notes/alias.md" in r.message
 
 
 def test_note_readability_finds_non_indexed_invalid_utf8_on_disk(tmp_path):
