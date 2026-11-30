@@ -5626,6 +5626,38 @@ describe("delete_note", () => {
     30000,
   );
 
+  // A JSON `{` or TOML `+++` block: gray-matter reads no frontmatter there
+  // (it is body text to this server) while ingest reads the block.
+  it.each([
+    ["a JSON { } block", "{\n\"title\": \"old\"\n}\nbody"],
+    ["a TOML +++ block", "+++\ntitle = 'old'\n+++\nbody"],
+  ])(
+    "cascade refuses a linker whose frontmatter is %s, which ingest reads and this server reads as body text (#876, #882)",
+    async (_label, opening) => {
+      const vault = await makeTempVault();
+      const config = await loadVaultConfig(vault);
+      const target = await create_note(
+        vault, { owner: TEST_AGENT, title: "TargetBlock", body: "t", directory: "notes" }, config,
+      ) as { id: string };
+      const linkerId = "notes/block-linker.md";
+      const linkerText = `${opening}\n\n## Connections\n\n- extends: ${target.id}\n`;
+      const head = await commitOldLinker(vault, linkerId, linkerText, target.id);
+
+      const res = await delete_note(vault, { owner: TEST_AGENT, id: target.id, cascade: true }, config) as {
+        error?: string; message?: string;
+      };
+      expect(res.error).toBe("VALIDATION_ERROR");
+      expect(res.message).toContain(linkerId);
+      expect(res.message).toContain("Cascade cannot rewrite the frontmatter of");
+      expect(res.message).toContain("reads as body text");
+      expect(res.message).not.toMatch(/different lines/);
+      await fs.access(path.join(vault, target.id));
+      expect(await fs.readFile(path.join(vault, linkerId), "utf-8")).toBe(linkerText);
+      expect((await execFile("git", ["rev-parse", "HEAD"], { cwd: vault })).stdout.trim()).toBe(head);
+    },
+    30000,
+  );
+
   it("cascade reports a known linker that cannot be opened as a file", async () => {
     const vault = await makeTempVault();
     const config = await loadVaultConfig(vault);
