@@ -73,6 +73,11 @@ async function makeTempVault(extraYaml = ""): Promise<string> {
   return dir;
 }
 
+async function commitFixture(vault: string, rel: string): Promise<void> {
+  await execFile("git", ["add", "--", rel], { cwd: vault });
+  await execFile("git", ["commit", "-m", "seed note"], { cwd: vault });
+}
+
 /** A minimal index holding `edges` as ingest would have indexed them, for
  * update_note's grandfathering, which reads the index's edges table. */
 function seedIndexEdges(vault: string, edges: { source: string; target: string; type: string }[]): void {
@@ -585,6 +590,7 @@ describe("write-path validation and normalization (#276/#302/#304)", () => {
       "---\ntitle: Legacy Edge\n---\n\nOriginal prose.\n\n## Connections\n\n- legacy-type: notes/x.md\n",
       "utf-8",
     );
+    await commitFixture(vault, rel);
 
     const res = await update_note(
       vault,
@@ -613,6 +619,7 @@ describe("write-path validation and normalization (#276/#302/#304)", () => {
     const original =
       "---\ntitle: FM Split\n---foo: |\n  ## Connections\n  - legacy-type: notes/x.md\n---\nProse.\n";
     await fs.writeFile(path.join(vault, rel), original, "utf-8");
+    await commitFixture(vault, rel);
 
     const res = await update_note(
       vault,
@@ -678,6 +685,7 @@ describe("write-path validation and normalization (#276/#302/#304)", () => {
     const original =
       "---\ntitle: New Bad Edge\n---\n\nProse.\n\n## Connections\n\n- legacy-type: notes/x.md\n";
     await fs.writeFile(path.join(vault, rel), original, "utf-8");
+    await commitFixture(vault, rel);
 
     const res = await update_note(
       vault,
@@ -707,6 +715,7 @@ describe("write-path validation and normalization (#276/#302/#304)", () => {
     const original =
       "---\ntitle: Dup Vs New\n---\n\nProse.\n\n## Connections\n\n- legacy-type: notes/x.md\n";
     await fs.writeFile(path.join(vault, rel), original, "utf-8");
+    await commitFixture(vault, rel);
 
     // Exact duplicate of the grandfathered line: allowed (acceptable — it
     // introduces no line that wasn't already on disk).
@@ -749,6 +758,7 @@ describe("write-path validation and normalization (#276/#302/#304)", () => {
       "---\ntitle: Indent Edge\n---\n\nProse.\n\n## Connections\n\n- legacy-type: notes/x.md\n",
       "utf-8",
     );
+    await commitFixture(vault, rel);
 
     const res = await update_note(
       vault,
@@ -1364,61 +1374,39 @@ describe("triggerSpokePush", () => {
     }
   }, 10000);
 
-  test("commits stray vault files under the write lock, then pushes with --no-commit (#724)", async () => {
-    // A hand edit (Obsidian, an editor) is uncommitted. The background push
-    // commits it in a separate --commit-only step while holding this server's
-    // write lock, so it cannot race the server's own writes, and pushes after.
+  test("create_note pushes only its own note and preserves staged and unstaged hand edits", async () => {
     const vault = await makeTempVault();
+    const hub = await fs.mkdtemp(path.join(os.tmpdir(), "schist-owned-hub-"));
+    createdDirs.add(hub);
+    const git = async (...args: string[]) => (await execFile("git", args, { cwd: vault })).stdout.trim();
+    await execFile("git", ["init", "--bare", hub]);
+    await git("checkout", "-b", "drafts");
+    await git("remote", "add", "origin", hub);
+    await git("push", "-u", "origin", "drafts");
     await fs.mkdir(path.join(vault, ".schist"), { recursive: true });
-    await fs.writeFile(
-      path.join(vault, ".schist", "spoke.yaml"),
-      "hub: file:///nonexistent\nidentity: test\nscope: notes\n"
-    );
+    await fs.writeFile(path.join(vault, ".schist", "spoke.yaml"),
+      `hub: ${hub}\nidentity: test\nscope: global\n`);
     await fs.mkdir(path.join(vault, "notes"), { recursive: true });
-    await fs.writeFile(path.join(vault, "notes", "hand-edit.md"), "edited by hand\n");
-    const logPath = path.join(vault, ".schist", "push-log");
-    const lockSeen = path.join(vault, ".schist", "lock-seen");
-    const stubDir = await fs.mkdtemp(path.join(os.tmpdir(), "stub-schist-"));
-    await fs.writeFile(
-      path.join(stubDir, "schist"),
-      `#!/bin/sh\necho "$@" >> "${logPath}"\n` +
-      `case "$*" in *--commit-only*) : > "${lockSeen}"; sleep 0.5;; esac\nexit 0\n`,
-      { mode: 0o755 },
-    );
-
-    const origPath = process.env.PATH;
-    process.env.PATH = `${stubDir}:${origPath}`;
-    try {
-      triggerSpokePush(vault);
-      let heldDuringCommit = false;
-      for (let i = 0; i < 60; i++) {
-        await new Promise((r) => setTimeout(r, 25));
-        if (await fs.access(lockSeen).then(() => true, () => false)) {
-          heldDuringCommit = writeMutex.isLocked();
-          break;
-        }
-      }
-      let lines: string[] = [];
-      for (let i = 0; i < 80 && lines.length < 2; i++) {
-        await new Promise((r) => setTimeout(r, 50));
-        lines = (await fs.readFile(logPath, "utf-8").catch(() => "")).trim().split("\n").filter(Boolean);
-      }
-      expect(lines).toEqual([
-        `--vault ${vault} sync push --commit-only`,
-        `--vault ${vault} sync push --no-commit`,
-      ]);
-      expect(heldDuringCommit).toBe(true);
-      expect(writeMutex.isLocked()).toBe(false);
-    } finally {
-      process.env.PATH = origPath;
-      await fs.rm(stubDir, { recursive: true, force: true });
+    const hand = "notes/hand.md";
+    await fs.writeFile(path.join(vault, hand), "staged bytes");
+    await git("add", "--", hand);
+    const blob = await git("rev-parse", ":" + hand);
+    await fs.writeFile(path.join(vault, hand), "later bytes");
+    const result = await create_note(vault, { owner: TEST_AGENT, title: "Owned", body: "ours" },
+      await loadVaultConfig(vault)) as { path: string };
+    const head = await git("rev-parse", "HEAD");
+    let remote = "";
+    for (let attempt = 0; attempt < 100 && remote !== head; attempt++) {
+      remote = (await execFile("git", ["--git-dir", hub, "rev-parse", "drafts"])).stdout.trim();
+      if (remote !== head) await new Promise(r => setTimeout(r, 50));
     }
-  }, 10000);
+    expect(remote).toBe(head);
+    expect(await git("diff-tree", "--no-commit-id", "--name-only", "-r", head)).toBe(result.path);
+    expect(await git("rev-parse", ":" + hand)).toBe(blob);
+    expect(await fs.readFile(path.join(vault, hand), "utf8")).toBe("later bytes");
+  }, 15000);
 
-  test("falls back to a plain push when the CLI predates --no-commit (#724)", async () => {
-    // A non-editable CLI install can lag the server. argparse rejects the
-    // unknown flag; without the fallback every background push would fail and
-    // write a sentinel that blocks later writes.
+  test("reports an old CLI that cannot push existing commits only", async () => {
     const vault = await makeTempVault();
     await fs.mkdir(path.join(vault, ".schist"), { recursive: true });
     await fs.writeFile(
@@ -1439,18 +1427,14 @@ describe("triggerSpokePush", () => {
     process.env.PATH = `${stubDir}:${origPath}`;
     try {
       triggerSpokePush(vault);
-      let lines: string[] = [];
-      for (let i = 0; i < 60 && lines.length < 2; i++) {
-        await new Promise((r) => setTimeout(r, 50));
-        lines = (await fs.readFile(logPath, "utf-8").catch(() => "")).trim().split("\n").filter(Boolean);
+      const sentinel = path.join(vault, ".schist", "last-sync-error");
+      let reason = "";
+      for (let i = 0; i < 100 && !reason; i++) {
+        reason = await fs.readFile(sentinel, "utf8").catch(() => "");
+        if (!reason) await new Promise(r => setTimeout(r, 50));
       }
-      expect(lines).toEqual([
-        `--vault ${vault} sync push --no-commit`,
-        `--vault ${vault} sync push`,
-      ]);
-      // The plain push succeeded, so no failure sentinel was recorded.
-      await new Promise((r) => setTimeout(r, 200));
-      expect((await sync_status(vault) as unknown as Record<string, unknown>).last_sync_error).toBeNull();
+      expect(reason).toContain("--no-commit");
+      expect((await fs.readFile(logPath, "utf8")).trim()).toBe(`--vault ${vault} sync push --no-commit`);
     } finally {
       process.env.PATH = origPath;
       await fs.rm(stubDir, { recursive: true, force: true });
@@ -2050,15 +2034,12 @@ describe("push failure classification (#501)", () => {
       "please retry the push.\n" +
       " ! [remote rejected] main -> main (pre-receive hook declined)\n",
     ))).toBe("transport");
-    // But only the TIMEOUT path. "failed to diff" comes from a
-    // CalledProcessError on `git log <old>..<new>` (pre_receive.py:464) — a
-    // missing or unreachable rev, or a corrupt object. No retry clears that,
-    // and note that the hub does NOT ask for one there, unlike the timeout
-    // path directly above it. It must stay non-retriable.
+    // A failed inspection needs hub diagnostics. Keep writes blocked until
+    // a successful explicit retry, which can succeed after a hub repair.
     expect(classifyPushFailure(failed(
       "remote: ERROR: failed to diff abc123..def456: Command returned non-zero exit status 128\n" +
       " ! [remote rejected] main -> main (pre-receive hook declined)\n",
-    ))).not.toBe("transport");
+    ))).toBe("other");
     // ...but a hub-side problem the hub blames on YOUR file is still yours.
     expect(classifyPushFailure(failed(
       "remote: REJECTED: failed to load vault.yaml: mapping values are not allowed\n" +
@@ -4729,6 +4710,27 @@ describe("connection target line-break injection (#398)", () => {
     expect(res.path).toBeUndefined();
   }, 30000);
 
+  test("add_connection: a context holding U+001F is flattened and written, not refused", async () => {
+    // U+001F is not a line boundary, but the connection rule refuses a line
+    // holding it; sanitizeContext flattens it like the boundaries.
+    const vault = await makeTempVault();
+    const rel = "notes/unit-sep.md";
+    await fs.mkdir(path.join(vault, "notes"), { recursive: true });
+    await fs.writeFile(path.join(vault, rel), "---\ntitle: U\n---\n\n## Connections\n", "utf-8");
+    await execFile("git", ["add", "."], { cwd: vault });
+    await execFile("git", ["commit", "-m", "u"], { cwd: vault });
+
+    const res = await add_connection(
+      vault,
+      { owner: TEST_AGENT, source: rel, target: "notes/legit.md", type: "extends", context: "a\u001fb" },
+      await loadVaultConfig(vault),
+    ) as { error?: string; message?: string };
+
+    expect(res.error).toBeUndefined();
+    const edges = parseConnections(await fs.readFile(path.join(vault, rel), "utf-8"));
+    expect(edges).toEqual([{ type: "extends", target: "notes/legit.md", context: "a b" }]);
+  }, 30000);
+
   test("add_connection: crafted context cannot forge an edge via non-\\n boundaries", async () => {
     // Parallel #398 vector: the context field reaches buildConnectionLine too.
     // A \r-separated double-prefix payload once survived sanitizeContext and
@@ -4888,6 +4890,7 @@ describe("update_note", () => {
       "---\ntitle: Hand Edited\ndate: 2026-06-18\nstatus: draft\n---\n\noriginal body\n",
       "utf-8",
     );
+    await commitFixture(vault, id);
     await update_note(vault, { owner: TEST_AGENT, id, body: "edited" }, config);
 
     const after = await fs.readFile(path.join(vault, id), "utf-8");
@@ -4909,6 +4912,7 @@ describe("update_note", () => {
         "original body\n",
       "utf-8",
     );
+    await commitFixture(vault, id);
 
     const res = await update_note(vault, { owner: TEST_AGENT, id, body: "edited body" }, config) as {
       updated: boolean;
@@ -5244,6 +5248,7 @@ describe("delete_note", () => {
     const linkerPath = path.join(vault, linker.id);
     const orig = await fs.readFile(linkerPath, "utf-8");
     await fs.writeFile(linkerPath, orig + "\n## Notes\n\ntrailing text\n");
+    await commitFixture(vault, linker.id);
     await seedEdgesDb(vault, [{ source: linker.id, target: target.id, type: "extends" }]);
 
     const res = await delete_note(vault, { owner: TEST_AGENT, id: target.id, cascade: true }, config) as {
@@ -5290,6 +5295,186 @@ describe("delete_note", () => {
     expect(await fs.readFile(path.join(vault, linker.id), "utf-8")).not.toContain(`extends: ${slug}`);
   }, 30000);
 
+  // A cascade delete strips bare-slug references only when the deleted file is
+  // the sole claimant of the slug (filename stem or `concept:` key under a
+  // concepts directory). While another file claims it the reference still
+  // resolves after the delete, so it must stay.
+  const slugOwnerCases: Array<{ files: Record<string, string>; slug: string; deleted: string; owner: boolean }> = (() => {
+    type Case = { files: Record<string, string>; slug: string; deleted: string; owner: boolean };
+    const plain = "---\ntitle: C\n---\nb\n";
+    const keyed = (k: string) => `---\ntitle: C\nconcept: ${k}\n---\nb\n`;
+    const two = (a: string, b: string) => ({ [a]: plain, [b]: plain });
+    const cases: Case[] = [
+      { files: two("concepts/x.md", "Concepts/x.md"), slug: "x", deleted: "concepts/x.md", owner: false },
+      { files: two("concepts/x.md", "Concepts/x.md"), slug: "x", deleted: "Concepts/x.md", owner: false },
+      { files: two("concepts/backprop.md", "Concepts/BackProp.md"), slug: "backprop", deleted: "concepts/backprop.md", owner: false },
+      { files: two("concepts/backprop.md", "Concepts/BackProp.md"), slug: "backprop", deleted: "Concepts/BackProp.md", owner: false },
+      { files: two("concepts/BackProp.md", "concepts/backprop.md"), slug: "backprop", deleted: "concepts/BackProp.md", owner: false },
+      { files: two("concepts/BackProp.md", "concepts/backprop.md"), slug: "backprop", deleted: "concepts/backprop.md", owner: false },
+      // concepts/aaa.md claims x through its concept: key (ingest gives it the slug).
+      { files: { "concepts/aaa.md": keyed("x"), "Concepts/x.md": plain }, slug: "x", deleted: "Concepts/x.md", owner: false },
+      // a claimant whose frontmatter cannot be read counts
+      { files: { "concepts/broken.md": "---js\n{ concept: 'x' }\n---\nb\n", "Concepts/x.md": plain }, slug: "x", deleted: "Concepts/x.md", owner: false },
+      { files: { "notes/alias.md": keyed("x"), "concepts/x.md": plain }, slug: "x", deleted: "concepts/x.md", owner: false },
+      // sole claimants
+      { files: { "concepts/x.md": plain, "concepts/other.md": plain }, slug: "x", deleted: "concepts/x.md", owner: true },
+      { files: { "Concepts/BackProp.md": plain }, slug: "backprop", deleted: "Concepts/BackProp.md", owner: true },
+    ];
+    return cases;
+  })();
+  it.each(slugOwnerCases)(
+    "cascade strips bare-slug refs only for the sole claimant: $deleted among $files (#499)",
+    async ({ files, slug, deleted, owner }) => {
+      // Names differing only in case coexist on a case-sensitive filesystem only.
+      const probe = await fs.mkdtemp(path.join(os.tmpdir(), "schist-case-probe-"));
+      await fs.mkdir(path.join(probe, "a"));
+      const caseInsensitive = await fs.stat(path.join(probe, "A")).then(() => true, () => false);
+      await fs.rm(probe, { recursive: true, force: true });
+      if (caseInsensitive) return;
+
+      const vault = await makeTempVault();
+      await fs.writeFile(
+        path.join(vault, "schist.yaml"),
+        "name: Test Vault\nwrite_branch: drafts\ndirectories:\n  - notes\n  - concepts\n  - Concepts\nstatuses:\n  - draft\n  - final\nconnection_types:\n  - extends\n  - supports\n",
+      );
+      await fs.mkdir(path.join(vault, "notes"), { recursive: true });
+      for (const [f, text] of Object.entries(files)) {
+        await fs.mkdir(path.join(vault, path.dirname(f)), { recursive: true });
+        await fs.writeFile(path.join(vault, f), text);
+      }
+      const linkerId = "notes/linker.md";
+      const linkerText = `---\ntitle: Linker\nconcepts: [${slug}]\n---\nbody\n\n## Connections\n\n- extends: ${slug}\n- supports: ${deleted}\n`;
+      await fs.writeFile(path.join(vault, linkerId), linkerText);
+      await execFile("git", ["add", "schist.yaml", ...Object.keys(files), linkerId], { cwd: vault });
+      await execFile("git", ["commit", "-m", "concept files"], { cwd: vault });
+      const config = await loadVaultConfig(vault);
+      await seedEdgesDb(vault, [{ source: linkerId, target: slug, type: "extends" },
+        { source: linkerId, target: deleted, type: "supports" }]);
+
+      const res = await delete_note(vault, { owner: TEST_AGENT, id: deleted, cascade: true }, config) as {
+        deleted: boolean; repaired: string[];
+      };
+      expect(res.deleted).toBe(true);
+      if (owner) {
+        expect(res.repaired).toEqual([linkerId]);
+        expect(await fs.readFile(path.join(vault, linkerId), "utf-8")).not.toContain(`extends: ${slug}`);
+      } else {
+        expect(res.repaired).toEqual([linkerId]);
+        const text = await fs.readFile(path.join(vault, linkerId), "utf-8");
+        expect(text).toContain(`extends: ${slug}`);
+        expect(text).not.toContain(`supports: ${deleted}`);
+      }
+    },
+    30000,
+  );
+
+  describe("the claimant check reads only regular files, and only their head (#499)", () => {
+    async function claimantVault(extra: (vault: string) => Promise<void>) {
+      const vault = await makeTempVault();
+      await fs.writeFile(
+        path.join(vault, "schist.yaml"),
+        "name: Test Vault\nwrite_branch: drafts\ndirectories:\n  - notes\n  - concepts\nstatuses:\n  - draft\n  - final\nconnection_types:\n  - extends\n  - supports\n",
+      );
+      await fs.mkdir(path.join(vault, "notes"), { recursive: true });
+      await fs.mkdir(path.join(vault, "concepts"), { recursive: true });
+      await fs.writeFile(path.join(vault, "concepts", "x.md"), "---\ntitle: X\n---\nb\n");
+      const linkerId = "notes/linker.md";
+      const linkerText = "---\ntitle: Linker\nconcepts: [x]\n---\nbody\n\n## Connections\n\n- extends: x\n";
+      await fs.writeFile(path.join(vault, linkerId), linkerText);
+      await extra(vault);
+      await execFile("git", ["add", "-A", "."], { cwd: vault });
+      await execFile("git", ["commit", "-m", "concept files"], { cwd: vault });
+      const config = await loadVaultConfig(vault);
+      await seedEdgesDb(vault, [{ source: linkerId, target: "x", type: "extends" }]);
+      return { vault, config, linkerId, linkerText };
+    }
+
+    it("a symlinked concept file blocks stripping and is never read", async () => {
+      // The target is a regular file outside the vault that claims another
+      // slug: were the link followed and read, x would count as sole claimant
+      // and the linker would be stripped.
+      const outside = await fs.mkdtemp(path.join(os.tmpdir(), "schist-claimant-"));
+      try {
+        const target = path.join(outside, "target.md");
+        await fs.writeFile(target, "---\ntitle: T\nconcept: other\n---\nb\n");
+        const { vault, config, linkerId, linkerText } = await claimantVault(async (v) => {
+          await fs.symlink(target, path.join(v, "concepts", "z.md"));
+        });
+        const res = await delete_note(vault, { owner: TEST_AGENT, id: "concepts/x.md", cascade: true }, config) as {
+          deleted: boolean; repaired: string[];
+        };
+        expect(res.deleted).toBe(true);
+        expect(res.repaired).toEqual([]);
+        expect(await fs.readFile(path.join(vault, linkerId), "utf-8")).toBe(linkerText);
+      } finally {
+        await fs.rm(outside, { recursive: true, force: true });
+      }
+    }, 30000);
+
+    it("a symlink to a file inside the vault also blocks stripping", async () => {
+      const { vault, config, linkerId, linkerText } = await claimantVault(async (v) => {
+        await fs.writeFile(path.join(v, "concepts", "real.md"), "---\ntitle: R\n---\nb\n");
+        await fs.symlink("real.md", path.join(v, "concepts", "inside.md"));
+      });
+      const res = await delete_note(vault, { owner: TEST_AGENT, id: "concepts/x.md", cascade: true }, config) as {
+        repaired: string[];
+      };
+      expect(res.repaired).toEqual([]);
+      expect(await fs.readFile(path.join(vault, linkerId), "utf-8")).toBe(linkerText);
+    }, 30000);
+
+    it("a symlinked image cannot claim a concept slug", async () => {
+      const { vault, config, linkerId } = await claimantVault(async (v) => {
+        await fs.symlink("x.md", path.join(v, "concepts", "preview.png"));
+      });
+      const res = await delete_note(vault, { owner: TEST_AGENT, id: "concepts/x.md", cascade: true }, config) as {
+        repaired: string[];
+      };
+      expect(res.repaired).toEqual([linkerId]);
+    }, 30000);
+
+    it("a large concept file is read only at its head", async () => {
+      // 128 KiB with its frontmatter in the first 64 KiB and an invalid UTF-8
+      // byte after it: a whole-file strict decode fails (the file would count
+      // as an unreadable claimant); the head read sees concept: big.
+      const { vault, config, linkerId } = await claimantVault(async (v) => {
+        const head = Buffer.from("---\ntitle: Big\nconcept: big\n---\n");
+        const body = Buffer.alloc(128 * 1024 - head.length, "a");
+        body[100 * 1024] = 0xff;
+        await fs.writeFile(path.join(v, "concepts", "big.md"), Buffer.concat([head, body]));
+      });
+      const res = await delete_note(vault, { owner: TEST_AGENT, id: "concepts/x.md", cascade: true }, config) as {
+        repaired: string[];
+      };
+      expect(res.repaired).toEqual([linkerId]);
+      expect(await fs.readFile(path.join(vault, linkerId), "utf-8")).not.toContain("extends: x");
+    }, 30000);
+  });
+
+  it("cascade deleting Concepts/BackProp.md also strips the normalized lowercase slug (#499)", async () => {
+    const vault = await makeTempVault();
+    await fs.writeFile(
+      path.join(vault, "schist.yaml"),
+      "name: Test Vault\nwrite_branch: drafts\ndirectories:\n  - notes\n  - Concepts\nstatuses:\n  - draft\n  - final\nconnection_types:\n  - extends\n  - supports\n",
+    );
+    await fs.mkdir(path.join(vault, "Concepts"), { recursive: true });
+    await fs.writeFile(path.join(vault, "Concepts", "BackProp.md"), "---\ntitle: BackProp\n---\nb\n");
+    await execFile("git", ["add", "schist.yaml", "Concepts/BackProp.md"], { cwd: vault });
+    await execFile("git", ["commit", "-m", "add Concepts dir"], { cwd: vault });
+    const config = await loadVaultConfig(vault);
+    const linker = await create_note(
+      vault,
+      { owner: TEST_AGENT, title: "Linker3", body: "b", directory: "notes", connections: [{ target: "backprop", type: "extends" }] },
+      config,
+    ) as { id: string };
+    await seedEdgesDb(vault, [{ source: linker.id, target: "backprop", type: "extends" }]);
+    const res = await delete_note(vault, { owner: TEST_AGENT, id: "Concepts/BackProp.md", cascade: true }, config) as {
+      deleted: boolean; repaired: string[];
+    };
+    expect(res.deleted).toBe(true);
+    expect(res.repaired).toContain(linker.id);
+  }, 30000);
+
   it("cascade refuses, before writing, when a linker's frontmatter is not YAML (#789)", async () => {
     const vault = await makeTempVault();
     const config = await loadVaultConfig(vault);
@@ -5323,7 +5508,7 @@ describe("delete_note", () => {
 
   // Commit a linker as an older writer left it, index it as linking to
   // `targetId`, and return HEAD.
-  async function commitOldLinker(vault: string, linkerId: string, text: string, targetId: string) {
+  async function commitOldLinker(vault: string, linkerId: string, text: string | Buffer, targetId: string) {
     await fs.mkdir(path.dirname(path.join(vault, linkerId)), { recursive: true });
     await fs.writeFile(path.join(vault, linkerId), text);
     await execFile("git", ["add", linkerId], { cwd: vault });
@@ -5384,6 +5569,137 @@ describe("delete_note", () => {
     expect((await execFile("git", ["rev-parse", "HEAD"], { cwd: vault })).stdout.trim()).toBe(head);
   }, 30000);
 
+  // `-----`: ingest closes the block there and gray-matter does not.
+  // `---foo` then `---`: gray-matter closes at `---foo`, ingest at `---`.
+  it.each([["-----", "-----"], ["---foo, then ---", "---foo\nmid\n---"]])(
+    "cascade refuses a linker whose frontmatter closes on %s, which gray-matter and ingest split differently (#846, #863)",
+    async (_label, closer) => {
+      // The YAML parses, so "cannot read the frontmatter" and "update_note
+      // cannot read it" would be wrong: the cascade refuses to rewrite it.
+      const vault = await makeTempVault();
+      const config = await loadVaultConfig(vault);
+      const target = await create_note(
+        vault, { owner: TEST_AGENT, title: "TargetSplit", body: "t", directory: "notes" }, config,
+      ) as { id: string };
+      const linkerId = "notes/split-linker.md";
+      const linkerText = `---\ntitle: old\n${closer}\nbody\n\n## Connections\n\n- extends: ${target.id}\n`;
+      const head = await commitOldLinker(vault, linkerId, linkerText, target.id);
+
+      const res = await delete_note(vault, { owner: TEST_AGENT, id: target.id, cascade: true }, config) as {
+        error?: string; message?: string;
+      };
+      expect(res.error).toBe("VALIDATION_ERROR");
+      expect(res.message).toContain(linkerId);
+      expect(res.message).toMatch(/different lines/);
+      expect(res.message).toContain("Cascade cannot rewrite the frontmatter of");
+      expect(res.message).toContain("rewrite its frontmatter as YAML between plain `---` lines");
+      expect(res.message).not.toContain("cannot read");
+      expect(res.message).not.toContain("not YAML");
+      await fs.access(path.join(vault, target.id));
+      expect(await fs.readFile(path.join(vault, linkerId), "utf-8")).toBe(linkerText);
+      expect((await execFile("git", ["rev-parse", "HEAD"], { cwd: vault })).stdout.trim()).toBe(head);
+    },
+    30000,
+  );
+
+  it("cascade reports a known linker that cannot be opened as a file", async () => {
+    const vault = await makeTempVault();
+    const config = await loadVaultConfig(vault);
+    const target = await create_note(vault, { owner: TEST_AGENT, title: "Target", body: "target" }, config) as { id: string };
+    const linker = "notes/unreadable.md";
+    await fs.mkdir(path.join(vault, linker));
+    await seedEdgesDb(vault, [{ source: linker, target: target.id, type: "extends" }]);
+    const head = (await execFile("git", ["rev-parse", "HEAD"], { cwd: vault })).stdout;
+    const result = await delete_note(vault, { owner: TEST_AGENT, id: target.id, cascade: true }, config) as { error: string; message: string };
+    expect(result.error).toBe("VALIDATION_ERROR");
+    expect(result.message).toContain(linker);
+    await fs.access(path.join(vault, target.id));
+    expect((await execFile("git", ["rev-parse", "HEAD"], { cwd: vault })).stdout).toBe(head);
+  });
+
+  it("cascade refuses, naming the file, when a linker is not valid UTF-8 (#871)", async () => {
+    // readNoteText throws NoteDecodeError for a file that exists but cannot be
+    // read. That is not "the linker vanished": the cascade cannot repair it, so
+    // it refuses before deleting instead of reporting success with the edge left.
+    const vault = await makeTempVault();
+    const config = await loadVaultConfig(vault);
+    const target = await create_note(
+      vault, { owner: TEST_AGENT, title: "TargetUtf8", body: "t", directory: "notes" }, config,
+    ) as { id: string };
+    const linkerId = "notes/latin1-linker.md";
+    const linkerBytes = Buffer.from(`---\ntitle: caf\xe9\n---\nbody\n\n## Connections\n\n- extends: ${target.id}\n`, "latin1");
+    const head = await commitOldLinker(vault, linkerId, linkerBytes, target.id);
+
+    const res = await delete_note(vault, { owner: TEST_AGENT, id: target.id, cascade: true }, config) as {
+      error?: string; message?: string;
+    };
+    expect(res.error).toBe("VALIDATION_ERROR");
+    expect(res.message).toContain("Cascade cannot read");
+    expect(res.message).toContain(linkerId);
+    expect(res.message).toContain("not valid UTF-8");
+    await fs.access(path.join(vault, target.id));
+    expect(await fs.readFile(path.join(vault, linkerId))).toEqual(linkerBytes);
+    expect((await execFile("git", ["rev-parse", "HEAD"], { cwd: vault })).stdout.trim()).toBe(head);
+  }, 30000);
+
+  it("cascade still skips a linker that vanished since the index was built (#871)", async () => {
+    const vault = await makeTempVault();
+    const config = await loadVaultConfig(vault);
+    const target = await create_note(
+      vault, { owner: TEST_AGENT, title: "TargetGone", body: "t", directory: "notes" }, config,
+    ) as { id: string };
+    const linkerId = "notes/gone-linker.md";
+    await seedEdgesDb(vault, [{ source: linkerId, target: target.id, type: "extends" }]);
+
+    const res = await delete_note(vault, { owner: TEST_AGENT, id: target.id, cascade: true }, config) as {
+      error?: string; deleted?: boolean;
+    };
+    expect(res.error).toBeUndefined();
+    await expect(fs.access(path.join(vault, target.id))).rejects.toThrow();
+  }, 30000);
+
+  it("cascade deletes when a linker opens with a BOM, from which ingest reads no frontmatter (#846)", async () => {
+    // Ingest reads no frontmatter from this note, so its index row holds no
+    // concept reference; stripConceptRefs must not refuse it as a split.
+    const vault = await makeTempVault();
+    const config = await loadVaultConfig(vault);
+    const target = await create_note(
+      vault, { owner: TEST_AGENT, title: "TargetBom", body: "t", directory: "notes" }, config,
+    ) as { id: string };
+    const linkerId = "notes/bom-linker.md";
+    const linkerText = `\ufeff---\ntitle: old\n---\nbody\n`;
+    await commitOldLinker(vault, linkerId, linkerText, target.id);
+
+    const res = await delete_note(vault, { owner: TEST_AGENT, id: target.id, cascade: true }, config) as {
+      deleted?: boolean; error?: string; message?: string;
+    };
+    expect(res.error).toBeUndefined();
+    expect(res.deleted).toBe(true);
+    await expect(fs.access(path.join(vault, target.id))).rejects.toThrow();
+    expect(await fs.readFile(path.join(vault, linkerId), "utf-8")).toBe(linkerText);
+  }, 30000);
+
+  it("cascade repairs the body of a linker that opens with a BOM (#846)", async () => {
+    const vault = await makeTempVault();
+    const config = await loadVaultConfig(vault);
+    const target = await create_note(
+      vault, { owner: TEST_AGENT, title: "TargetBomBody", body: "t", directory: "notes" }, config,
+    ) as { id: string };
+    const linkerId = "notes/bom-body-linker.md";
+    const linkerText = `\ufeff---\ntitle: old\n---\nbody\n\n## Connections\n\n- extends: ${target.id}\n`;
+    await commitOldLinker(vault, linkerId, linkerText, target.id);
+
+    const res = await delete_note(vault, { owner: TEST_AGENT, id: target.id, cascade: true }, config) as {
+      deleted?: boolean; repaired?: string[]; error?: string; message?: string;
+    };
+    expect(res.error).toBeUndefined();
+    expect(res.deleted).toBe(true);
+    expect(res.repaired).toContain(linkerId);
+    const after = await fs.readFile(path.join(vault, linkerId), "utf-8");
+    expect(after).not.toContain(target.id);
+    expect(after).toContain("title: old");
+  }, 30000);
+
   it("cascade deletes when a non-YAML linker's index row is stale and the cascade would not rewrite it", async () => {
     const vault = await makeTempVault();
     const config = await loadVaultConfig(vault);
@@ -5405,7 +5721,11 @@ describe("delete_note", () => {
     expect(await fs.readFile(path.join(vault, linkerId), "utf-8")).toBe(linkerText);
   }, 30000);
 
-  it("cascade checks the write ACL before refusing a non-YAML linker", async () => {
+  it.each([
+    ["non-YAML", (t: string) => `---js\n{ title: "old" }\n---\nbody\n\n## Connections\n\n- extends: ${t}\n`],
+    ["split-frontmatter", (t: string) => `---\ntitle: old\n-----\nbody\n\n## Connections\n\n- extends: ${t}\n`],
+    ["undecodable", (t: string): string | Buffer => Buffer.from(`---\ntitle: caf\xe9\n---\nbody\n\n## Connections\n\n- extends: ${t}\n`, "latin1")],
+  ] as Array<[string, (t: string) => string | Buffer]>)("cascade checks the write ACL before refusing a %s linker", async (_kind, makeLinker) => {
     // A caller who may not write the linker is told so, not asked to fix it.
     // The ACL identity falls back to the owner only with SCHIST_IDENTITY unset.
     const savedIdentity = process.env.SCHIST_IDENTITY;
@@ -5417,7 +5737,7 @@ describe("delete_note", () => {
         vault, { owner: TEST_AGENT, title: "TargetAcl", body: "t", directory: "notes" }, config,
       ) as { id: string };
       const linkerId = "papers/old-js-linker.md";
-      const linkerText = `---js\n{ title: "old" }\n---\nbody\n\n## Connections\n\n- extends: ${target.id}\n`;
+      const linkerText = makeLinker(target.id);
       const head = await commitOldLinker(vault, linkerId, linkerText, target.id);
 
       const res = await delete_note(vault, { owner: TEST_AGENT, id: target.id, cascade: true }, config) as {
@@ -5425,7 +5745,7 @@ describe("delete_note", () => {
       };
       expect(res.error).toBe("ACL_DENIED");
       expect(res.message).toContain(linkerId);
-      expect(await fs.readFile(path.join(vault, linkerId), "utf-8")).toBe(linkerText);
+      expect(await fs.readFile(path.join(vault, linkerId))).toEqual(Buffer.from(linkerText));
       expect((await execFile("git", ["rev-parse", "HEAD"], { cwd: vault })).stdout.trim()).toBe(head);
     } finally {
       if (savedIdentity === undefined) delete process.env.SCHIST_IDENTITY;
@@ -6700,6 +7020,7 @@ describe("connection writers check their own result", () => {
   async function noteIn(vault: string, rel: string, text: string): Promise<string> {
     await fs.mkdir(path.join(vault, path.dirname(rel)), { recursive: true });
     await fs.writeFile(path.join(vault, rel), text, "utf-8");
+    await commitFixture(vault, rel);
     return rel;
   }
 
@@ -6766,6 +7087,7 @@ describe("connection writers check their own result", () => {
     await fs.mkdir(path.join(vault, "notes"), { recursive: true });
     const bytes = Buffer.from("---\ntitle: Legacy\n---\n\xff\n\n## Connections\n- badtype: notes/x.md\n", "latin1");
     await fs.writeFile(path.join(vault, rel), bytes);
+    await commitFixture(vault, rel);
 
     const got = await get_note(vault, { id: rel }, config) as { error: string; message: string };
     expect(got.error).toBe("VALIDATION_ERROR");

@@ -276,15 +276,18 @@ schist --vault ~/my-vault hooks reinstall
   `pre-commit`, which is the staged-secret scanner: without the execute bit
   `git commit` stops scanning and says nothing.
 
-`doctor` names the exact path it checked, and that is not always
-`.git/hooks/` — if `core.hooksPath` is set, git looks in the configured
-directory instead and schist's hooks there are the ones that count. Either
-symlink them in, or unset the redirect:
+`doctor` checks the directory where Git runs hooks. If `core.hooksPath`
+redirects Git elsewhere, `schist init` and `schist init-spoke` install the
+hooks in the new vault's own `.git/hooks/` and print a warning. To use those
+hooks in a newly initialized vault, override the redirect in its local config.
 
 ```bash
-git -C ~/my-vault config --unset core.hooksPath
-schist --vault ~/my-vault hooks reinstall
+git -C ~/my-vault config --local core.hooksPath .git/hooks
 ```
+
+For an existing vault, `hooks reinstall` accepts a directory inside the
+vault or the repository's own Git hooks directory. Integrate the schist
+hooks manually if other repositories use the external directory.
 
 ### 6. `MCP server fails to start`
 
@@ -370,6 +373,7 @@ A server whose command, arguments or environment name the vault, a folder inside
 - Claude Code: user and local scope in `~/.claude.json` (or `$CLAUDE_CONFIG_DIR/.claude.json`), and project scope in `.mcp.json` in the project folder and every folder above it, leaving out servers listed in `disabledMcpjsonServers` (in `~/.claude.json`, the user settings in `~/.claude` or `$CLAUDE_CONFIG_DIR`, or the project's `.claude/settings.json` and `settings.local.json`);
 - Codex: `${CODEX_HOME:-~/.codex}/config.toml`, and `.codex/config.toml` in projects with `trust_level = "trusted"`, leaving out servers with `enabled = false`; variables named in `env_vars` are read from the environment;
 - Cursor: `~/.cursor/mcp.json`, and `.cursor/mcp.json` in the vault and every project Claude Code lists (Cursor keeps no project list doctor can read);
+- OpenCode global settings under `$XDG_CONFIG_HOME/opencode/` (default `~/.config/opencode/`). Doctor merges `config.json`, `opencode.json`, and `opencode.jsonc` in that order. Each accepts comments and trailing commas. The audit skips disabled servers. It reports FAIL for a configured vault path, including one supplied by `{env:NAME}` or expanded by a shell command. It reports WARN for an unresolved value, a `{file:path}` reference, or a path that would reach the vault only if the child process expanded its own dollar variables. Project-level OpenCode configuration is outside this check;
 - Claude Desktop and Claude Science configs.
 
 Projects are the vault, every project Claude Code lists, and every project Codex trusts. Paths are found inside longer strings too (`--root=<path>`, `src=<path>,dst=...`, `-v <path>:/data`, quoted words in a shell script, `file://` URLs), after expanding the variables these clients expand (`${HOME}`, `${VAR:-default}`, `${env:NAME}`, `${userHome}`, `${workspaceFolder}`, and `$NAME` in a shell command's script); a variable that is not set where doctor runs is taken from the server's own `env` block. A folder a shell script changes into (`cd ~`) counts like any other path it names. `/` on its own counts as a folder that contains the vault, even where it is a URL path such as `--sse-path=/`; allow such a server by name. Relative paths (`.`, `./x`, `../x`, and `notes/x` when it exists) count against the server's `cwd` or its project folder, and so does a bare name such as `notes` when it is a positional argument that exists there; the folder a server starts in does not count by itself. Environment variables such as `HOME` and `TMPDIR` count only when they point into the vault. The result names each server and field, never the value.

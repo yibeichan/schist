@@ -108,12 +108,16 @@ A mechanism where each element in a sequence attends to all other elements to co
 Older writers could create date-prefixed, document-shaped files under
 `concepts/`. Ingest continues to read those files and mutation/delete tools
 continue to address them, so upgrading never rewrites or strands existing
-vault history. `schist schema --validate` reports their document-only fields
+vault history. Explicit outgoing connections in those files remain queryable until
+the files are migrated. `schist schema --validate` reports their document-only fields
 and outgoing connection sections. To migrate one, remove `date`, `status`,
 `concepts`, `confidence`, and `file_ref`, remove any outgoing Connections
 section, then rename the file to its intended stable slug with git.
 
 ## Citation-Grade Frontmatter (`papers/`)
+
+Ingest recognizes the case-sensitive `papers/` directory for paper metadata.
+Other spellings, including `Papers/`, remain ordinary document directories.
 
 Paper notes can use extra frontmatter to act as citation records. These fields
 are optional on generic documents, but recommended for `papers/` notes that
@@ -238,7 +242,16 @@ ingest uses (python-frontmatter): after stripping leading whitespace, a first
 line of three or more `-` (then only whitespace) opens it and the next line of
 three or more `-` closes it, so `-----` closes and `---foo` does not. A
 byte-order mark before the first `---` means the note has no frontmatter, and a
-note whose frontmatter is never closed is all body.
+note whose frontmatter is never closed is all body. Two other opening blocks
+are also frontmatter, so their lines never count as body either. A JSON block
+opens with a first line that is exactly `{` or `}` and closes at the next line
+that is exactly `{` or `}`; ingest reads keys from it, so a nested object
+written with its brace alone at the start of a line ends the block early, the
+JSON does not parse and ingest skips the note. A TOML block sits between two
+lines of three or more `+`; ingest reads no keys from it unless
+python-frontmatter has its TOML handler (the `toml` package is installed).
+Without it, ingest still drops the block from the stored body, so the viewer
+does not show it, while python-frontmatter alone would keep it as body.
 `schema/frontmatter-boundary-parity.json` pins this rule in the CLI and the MCP
 server.
 
@@ -251,7 +264,8 @@ the note.
 
 **A connection** is a line in the section that starts with `-` at the start of
 the line and one to three spaces, then `TYPE: TARGET` with optional context.
-The type must start with a letter or digit, and a target starting with `[` (a
+The type must start with an ASCII letter or digit (`A`–`Z`, `a`–`z`, `0`–`9`;
+`élargit` and `_private` are not types), and a target starting with `[` (a
 bracket reference) is not a connection. Indented lines, such as an item nested
 under a connection, are not connections.
 
@@ -428,6 +442,10 @@ directories:
 # Slug validation regex (default)
 slug_pattern: "^[a-z0-9-]+$"
 ```
+
+A `connection_types` entry that is not one whitespace-free token, or that does
+not start with an ASCII letter or digit, is ignored with a warning: the
+connection rule could never index an edge of that type.
 
 If no `schist.yaml` exists at the vault root, the canonical defaults are read from `cli/schist/default.yaml` (shipped inside the schist Python package). This is the single source of truth for the directory list — both the Python and TypeScript layers will load it at runtime (see Tasks 2 and 5 of the flatten-spoke-dirs refactor).
 
