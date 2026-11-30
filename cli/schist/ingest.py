@@ -265,7 +265,8 @@ def _fence_extent_agreed(lines: list[str], i: int, close: int) -> bool:
     """True when every reader finds the fence at lines[i..close] where the
     rule does: no line inside it, split at the characters a reader may take
     for a line break (_NON_MARKDOWN_SEPARATORS), leaves a piece that starts
-    like a fence line and could close it early. The opener and the closer
+    like a fence line and could close it early, and the line with the
+    characters deleted does not start like one either. The opener and the closer
     hold no such character (they match _FENCE_OPEN_RE and the closer's own
     pattern in full)."""
     for j in range(i + 1, close):
@@ -273,6 +274,10 @@ def _fence_extent_agreed(lines: list[str], i: int, close: int) -> bool:
         for part in parts[1:]:
             if part.lstrip(' \t').startswith(('```', '~~~')):
                 return False
+        # A reader that deletes the characters joins fence characters they
+        # split (a backtick, U+0085, two backticks).
+        if len(parts) > 1 and ''.join(parts).lstrip(' \t').startswith(('```', '~~~')):
+            return False
     return True
 
 

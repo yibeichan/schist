@@ -371,7 +371,8 @@ export function connectionLineMatch(line: string): RegExpMatchArray | null {
 /** True when every reader finds the fence at lines[i..close] where the rule
  * does: no line inside it, split at the characters a reader may take for a
  * line break (NON_MARKDOWN_SEPARATOR_RE), leaves a piece that starts like a
- * fence line and could close it early. The opener and the closer hold no such
+ * fence line and could close it early, and the line with the characters
+ * deleted does not start like one either. The opener and the closer hold no such
  * character. ingest.py _fence_extent_agreed is its twin. */
 function fenceExtentAgreed(lines: string[], i: number, close: number): boolean {
   for (let j = i + 1; j < close; j++) {
@@ -379,6 +380,11 @@ function fenceExtentAgreed(lines: string[], i: number, close: number): boolean {
     for (let p = 1; p < parts.length; p++) {
       const t = parts[p].replace(/^[ \t]+/, "");
       if (t.startsWith("```") || t.startsWith("~~~")) return false;
+    }
+    // A reader that deletes the characters joins fence characters they split.
+    if (parts.length > 1) {
+      const joined = parts.join("").replace(/^[ \t]+/, "");
+      if (joined.startsWith("```") || joined.startsWith("~~~")) return false;
     }
   }
   return true;

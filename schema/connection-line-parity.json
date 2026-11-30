@@ -2342,6 +2342,38 @@
       "problem": 3,
       "heading": 0,
       "end": 4
+    },
+    {
+      "name": "a problem inside a fence: a backtick, U+0085 and two backticks join into a closing fence for a reader that deletes the separator",
+      "body": "```\nx\u0085y\n`\u0085``\n## Connections\n```\n",
+      "edges": [],
+      "problem": 1,
+      "heading": 3,
+      "end": 5
+    },
+    {
+      "name": "a problem inside a fence: a backtick, VT and two backticks join into a closing fence",
+      "body": "```\n`\u000b``\n## Connections\n```\n",
+      "edges": [],
+      "problem": 1,
+      "heading": 2,
+      "end": 4
+    },
+    {
+      "name": "a problem inside a fence: a tilde, U+2028 and two tildes join into a closing fence",
+      "body": "~~~\n~\u2028~~\n## Connections\n~~~\n",
+      "edges": [],
+      "problem": 1,
+      "heading": 2,
+      "end": 4
+    },
+    {
+      "name": "a problem inside a fence: an indented backtick, FS and two backticks join into a closing fence",
+      "body": "```\n  `\u001c``\n## Connections\n```\n",
+      "edges": [],
+      "problem": 1,
+      "heading": 2,
+      "end": 4
     }
   ],
   "files": [
