@@ -6837,3 +6837,25 @@ class TestMcpServerPathResolution:
             self._config(tmp_path, monkeypatch, {
                 "command": runner, "args": [sub, str(dist / "index.js")]})
             assert check_mcp_connections_rule(None).status == "PASS", runner
+
+    def test_relative_script_is_not_resolved_against_doctors_directory(self, tmp_path, monkeypatch):
+        """`node dist/index.js` runs from the client's directory, which doctor
+        does not know: a good checkout under doctor's cwd must not make it pass."""
+        from schist.ingest import CONNECTIONS_RULE_VERSION
+        from schist.doctor import check_mcp_connections_rule
+
+        self._dist(tmp_path, CONNECTIONS_RULE_VERSION)
+        monkeypatch.chdir(tmp_path / "pkg")
+        self._config(tmp_path, monkeypatch, {"command": "node", "args": ["dist/index.js"]})
+        r = check_mcp_connections_rule(None)
+        assert r.status == "WARN", r.message
+        assert "working directory" in r.message
+
+    def test_relative_script_uses_the_entrys_cwd_field(self, tmp_path, monkeypatch):
+        from schist.ingest import CONNECTIONS_RULE_VERSION
+        from schist.doctor import check_mcp_connections_rule
+
+        self._dist(tmp_path, CONNECTIONS_RULE_VERSION)
+        self._config(tmp_path, monkeypatch, {
+            "command": "node", "args": ["dist/index.js"], "cwd": str(tmp_path / "pkg")})
+        assert check_mcp_connections_rule(None).status == "PASS"

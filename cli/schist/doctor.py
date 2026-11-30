@@ -3730,9 +3730,18 @@ def _mcp_server_dist_dir(entry: dict) -> Optional[Path]:
     that pins another version; any other command whose target has no
     markdown-parser.js near it is not found, since the global install may
     not be what it runs."""
+    cwd = entry.get("cwd") if isinstance(entry.get("cwd"), str) and entry.get("cwd") else None
+
     def dist_of(path: Path) -> Optional[Path]:
         try:
-            real = path.expanduser().resolve(strict=True)
+            path = path.expanduser()
+            if not path.is_absolute():
+                # A relative path is read from the client's directory, which
+                # doctor knows only from the entry's `cwd` field.
+                if cwd is None:
+                    return None
+                path = Path(cwd).expanduser() / path
+            real = path.resolve(strict=True)
         except (OSError, RuntimeError, ValueError):
             # ValueError: a path with a NUL byte, from a hand-edited config.
             return None
@@ -3770,6 +3779,20 @@ def _mcp_server_dist_dir(entry: dict) -> Optional[Path]:
         return None
     on_path = shutil.which(command) if os.sep not in command else command
     return None if not on_path else dist_of(Path(on_path))
+
+
+def _relative_server_path(entry: dict, command: str, args: list, runner: str) -> bool:
+    """Whether the entry names its server by a relative path and gives no
+    `cwd`, so the file it starts depends on the client's directory."""
+    if isinstance(entry.get("cwd"), str) and entry.get("cwd"):
+        return False
+    if runner in _NODE_RUNNERS or not command:
+        script = _node_script(args, runner)
+    elif os.sep in command:
+        script = command
+    else:
+        return False
+    return bool(script) and not Path(script).expanduser().is_absolute()
 
 
 def _extract_mcp_required_columns(dist_dir: Path) -> Optional[set[str]]:
@@ -4095,6 +4118,17 @@ def check_mcp_connections_rule(vault_path: Optional[str]) -> CheckResult:
                     "pin, then restart the MCP client."
                 ),
             )
+    if dist_dir is None and _relative_server_path(entry, command, args, runner):
+        return CheckResult(
+            "WARN", name,
+            "the configured MCP server is started from a relative path "
+            f"({entry.get('command')!r} {entry.get('args')!r}) and doctor does not know the "
+            "MCP client's working directory, so its ## Connections rule is unknown",
+            fix=(
+                "Use an absolute path to the server script in the MCP config (or set the "
+                "entry's `cwd`), then restart the MCP client."
+            ),
+        )
     if dist_dir is None:
         return CheckResult(
             "WARN", name,
