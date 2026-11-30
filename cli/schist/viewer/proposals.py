@@ -629,6 +629,13 @@ class ProposalStore:
             raise ProposalError(f'the vault no longer configures {directory}/ for this proposal; '
                                 'reject it without saving a standard')
         self.check_writable(f'{directory}/x.md')   # vault.yaml may have changed since filing
+        # `schist add --tags` is a comma list with no way to quote a comma, so a tag
+        # for this directory would be written as two or more different tags and the
+        # standard would never be found. Refuse before anything is written.
+        if ',' in directory:
+            raise ProposalError(f'the directory name "{directory}" contains a comma, which `schist add` '
+                                'would split into separate tags, so it cannot carry a standard; '
+                                'reject it without saving one')
         # The prefix keeps the slug non-empty (a reason in CJK or punctuation
         # only) and the title from starting with a date, both of which
         # `schist add` refuses.

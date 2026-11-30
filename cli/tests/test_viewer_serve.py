@@ -1990,6 +1990,23 @@ class TestReservedTagsAndStandardsDirectory:
             store.reject(p['id'], reason='Too vague', save_standard=True, runner=_never)
         assert store.reject(p['id'], reason='Too vague')['status'] == proposals_mod.REJECTED
 
+    def test_a_directory_with_a_comma_cannot_carry_a_standard(self, vault, ro):
+        """`schist add --tags` splits on commas, so `applies-to:notes,extra` would be
+        written as `applies-to:notes` plus `extra`. Nothing is written; the
+        proposal stays open."""
+        (vault / 'notes,extra').mkdir()
+        (vault / 'schist.yaml').write_text(
+            'connection_types: [related, supports]\n'
+            'directories: [notes, concepts, "notes,extra"]\n',
+            encoding='utf-8')
+        store = proposals_mod.ProposalStore(vault)
+        p = store.propose_note(ro, title='T', body='b', rationale='r', directory='notes,extra')
+        assert p['standards_dir'] == 'notes,extra'
+        with pytest.raises(proposals_mod.ProposalError, match='contains a comma'):
+            store.reject(p['id'], reason='Too vague', save_standard=True, runner=_never)
+        assert store.get(p['id'])['status'] == proposals_mod.PENDING
+        assert store.reject(p['id'], reason='Too vague')['status'] == proposals_mod.REJECTED
+
     def test_a_standard_goes_where_the_reviewer_was_shown(self, vault, ro):
         store = proposals_mod.ProposalStore(vault)
         p = store.propose_note(ro, title='T', body='b', rationale='r')
