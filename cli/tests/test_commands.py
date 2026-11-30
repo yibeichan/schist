@@ -79,6 +79,37 @@ class TestAddNormalization:
             "hidden-markov-model", "predictive-coding",
         ]
 
+    @pytest.mark.parametrize("flag, value", [
+        ("tags", "#"), ("tags", ",,"), ("concepts", ",,"), ("concepts", " , "),
+    ])
+    def test_rejects_value_that_normalizes_to_nothing(
+        self, tmp_path, capsys, flag, value,
+    ):
+        # create_note refuses tags that normalize to empty; the CLI must not
+        # write `tags: []` / `concepts: []` and exit 0.
+        with patch("schist.commands.git_ops.commit", return_value=(True, "")):
+            with pytest.raises(SystemExit) as exc:
+                commands.add(
+                    _add_args("Note", **{flag: value}),
+                    str(tmp_path), str(tmp_path / ".schist" / "schist.db"),
+                )
+        assert exc.value.code == 1
+        assert f"--{flag}" in capsys.readouterr().err
+        # Refused before anything is created: no note, and no directory made
+        # for it (the vault root stays empty).
+        assert list(tmp_path.iterdir()) == []
+
+    def test_concepts_do_not_change_the_filename(self, tmp_path, capsys):
+        # `--concepts` is normalized before the filename is built; the title
+        # slug must still name the file.
+        with patch("schist.commands.git_ops.commit", return_value=(True, "")):
+            commands.add(
+                _add_args("Agent note", concepts="Locking"),
+                str(tmp_path), str(tmp_path / ".schist" / "schist.db"),
+            )
+        names = [p.name for p in (tmp_path / "notes").glob("*.md")]
+        assert len(names) == 1 and names[0].endswith("-agent-note.md"), names
+
     def test_drops_empty_tags_and_concepts(self, tmp_path, capsys):
         # A trailing comma or a bare "#" must not produce an empty entry that
         # ingest would normalize to "" and drop, re-creating the skew.
@@ -108,6 +139,21 @@ class TestAddConcept:
             "tags": ["Graph", "reference"],
         }
         assert note["body"] == "definition"
+
+    @pytest.mark.parametrize("tags", ["#", ",,", " , # ", "a,#", "a,,b", "a,"])
+    def test_rejects_tags_when_any_normalizes_to_empty(self, tmp_path, capsys, tags):
+        # Parity with MCP create_concept: a --tags value the user meant as a
+        # tag must not be written as an empty `tags: []` with exit 0.
+        with patch("schist.commands.git_ops.commit", return_value=(True, "")):
+            with pytest.raises(SystemExit) as exc:
+                commands.add_concept(
+                    _add_concept_args(tags=tags),
+                    str(tmp_path), str(tmp_path / ".schist" / "schist.db"),
+                )
+        assert exc.value.code == 1
+        assert "tags must be a list of non-empty tags" in capsys.readouterr().err
+        # No note and no `concepts/` directory made for it.
+        assert list(tmp_path.iterdir()) == []
 
     @pytest.mark.parametrize("slug", [
         "Stable Concept", "stable_concept", "../stable", "", "é",

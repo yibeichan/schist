@@ -66,6 +66,26 @@ class ProposalError(Exception):
     pass
 
 
+def _child_env() -> dict:
+    """Environment for `schist add` / `schist link`: UTF-8 stdin, stdout and
+    argv whatever the viewer's locale. PYTHONIOENCODING is set too because it
+    overrides UTF-8 mode for the standard streams, so a value inherited from
+    the viewer's environment would make the child decode the body with it."""
+    return {**os.environ, 'PYTHONUTF8': '1', 'PYTHONIOENCODING': 'utf-8'}
+
+
+def _check_text(value: str, what: str, nul: bool = True) -> None:
+    """Refuse text that cannot reach `schist add` intact: a NUL cannot be in an
+    argument (the body goes on stdin, which can hold one), and a lone surrogate
+    cannot be encoded as UTF-8."""
+    if nul and '\x00' in value:
+        raise ProposalError(f'{what} may not contain a NUL character')
+    try:
+        value.encode('utf-8')
+    except UnicodeEncodeError:
+        raise ProposalError(f'{what} may not contain unpaired surrogate characters') from None
+
+
 def applies_tag(directory: str) -> str:
     return f'applies-to:{directory}'
 
@@ -140,6 +160,22 @@ def configured_directories(vault) -> list:
         return commands._directories(str(vault))
     except (SystemExit, Exception) as e:
         raise ProposalError(f'schist.yaml could not be read: {e or "see the server log"}') from None
+
+
+def _with_current_target(p: dict) -> dict:
+    """An open note proposal's `target` was dated when it was filed, but `schist add`
+    dates the file when the proposal is approved. The listing shows the path
+    approving now would write (a name collision still adds a suffix); the stored
+    proposal keeps the filing-time value, and an approved one records the path
+    actually written as `written_path`."""
+    if p.get('kind') == 'create' and p.get('status') in OPEN:
+        try:
+            a = p['args']
+            p = {**p, 'target': f'{a["directory"]}/{date.today().isoformat()}-'
+                                f'{markdown_io.slugify(a["title"])}.md'}
+        except (KeyError, TypeError):
+            pass
+    return p
 
 
 def _configured_dir(vault, note_id: str) -> str:
@@ -248,6 +284,7 @@ def _clean_list(values, what: str) -> list[str]:
         v = str(v).strip()
         if not v:
             continue
+        _check_text(v, what)
         if ',' in v or markdown_io.contains_line_boundary(v):
             raise ProposalError(f'{what} entry {v!r} may not contain commas or line breaks')
         out.append(v)
@@ -297,8 +334,11 @@ class ProposalStore:
         self.dir.mkdir(mode=0o700, parents=True, exist_ok=True)
         os.chmod(self.dir, 0o700)
         for f in self.dir.glob('*.json'):
-            if stat.S_IMODE(f.lstat().st_mode) & 0o077 and not f.is_symlink():
-                os.chmod(f, 0o600)
+            try:
+                if stat.S_IMODE(f.lstat().st_mode) & 0o077 and not f.is_symlink():
+                    os.chmod(f, 0o600)
+            except FileNotFoundError:
+                continue   # deleted while the queue was scanned (#820)
 
     def _save(self, p: dict) -> dict:
         self._private_dir()
@@ -332,10 +372,12 @@ class ProposalStore:
         for f in sorted(self.dir.glob('*.json')):
             try:
                 p = json.loads(f.read_text(encoding='utf-8'))
-            except ValueError:
+            except (ValueError, FileNotFoundError):
+                # Unparseable, or deleted between glob() and the read (a
+                # reject or cleanup racing this listing): not a live proposal.
                 continue
             if status is None or p.get('status') in status:
-                out.append(p)
+                out.append(_with_current_target(p))
         return out
 
     def _new(self, kind: str, **fields) -> dict:
@@ -355,12 +397,30 @@ class ProposalStore:
             raise ProposalError(f'title must be one line of 1-{MAX_TITLE} characters')
         if not body.strip() or len(body) > MAX_BODY:
             raise ProposalError(f'body must be 1-{MAX_BODY} characters')
+        rationale, question = str(rationale or ''), str(question or '')
+        _check_text(rationale, 'rationale', nul=False)
+        _check_text(question, 'question', nul=False)
+        _check_text(title, 'title')
+        _check_text(body, 'body', nul=False)
+        slug = markdown_io.slugify(title)
+        if not slug:
+            # `schist add` refuses this title, so the proposal could only fail at
+            # approval, and its target path (`<date>-.md`) names no real note.
+            raise ProposalError('title must contain at least one alphanumeric character')
+        if commands.TITLE_DATE_PREFIX_RE.match(slug):
+            raise ProposalError(commands.TITLE_DATE_PREFIX_ERROR)   # refused by `schist add` too
         directory = str(directory or 'notes').strip().strip('/')
         allowed = [d for d in configured_directories(self.vault)
                    if d != 'concepts' and self._writable_dir(d)]
         if directory not in allowed:
             raise ProposalError(f'directory must be one of: {", ".join(allowed) or "(none this spoke can write)"}')
         tags = _clean_list(tags, 'tag')
+        if tags and not any(_normalize_tag(t) for t in tags):
+            # `schist add` refuses --tags when every value normalizes to nothing
+            # (`#`), so such a proposal could only fail at approval.
+            raise ProposalError(
+                'tags produced no valid tags after normalization '
+                '(every value was empty or only "#")')
         if any(is_reserved_tag(t) for t in tags):
             raise ProposalError(STANDARDS_ONLY_BY_REJECTING)
         concepts = _clean_list(concepts, 'concept')
@@ -369,15 +429,19 @@ class ProposalStore:
         if unknown:
             raise ProposalError(f'unknown concept slugs: {", ".join(unknown)}; use find_concepts')
         checked = _require_checked(db, directory, checked_standards)
-        target = f'{directory}/{date.today().isoformat()}-{markdown_io.slugify(title)}.md'
-        fm = [f'title: {title}', 'status: draft']
+        target = f'{directory}/{date.today().isoformat()}-{slug}.md'
+        # The serializer `schist add` writes with, so a title holding ': ' is
+        # quoted as it will be in the note (#855). The preview still omits the
+        # date and does not normalize tags and concepts as `schist add` does.
+        fm = {'title': title, 'status': 'draft'}
         if tags:
-            fm.append(f'tags: [{", ".join(tags)}]')
+            fm['tags'] = tags
         if concepts:
-            fm.append(f'concepts: [{", ".join(concepts)}]')
-        diff = '\n'.join(f'+{line}' for line in ['---', *fm, '---', '', *body.splitlines()])
-        return self._new('create', target=target, title=title, rationale=str(rationale or ''),
-                         question=str(question or ''), diff=diff, checked_standards=checked,
+            fm['concepts'] = concepts
+        head = frontmatter.dumps(frontmatter.Post('', **fm)).splitlines()
+        diff = '\n'.join(f'+{line}' for line in [*head, '', *body.splitlines()])
+        return self._new('create', target=target, title=title, rationale=rationale,
+                         question=question, diff=diff, checked_standards=checked,
                          standards_dir=directory,
                          args={'title': title, 'body': body, 'directory': directory,
                                'tags': tags, 'concepts': concepts})
@@ -386,6 +450,11 @@ class ProposalStore:
                      question: str = '', context: str | None = None,
                      checked_standards=None) -> dict:
         source, target, link_type = (str(x or '').strip() for x in (source, target, type))
+        rationale, question = str(rationale or ''), str(question or '')
+        _check_text(rationale, 'rationale', nul=False)
+        _check_text(question, 'question', nul=False)
+        if context:
+            _check_text(str(context), 'context')
         src = db.execute('SELECT title, tags FROM docs WHERE id = ?', (source,)).fetchone()
         if src is None:
             raise ProposalError(f'source {source!r} is not a note id')
@@ -408,7 +477,7 @@ class ProposalStore:
         context = markdown_io.sanitize_context(context) if context else None
         line = f'- {link_type}: {target}' + (f' "{context}"' if context else '')
         return self._new('link', target=source, title=f'{src[0]} —{link_type}→ {tgt[0]}',
-                         rationale=str(rationale or ''), question=str(question or ''),
+                         rationale=rationale, question=question,
                          diff=f'@@ {source} · ## Connections @@\n+{line}', checked_standards=checked,
                          standards_dir=standards_dir,
                          args={'source': source, 'target': target, 'type': link_type,
@@ -416,24 +485,31 @@ class ProposalStore:
 
     # -- review (called by the human, via the page) -------------------------
 
-    def _command(self, p: dict) -> list[str]:
+    def _command(self, p: dict) -> list[str | bytes]:
         """Every value goes in `--opt=value` form: argparse reads a separate
         argument that starts with '-' (a title "-draft") as an option and
         fails. A note's body goes on stdin, which `schist add` reads when
         --body is absent: Linux caps one argument at 128 KiB, and MAX_BODY
-        characters of UTF-8 can exceed that."""
+        characters of UTF-8 can exceed that. The values a person typed are
+        UTF-8 bytes whatever this process's locale is; the child runs with
+        PYTHONUTF8=1 (see approve) and decodes them as such (#794)."""
         a = p['args']
+
+        def opt(name: str, value) -> bytes:
+            return f'--{name}={value}'.encode('utf-8')
+
         base = [sys.executable, '-m', 'schist', f'--vault={self.vault}', f'--db={self.db_path}']
         if p['kind'] == 'create':
-            cmd = base + ['add', f'--title={a["title"]}', f'--dir={a["directory"]}']
+            cmd = base + ['add', opt('title', a['title']), opt('dir', a['directory'])]
             if a.get('tags'):
-                cmd.append(f'--tags={",".join(a["tags"])}')
+                cmd.append(opt('tags', ','.join(a['tags'])))
             if a.get('concepts'):
-                cmd.append(f'--concepts={",".join(a["concepts"])}')
+                cmd.append(opt('concepts', ','.join(a['concepts'])))
             return cmd
-        cmd = base + ['link', f'--source={a["source"]}', f'--target={a["target"]}', f'--type={a["type"]}']
+        cmd = base + ['link', opt('source', a['source']), opt('target', a['target']),
+                      opt('type', a['type'])]
         if a.get('context'):
-            cmd.append(f'--context={a["context"]}')
+            cmd.append(opt('context', a['context']))
         return cmd
 
     def approve(self, pid: str, runner=subprocess.run) -> dict:
@@ -450,7 +526,8 @@ class ProposalStore:
             body = p['args']['body'] if p['kind'] == 'create' else ''
             try:
                 r = runner(self._command(p), input=body, capture_output=True, text=True,
-                           timeout=APPROVE_TIMEOUT_S)
+                           encoding='utf-8', errors='replace',
+                           env=_child_env(), timeout=APPROVE_TIMEOUT_S)
             except OSError as e:
                 p['status'] = FAILED
                 p['output'] = f'could not run schist: {e}'
@@ -459,9 +536,12 @@ class ProposalStore:
                 # The command was killed, possibly after it committed: say so,
                 # since approving again would then write the note twice.
                 p['status'] = FAILED
+                where = (f' (look for {p["args"]["directory"]}/*-'
+                         f'{markdown_io.slugify(p["args"]["title"])}*.md)'
+                         if p['kind'] == 'create' else '')
                 p['output'] = (f'timed out after {APPROVE_TIMEOUT_S} s (the vault write lock may '
-                               'be busy). The change may already be committed: check the vault '
-                               'before approving again.')
+                               'be busy). The change may already be committed: check the vault'
+                               f'{where} before approving again.')
                 return self._save(p)
             p['output'] = ((r.stdout or '') + (r.stderr or ''))[-2000:]
             p['status'] = APPROVED if r.returncode == 0 else FAILED
@@ -533,6 +613,7 @@ class ProposalStore:
         the reason is also written as a standard note first; if that write
         fails the proposal stays open, so the reviewer can try again."""
         reason = str(reason or '').strip()
+        _check_text(reason, 'reason', nul=save_standard)
         if len(reason) > MAX_REASON:
             raise ProposalError(f'reason must be at most {MAX_REASON} characters')
         if save_standard and not reason:
@@ -567,6 +648,13 @@ class ProposalStore:
             raise ProposalError(f'the vault no longer configures {directory}/ for this proposal; '
                                 'reject it without saving a standard')
         self.check_writable(f'{directory}/x.md')   # vault.yaml may have changed since filing
+        # `schist add --tags` is a comma list with no way to quote a comma, so a tag
+        # for this directory would be written as two or more different tags and the
+        # standard would never be found. Refuse before anything is written.
+        if ',' in directory:
+            raise ProposalError(f'the directory name "{directory}" contains a comma, which `schist add` '
+                                'would split into separate tags, so it cannot carry a standard; '
+                                'reject it without saving one')
         # The prefix keeps the slug non-empty (a reason in CJK or punctuation
         # only) and the title from starting with a date, both of which
         # `schist add` refuses.
@@ -580,11 +668,15 @@ class ProposalStore:
         kind = 'new note' if p['kind'] == 'create' else 'new connection in'
         body = (f'{reason}\n\nRecorded on {when} when the reviewer rejected a proposal '
                 f'({kind} {_one_line(p["target"])}).\n')
+        # The reviewer's words go to the child as UTF-8, on stdin and in argv,
+        # with a UTF-8 child, as approve sends them (#794).
         cmd = [sys.executable, '-m', 'schist', f'--vault={self.vault}', f'--db={self.db_path}',
-               'add', f'--title={title}', f'--dir={directory}',
-               f'--tags={STANDARD_TAG},{applies_tag(directory)}']
+               'add'] + [a.encode('utf-8') for a in (
+                   f'--title={title}', f'--dir={directory}',
+                   f'--tags={STANDARD_TAG},{applies_tag(directory)}')]
         try:
-            r = runner(cmd, input=body, capture_output=True, text=True, timeout=APPROVE_TIMEOUT_S)
+            r = runner(cmd, input=body, capture_output=True, text=True, encoding='utf-8',
+                       errors='replace', env=_child_env(), timeout=APPROVE_TIMEOUT_S)
         except OSError as e:
             return {'status': 'failed', 'output': f'could not run schist: {e}'}
         except subprocess.TimeoutExpired:

@@ -1399,14 +1399,11 @@ def _ingest_into(conn: sqlite3.Connection, vault: Path, schema_path: Path) -> in
 
             # Parse and insert edges
             for edge in parse_connections(body):
-                try:
-                    conn.execute(
-                        'INSERT OR IGNORE INTO edges (source, target, type, context) VALUES (?, ?, ?, ?)',
-                        (doc_id, edge['target'], edge['type'], edge['context']),
-                    )
-                    file_edges += 1
-                except sqlite3.IntegrityError:
-                    pass
+                result = conn.execute(
+                    'INSERT OR IGNORE INTO edges (source, target, type, context) VALUES (?, ?, ?, ?)',
+                    (doc_id, edge['target'], edge['type'], edge['context']),
+                )
+                file_edges += result.rowcount
 
             conn.execute('RELEASE SAVEPOINT file_sp')
             doc_count += 1

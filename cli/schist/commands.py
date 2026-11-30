@@ -35,6 +35,17 @@ from .ingest import (
 )
 
 
+# `schist add` refuses a title whose slug starts with a date (#118); the viewer's
+# proposal queue applies the same check when a proposal is filed. The regex is
+# kept byte-identical to tools.ts for #338 parity; the `^-*` branch is
+# unreachable here (slugify strips edge dashes) and live in TS.
+TITLE_DATE_PREFIX_RE = re.compile(r'^-*\d{4}-\d{2}-\d{2}(-|$)')
+TITLE_DATE_PREFIX_ERROR = (
+    'title must not start with a YYYY-MM-DD date prefix — '
+    'the filename already prefixes the date.'
+)
+
+
 def _reject_escaping_relpath(value: str, what: str):
     """Reject an absolute or `..`-carrying path argument before it is joined
     onto the vault root (#411). os.path.join DISCARDS the vault prefix when
@@ -311,12 +322,8 @@ def add(args, vault_path: str, db_path: str):
     # #338 parity; the `^-*` branch is unreachable HERE (slugify strips edge
     # dashes) and live in TS (trim() leaves the dash a whitespace-leading
     # title slugs to).
-    if re.match(r'^-*\d{4}-\d{2}-\d{2}(-|$)', slug):
-        print(
-            'Error: title must not start with a YYYY-MM-DD date prefix — '
-            'the filename already prefixes the date.',
-            file=sys.stderr,
-        )
+    if TITLE_DATE_PREFIX_RE.match(slug):
+        print(f'Error: {TITLE_DATE_PREFIX_ERROR}', file=sys.stderr)
         sys.exit(1)
 
     # #411: containment for --dir. Textual check BEFORE the join (an absolute
@@ -340,6 +347,36 @@ def add(args, vault_path: str, db_path: str):
             file=sys.stderr,
         )
         sys.exit(1)
+    # Normalized before anything touches the disk: a refused value must not
+    # leave a freshly created directory behind.
+    # A value that leaves nothing after normalization (`--tags "#"`) is an
+    # error, as in create_note: writing `tags: []` with exit 0 would confirm a
+    # tag the user never got. A stray empty piece next to real ones (`a, ,b`)
+    # is still dropped.
+    # (Comprehension walrus targets bind in this function's scope, so none of
+    # them may reuse a name the rest of add() reads, such as `slug`.)
+    tags_list = None
+    concepts_list = None
+    if args.tags:
+        tags_list = [tag for t in args.tags.split(',') if (tag := _normalize_tag(t))]
+        if not tags_list:
+            print(
+                'Error: --tags produced no valid tags after normalization '
+                '(every value was empty or only "#")',
+                file=sys.stderr,
+            )
+            sys.exit(1)
+    if args.concepts:
+        concepts_list = [
+            norm for c in args.concepts.split(',') if (norm := _normalize_concept_slug(c))
+        ]
+        if not concepts_list:
+            print(
+                'Error: --concepts produced no valid concepts after normalization '
+                '(every value was empty)',
+                file=sys.stderr,
+            )
+            sys.exit(1)
     today_str = date.today().isoformat()
     dest_dir = os.path.join(vault_path, directory)
     _assert_resolves_inside_vault(vault_path, dest_dir, 'directory')
@@ -391,12 +428,10 @@ def add(args, vault_path: str, db_path: str):
     # indexes (#399). MCP create_note already does this (#289 tags, #302
     # concepts); the CLI is the human-facing write path and must not diverge.
     # Reuse ingest's own normalizers so the two paths can never drift.
-    if args.tags:
-        fm['tags'] = [tag for t in args.tags.split(',') if (tag := _normalize_tag(t))]
-    if args.concepts:
-        fm['concepts'] = [
-            slug for c in args.concepts.split(',') if (slug := _normalize_concept_slug(c))
-        ]
+    if tags_list is not None:
+        fm['tags'] = tags_list
+    if concepts_list is not None:
+        fm['concepts'] = concepts_list
     if args.file_ref:
         fm['file_ref'] = args.file_ref
 
@@ -536,6 +571,21 @@ def add_concept(args, vault_path: str, db_path: str):
         )
         sys.exit(1)
 
+    concept_tags = None
+    if args.tags:
+        # MCP create_concept (validateTags) refuses when ANY tag normalizes to
+        # empty (`#`, `a,,b`); dropping it silently, or writing `tags: []`
+        # with exit 0, would confirm a tag the user never got.
+        normalized_tags = [_normalize_tag(value) for value in args.tags.split(',')]
+        if not all(normalized_tags):
+            print(
+                'Error: tags must be a list of non-empty tags '
+                '(a value was empty or only "#")',
+                file=sys.stderr,
+            )
+            sys.exit(1)
+        concept_tags = normalized_tags
+
     directory = 'concepts'
     dest_dir = os.path.join(vault_path, directory)
     _assert_resolves_inside_vault(vault_path, dest_dir, 'concept directory')
@@ -550,8 +600,8 @@ def add_concept(args, vault_path: str, db_path: str):
         sys.exit(1)
 
     fm = {'title': title}
-    if args.tags:
-        fm['tags'] = [tag for value in args.tags.split(',') if (tag := _normalize_tag(value))]
+    if concept_tags is not None:
+        fm['tags'] = concept_tags
 
     rel_path = f'concepts/{slug}.md'
     filepath = os.path.join(vault_path, rel_path)
