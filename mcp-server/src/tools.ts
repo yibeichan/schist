@@ -2383,7 +2383,7 @@ export async function search_notes(
 
   // #483: tags are stored normalized (no leading #), so filter on the same form.
   let filterTags: string[] | undefined;
-  if (args.tags !== undefined) {
+  if (args.tags != null) {
     const tagsError = validateTags(args.tags, "tags");
     if (tagsError !== null) return tagsError;
     filterTags = normalizeTags(args.tags);
@@ -4084,7 +4084,7 @@ export async function list_concepts(
 
   // #483: tags are stored normalized (no leading #), so filter on the same form.
   let filterTags: string[] | undefined;
-  if (args.tags !== undefined) {
+  if (args.tags != null) {
     const tagsError = validateTags(args.tags, "tags");
     if (tagsError !== null) return tagsError;
     filterTags = normalizeTags(args.tags);
