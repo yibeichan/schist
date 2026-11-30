@@ -5333,6 +5333,11 @@ describe("delete_note", () => {
       // a claimant whose frontmatter cannot be read counts
       { files: { "concepts/broken.md": "---js\n{ concept: 'x' }\n---\nb\n", "Concepts/x.md": plain }, slug: "x", deleted: "Concepts/x.md", owner: false },
       { files: { "notes/alias.md": keyed("x"), "concepts/x.md": plain }, slug: "x", deleted: "concepts/x.md", owner: false },
+      // nested concept files (#918)
+      { files: two("concepts/x.md", "concepts/sub/x.md"), slug: "x", deleted: "concepts/sub/x.md", owner: false },
+      { files: two("concepts/x.md", "concepts/sub/x.md"), slug: "x", deleted: "concepts/x.md", owner: false },
+      { files: two("concepts/a/x.md", "concepts/b/x.md"), slug: "x", deleted: "concepts/a/x.md", owner: false },
+      { files: { "concepts/sub/x.md": plain }, slug: "x", deleted: "concepts/sub/x.md", owner: true },
       // sole claimants
       { files: { "concepts/x.md": plain, "concepts/other.md": plain }, slug: "x", deleted: "concepts/x.md", owner: true },
       { files: { "Concepts/BackProp.md": plain }, slug: "backprop", deleted: "Concepts/BackProp.md", owner: true },
