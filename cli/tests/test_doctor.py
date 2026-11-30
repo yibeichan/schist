@@ -6796,3 +6796,44 @@ class TestHubWildcardWriters:
         hub = self._hub(tmp_path)
         labels = [r.label for r in run_doctor(None, None, hub_path=str(hub))]
         assert "Hub wildcard writers" in labels
+
+
+class TestMcpServerPathResolution:
+    """Which server file the connection-rule check reads for a configured
+    command: a missing node script, a relative path, and npx package lists."""
+
+    def _dist(self, root: Path, version: int) -> Path:
+        dist = root / "pkg" / "dist"
+        dist.mkdir(parents=True)
+        (dist / "index.js").write_text("// stub\n")
+        (dist / "markdown-parser.js").write_text(
+            f"export const CONNECTIONS_RULE_VERSION = {version};\n")
+        return dist
+
+    def _config(self, tmp_path: Path, monkeypatch, entry: dict, npm_global=None) -> None:
+        (tmp_path / ".claude.json").write_text(json.dumps({"mcpServers": {"schist": entry}}))
+        monkeypatch.setattr("pathlib.Path.home", lambda: tmp_path)
+        monkeypatch.setattr("schist.mcp_locate._npm_global_entry", lambda: npm_global)
+
+    def test_node_does_not_skip_a_missing_script_for_a_later_argument(self, tmp_path, monkeypatch):
+        """`node /missing.js <good>/dist/index.js` fails to start, so the
+        later file must not make the check pass."""
+        from schist.ingest import CONNECTIONS_RULE_VERSION
+        from schist.doctor import check_mcp_connections_rule
+
+        dist = self._dist(tmp_path, CONNECTIONS_RULE_VERSION)
+        self._config(tmp_path, monkeypatch, {
+            "command": "node",
+            "args": [str(tmp_path / "missing" / "gone.js"), str(dist / "index.js")],
+        })
+        assert check_mcp_connections_rule(None).status == "WARN"
+
+    def test_bun_and_tsx_still_find_the_script_after_a_subcommand(self, tmp_path, monkeypatch):
+        from schist.ingest import CONNECTIONS_RULE_VERSION
+        from schist.doctor import check_mcp_connections_rule
+
+        dist = self._dist(tmp_path, CONNECTIONS_RULE_VERSION)
+        for runner, sub in (("bun", "run"), ("tsx", "watch")):
+            self._config(tmp_path, monkeypatch, {
+                "command": runner, "args": [sub, str(dist / "index.js")]})
+            assert check_mcp_connections_rule(None).status == "PASS", runner

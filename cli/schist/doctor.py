@@ -3673,12 +3673,14 @@ def _package_version(dist_dir: Path) -> Optional[str]:
     return version if isinstance(version, str) else None
 
 
-def _node_script(args: list) -> Optional[str]:
+def _node_script(args: list, runner: str = "node") -> Optional[str]:
     """The script a node-style runner runs: the first argument that is
     neither an option nor the value of one. Options are read only up to
     that argument (what follows is the script's own arguments), except
     that when it is not an existing file (`bun run x.ts`, `tsx watch
-    x.ts`) the first later argument with a script suffix is taken. Long
+    x.ts`; only for bun, tsx and ts-node, whose first argument may be a
+    subcommand) the first later argument with a script suffix is taken. For
+    node the first argument is the script, so a missing one stays missing. Long
     option names are compared with `_` read as `-`, as node does. None
     when an option makes node run something other than a file (`-e`,
     `-p`, `--run`, `--test`, ...), since then no argument is the server."""
@@ -3713,6 +3715,8 @@ def _node_script(args: list) -> Optional[str]:
             return first
     except (OSError, ValueError):
         return first
+    if runner not in ("bun", "tsx", "ts-node"):
+        return first
     return next((a for a in later if a.endswith(_SCRIPT_SUFFIXES)), first)
 
 
@@ -3746,7 +3750,7 @@ def _mcp_server_dist_dir(entry: dict) -> Optional[Path]:
     command, args = _unwrap_env(command, args)
     runner = _runner_name(command)
     if runner in _NODE_RUNNERS or not command:
-        script = _node_script(args)
+        script = _node_script(args, runner)
         return None if script is None else dist_of(Path(script))
     if runner in _PACKAGE_RUNNERS:
         packages, positional = _runner_packages(args)
