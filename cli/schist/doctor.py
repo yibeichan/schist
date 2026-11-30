@@ -25,6 +25,7 @@ import yaml
 from . import git_ops
 from .index_contract import INDEX_SCHEMA_VERSION
 from .spoke_config import is_spoke, load_spoke_config
+from .stale_temps import find_stale_temps
 
 MIN_PYTHON = (3, 12)
 MIN_NODE = (22, 0, 0)
@@ -435,6 +436,51 @@ def check_schist_yaml(vault_path: Optional[str]) -> CheckResult:
                            f"Fix {yml} or re-run `schist init`.")
 
 
+def check_note_readability(vault_path: Optional[str]) -> CheckResult:
+    """Read the indexed content on disk, including files ingest already skipped."""
+    from .ingest import SKIP_DIRS, _configured_content_roots, is_indexed_path
+
+    label = "Note readability"
+    if not vault_path or not Path(vault_path).is_dir():
+        return CheckResult("SKIP", label, "skipped (no vault)")
+    failures = []
+    try:
+        vault = Path(vault_path).resolve()
+        roots = _configured_content_roots(vault)
+        def record_error(exc):
+            failures.append(f"{exc.filename}: {exc.strerror}")
+
+        for directory, dirs, names in os.walk(vault, onerror=record_error):
+            base = Path(directory)
+            dirs[:] = [d for d in dirs if d not in SKIP_DIRS and
+                       (base != vault or d.casefold() in roots)]
+            for name in sorted(names):
+                file = base / name
+                rel = file.relative_to(vault)
+                if not name.endswith(".md") or not is_indexed_path(rel, roots):
+                    continue
+                try:
+                    resolved = file.resolve()
+                    if not resolved.is_relative_to(vault) or any(
+                        part in SKIP_DIRS for part in resolved.relative_to(vault).parts
+                    ):
+                        continue
+                    if not _stat.S_ISREG(resolved.stat().st_mode):
+                        failures.append(f"{rel}: not a regular file")
+                        continue
+                    with resolved.open(encoding="utf-8") as note:
+                        while note.read(65536):
+                            pass
+                except (OSError, UnicodeError, RuntimeError) as exc:
+                    failures.append(f"{rel}: {exc}")
+    except (OSError, RuntimeError, ValueError) as exc:
+        return CheckResult("FAIL", label, _printable(str(exc)))
+    if failures:
+        return CheckResult("WARN", label, f"{len(failures)} unreadable: " + "; ".join(_printable(f) for f in failures[:10]),
+                           "Repair file access or encoding, then rebuild the index.")
+    return CheckResult("PASS", label, "content notes readable as UTF-8")
+
+
 def check_sqlite(vault_path: Optional[str], db_path: Optional[str]) -> CheckResult:
     if not vault_path:
         return CheckResult("SKIP", "SQLite", "skipped (no vault)")
@@ -530,6 +576,26 @@ def _hooks_dir(git_args: list[str], base: Path, *,
     return (d if d.is_absolute() else base / d), configured, None
 
 
+def _local_hooks_destination(vault: Path, hooks: Path) -> bool:
+    """Allow the vault tree and the repository's own common hooks directory."""
+    try:
+        destination = hooks.resolve()
+        if destination.is_relative_to(vault.resolve()):
+            return True
+        common = git_ops.run_git_for_path(
+            ["git", "-C", str(vault), "rev-parse", "--git-common-dir"])
+        if common.returncode or not common.stdout.strip():
+            return False
+        return destination == (vault / common.stdout.rstrip("\n")).resolve() / "hooks"
+    except (OSError, RuntimeError, subprocess.TimeoutExpired):
+        return False
+
+
+def _external_hooks_fix() -> str:
+    return ("Configure a hooks directory inside this vault before running "
+            "hooks reinstall, or integrate the schist hooks manually in the shared directory.")
+
+
 def _effective_hooks_dir(vault_path: str) -> tuple[Optional[Path], Optional[str], Optional[str]]:
     """`_hooks_dir` for a spoke vault."""
     return _hooks_dir(["-C", vault_path], Path(vault_path))
@@ -617,6 +683,8 @@ def _hook_fix(vault_path: str, hooks_dir: Optional[Path], name: str,
             f"(`git -C {vault_path} config --unset core.hooksPath`) so git uses "
             f".git/hooks again, then `schist --vault {vault_path} hooks reinstall`."
         )
+    if not _local_hooks_destination(Path(vault_path), hooks_dir):
+        return _external_hooks_fix()
     hook = hooks_dir / name
     if configured:
         return (
@@ -841,6 +909,10 @@ def check_hooks_path(vault_path: Optional[str]) -> CheckResult:
             fix=f"`git -C {vault_path} config --unset core.hooksPath`, then "
                 f"`schist --vault {vault_path} hooks reinstall`.",
         )
+    hooks_dir, _, error = _effective_hooks_dir(vault_path)
+    if error or hooks_dir is None or not _local_hooks_destination(Path(vault_path), hooks_dir):
+        return CheckResult("WARN", "Hooks path", f"core.hooksPath is set to '{configured}'",
+                           fix=_external_hooks_fix())
     return CheckResult(
         "WARN", "Hooks path",
         f"core.hooksPath is set to '{configured}' — Git uses that hooks directory",
@@ -856,6 +928,37 @@ def check_hooks_path(vault_path: Optional[str]) -> CheckResult:
 # semantics. An exotic pattern that happens to cover .schist/ still warns:
 # false-warn is preferred over false-pass here.
 _SCHIST_IGNORE_LINES = {".schist", ".schist/", "/.schist", "/.schist/"}
+
+
+def check_stale_atomic_temps(vault_path: Optional[str]) -> CheckResult:
+    """Warn when `.schist/tmp/` holds atomic-write temps orphaned by a hard kill.
+
+    A kill between a note write and its rename leaves the temp behind (#448).
+    The directory is gitignored and never synced, so they are inert and only
+    use disk and inodes. Read-only: lists, never deletes.
+    """
+    label = "Stale write temps"
+    if not vault_path:
+        return CheckResult("SKIP", label, "skipped (no vault)")
+    staging = _printable(str(Path(vault_path) / ".schist" / "tmp"))
+    try:
+        stale = find_stale_temps(vault_path)
+    except OSError as e:
+        return CheckResult(
+            "WARN", label, f"cannot read {staging}: {_printable(str(e))}",
+            "Fix the directory's permissions or type so stale temps can be checked.",
+        )
+    if not stale:
+        return CheckResult("PASS", label, "no stale temp files in .schist/tmp/")
+    shown = ", ".join(_printable(s.name) for s in stale[:5])
+    more = f" and {len(stale) - 5} more" if len(stale) > 5 else ""
+    return CheckResult(
+        "WARN", label,
+        f"{len(stale)} stale atomic-write temp file(s) in {staging}: "
+        f"{shown}{more}",
+        "Stop every vault writer on every host. With the writers stopped, run "
+        "schist --vault <vault> cleanup-temps --writers-stopped.",
+    )
 
 
 def check_root_gitignore(vault_path: Optional[str]) -> CheckResult:
@@ -1324,6 +1427,244 @@ def check_hub_acl_drift(hub_path: Optional[str]) -> CheckResult:
         "WARN", label, "; ".join(msg_parts),
         fix="Grant missing scopes from the hub host, e.g. `schist hub grant <participant> --write <dir> --hub-path <hub>`.",
     )
+
+
+def _axis_dirs_from_text(text: str, name: str) -> list[str]:
+    """The vault's content axes from a schist.yaml's `directories`, for both
+    axis checks. Both shapes are read (the packaged default is a mapping, an
+    authored one is often a list); null and non-string entries are dropped; the
+    result is normalised by the loader the CLI stages and builds cones with
+    (`git_ops.scope_dirs_from_config`: first path segment, unsafe names
+    dropped, duplicates merged). Raises ValueError naming `name` when the text
+    is not a mapping, `directories` is neither a mapping nor a list, or no
+    axis is left."""
+    try:
+        data = yaml.safe_load(text)
+    except yaml.YAMLError:
+        raise ValueError(f"{name} is not valid YAML") from None
+    if data is None:
+        data = {}
+    if not isinstance(data, dict):
+        raise ValueError(f"{name} is not a mapping")
+    dirs = data.get("directories")
+    if isinstance(dirs, dict):
+        vals = list(dirs.values())
+    elif isinstance(dirs, list):
+        vals = dirs
+    elif dirs is None:
+        vals = []
+    else:
+        raise ValueError(f"{name} 'directories' field is malformed")
+    axes = git_ops.scope_dirs_from_config(
+        {"directories": [v for v in vals if isinstance(v, str)]}) or []
+    if not axes:
+        raise ValueError(f"{name} lists no content directories")
+    return axes
+
+
+def _paste_arg(s: str) -> Optional[str]:
+    """`s` quoted for a shell command line, or None when it holds a character
+    that is not printable: such a name is shown escaped, never as a command
+    that would put the raw character on the terminal."""
+    return shlex.quote(s) if _printable(s) == s else None
+
+
+def _scope_names_axis(scope: str, axes: list[str]) -> bool:
+    """True when a grant scope is a content axis, a path inside one, a parent
+    of a nested one (`research` for `research/ai`), or the `shared`
+    namespace."""
+    if scope == "shared" or scope.startswith("shared/"):
+        return True
+    return any(scope == a or scope.startswith(a + "/") or a.startswith(scope + "/")
+               for a in axes)
+
+
+def check_hub_axis_grants(hub_path: Optional[str]) -> CheckResult:
+    """Flag a content axis that no participant can write, and a write grant
+    that names something that is not an axis.
+
+    The axes come from HEAD:schist.yaml on the hub (the packaged list when the
+    hub has none), the grants from HEAD:vault.yaml. Coverage is effective, as
+    in the ACL drift check: a wildcard or parent grant covers an axis without
+    naming it. Infra directories (logs, projects) are not expected to be
+    granted, so they are never reported as dead, but a grant naming one is not
+    a typo. `shared` and `shared/...` scopes are accepted as they are.
+    """
+    label = "Hub axis grants"
+    if not hub_path:
+        return CheckResult("SKIP", label, "no --hub-path supplied")
+
+    hub = Path(hub_path)
+    if not (hub / "objects").is_dir():
+        return CheckResult("SKIP", label, f"not a git repository: {_printable(hub_path)}")
+
+    try:
+        from schist.acl import _scope_matches
+        acl = _load_hub_acl(hub)
+    except Exception as e:  # noqa: BLE001 — surface as SKIP so doctor never crashes
+        return CheckResult(
+            "SKIP", label,
+            f"could not read/parse hub vault.yaml: {_printable(str(e))}")
+
+    try:
+        text = _hub_file_text(hub, "schist.yaml", required=False)
+        if text is None:
+            text = (Path(__file__).resolve().parent / "default.yaml").read_text(
+                encoding="utf-8")
+        axes = _axis_dirs_from_text(text, "schist.yaml on the hub")
+    except Exception as e:  # noqa: BLE001
+        return CheckResult(
+            "SKIP", label,
+            f"could not read the axes from hub schist.yaml: {_printable(str(e))}")
+
+    names = sorted(acl.access.keys())
+    if not names:
+        return CheckResult("SKIP", label, "vault.yaml has no access entries")
+    grants = {g for n in names for g in acl.access[n].write}
+    named = grants - {"*"}
+    uncovered = [axis for axis in axes if axis not in _INFRA_DIRS
+                 and not _scope_matches(named, axis)
+                 and not any(g.startswith(axis + "/") for g in named)]
+    wildcard_only = uncovered if "*" in grants else []
+    dead = [] if wildcard_only else uncovered
+
+    typos: dict[str, list[str]] = {}
+    for n in names:
+        for s in acl.access[n].write:
+            if s != "*" and not _scope_names_axis(s, axes):
+                typos.setdefault(s, []).append(n)
+
+    if not uncovered and not typos:
+        return CheckResult(
+            "PASS", label,
+            f"every content axis has a writer and every write grant names an axis ({len(names)} participants)")
+
+    parts: list[str] = []
+    fixes: list[str] = []
+    for a in wildcard_only:
+        parts.append(f"axis '{_printable(a)}' has only wildcard writers")
+    if wildcard_only:
+        fixes.append("review whether a participant needs a named write grant inside these axes")
+    for a in dead:
+        parts.append(f"axis '{_printable(a)}' has no participant who can write it")
+    if dead:
+        fixes.append(
+            "decide which participants should write the dead axes and grant each "
+            "the narrowest scope that fits (see 'Adding a content axis' in "
+            "docs/hub-spoke-setup.md)")
+    hub_arg = _paste_arg(hub_path)
+    for s_ in sorted(typos):
+        who = ", ".join(_printable(n) for n in typos[s_])
+        parts.append(
+            f"write grant '{_printable(s_)}' (held by {who}) is not a content axis or shared/*")
+        scope_arg = _paste_arg(s_)
+        if scope_arg is None or hub_arg is None:
+            fixes.append(
+                f"remove '{_printable(s_)}' from the write list in vault.yaml by hand, "
+                "or add it to schist.yaml directories")
+        else:
+            fixes.append(
+                f"`schist hub revoke <participant> --write={scope_arg} --hub-path {hub_arg}` "
+                f"if '{_printable(s_)}' is a typo, or add it to schist.yaml directories")
+    return CheckResult("WARN", label, "; ".join(parts), fix="; ".join(fixes))
+
+
+def check_spoke_sparse_axes(vault_path: Optional[str]) -> CheckResult:
+    """Flag content axes missing from a cone-mode sparse spoke's checkout.
+
+    A new axis added to schist.yaml is outside every existing cone, so `git
+    add` refuses files under it until `git sparse-checkout add <axis>` runs.
+    The expected axes are the ones `setup_sparse_checkout` puts in the cone of
+    a `global` spoke; a spoke with a narrower scope has a narrower cone on
+    purpose and is skipped.
+    """
+    label = "Spoke sparse checkout"
+    if not vault_path:
+        return CheckResult("SKIP", label, "no vault path supplied")
+    if not is_spoke(vault_path):
+        return CheckResult("SKIP", label, "not a spoke")
+
+    try:
+        cfg = load_spoke_config(vault_path)
+    except Exception as e:  # noqa: BLE001
+        return CheckResult(
+            "SKIP", label, f"could not read spoke.yaml: {_printable(str(e))}")
+    if cfg.scope != "global":
+        return CheckResult(
+            "SKIP", label,
+            f"spoke scope '{_printable(cfg.scope)}' is not global; its cone is narrower by design")
+
+    # The same reader as the hub check, so one file gives one axis list. An
+    # unreadable file is named, not replaced by the packaged list, which would
+    # let this check PASS against axes the vault does not use.
+    try:
+        axes = _axis_dirs_from_text(
+            (Path(vault_path) / "schist.yaml").read_text(encoding="utf-8"),
+            "schist.yaml")
+    except FileNotFoundError:
+        axes = git_ops._global_scope_dirs(vault_path)
+    except (ValueError, OSError, UnicodeDecodeError) as e:
+        return CheckResult(
+            "SKIP", label, f"could not read schist.yaml: {_printable(str(e))}")
+    cone = git_ops._sparse_cone_dirs(vault_path)
+    if cone is None:
+        return CheckResult(
+            "SKIP", label,
+            "not a cone-mode sparse checkout (or git could not list it)")
+
+    missing = [a for a in axes if a not in cone]
+    if not missing:
+        return CheckResult(
+            "PASS", label, f"all {len(axes)} content axes are in the sparse checkout")
+    shown = ", ".join(_printable(a) for a in missing)
+    vault_arg = _paste_arg(vault_path)
+    axis_args = [_paste_arg(a) for a in missing]
+    if vault_arg is None or None in axis_args:
+        fix = ("run `git sparse-checkout add -- <axis>` in the vault for each axis "
+               "named above (a name holds a character that is not printed as a command)")
+    else:
+        fix = (f"`git -C {vault_arg} sparse-checkout add -- " + " ".join(axis_args) + "`")
+    return CheckResult(
+        "WARN", label,
+        f"schist.yaml axes outside this spoke's sparse checkout: {shown}; "
+        "git add refuses files under them",
+        fix=fix)
+
+
+def check_hub_wildcard_writers(hub_path: Optional[str]) -> CheckResult:
+    """Report which participants hold `write: ['*']` on a bare hub (#529).
+
+    `check_hub_acl_drift` stopped treating a wildcard writer as drift (#512),
+    which is right for an admin identity but leaves the shape unreported: a
+    `'*'` writer can only arrive by hand-editing vault.yaml, since
+    `schist hub grant` and `participant add` refuse to create one (it also
+    authorizes editing vault.yaml over SSH). The holders are named in the
+    PASS line so the shape is always visible. It is not a WARN: an admin
+    identity holding `'*'` is the expected setup and a WARN would bring back
+    the noise #512 removed.
+    """
+    label = "Hub wildcard writers"
+    if not hub_path:
+        return CheckResult("SKIP", label, "no --hub-path supplied")
+
+    hub = Path(hub_path)
+    if not (hub / "objects").is_dir():
+        return CheckResult("SKIP", label, f"not a git repository: {hub_path}")
+
+    try:
+        acl = _load_hub_acl(hub)
+    except Exception as e:  # noqa: BLE001 — surface as SKIP so doctor never crashes
+        return CheckResult("SKIP", label, f"could not read/parse hub vault.yaml: {e}")
+
+    holders = sorted(n for n, a in acl.access.items() if "*" in a.write)
+    if not holders:
+        return CheckResult(
+            "PASS", label,
+            f"no participant of {len(acl.access)} holds write '*'")
+    return CheckResult(
+        "PASS", label,
+        f"{len(holders)} of {len(acl.access)} participants hold write '*' "
+        f"(can write every directory and edit vault.yaml): {', '.join(holders)}")
 
 
 def _hub_file_text(hub: Path, rel: str, *, required: bool = True) -> Optional[str]:
@@ -1871,6 +2212,10 @@ def _mcp_config_candidates(vault_path: Optional[str]) -> list[Path]:
         # that kept breaking was also the one nothing validated.
         Path.home() / ".claude-science" / "mcp" / "local-mcp.json",
         Path.home() / ".cursor" / "mcp.json",
+        # OpenCode V2: global config, MCP servers under `mcp.servers`, and
+        # per-entry field names unlike any Claude shape (`command` is a
+        # list, env is `environment`). #851.
+        _opencode_config_path(),
     ]
     # Claude Code reads $CLAUDE_CONFIG_DIR/.claude.json when that is set.
     claude_dir = os.environ.get("CLAUDE_CONFIG_DIR")
@@ -1880,6 +2225,108 @@ def _mcp_config_candidates(vault_path: Optional[str]) -> list[Path]:
         candidates.append(Path(vault_path) / ".claude" / "settings.json")
         candidates.append(Path(vault_path) / ".claude" / "settings.local.json")
     return candidates
+
+
+def _opencode_config_path() -> Path:
+    """OpenCode's global config: $XDG_CONFIG_HOME/opencode/opencode.json,
+    else ~/.config/opencode/opencode.json."""
+    xdg = os.environ.get("XDG_CONFIG_HOME") or None
+    base = Path(os.path.expanduser(xdg)) if xdg else Path.home() / ".config"
+    files = [base / "opencode" / name for name in _OPENCODE_FILENAMES]
+    return next((path for path in reversed(files) if path.is_file()), files[1])
+
+
+_OPENCODE_FILENAMES = ("config.json", "opencode.json", "opencode.jsonc")
+
+
+_JSON_STRING = r'"(?:[^"\\]|\\.)*"'
+_JSONC_COMMENTS = re.compile(_JSON_STRING + r"|//[^\r\n]*|/\*.*?\*/", re.DOTALL)
+_JSONC_TRAILING = re.compile(_JSON_STRING + r"|,(?=\s*[}\]])")
+
+
+def _parse_client_json(path: Path, text: str) -> Any:
+    selected = _opencode_config_path()
+    opencode = path.parent == selected.parent and path.name in _OPENCODE_FILENAMES
+    if opencode:
+        # Both OpenCode filenames accept JSONC. Keep URLs and quoted strings intact.
+        text = _JSONC_COMMENTS.sub(lambda m: " " if m[0][0] == "/" else m[0], text)
+        text = _JSONC_TRAILING.sub(lambda m: "" if m[0] == "," else m[0], text)
+    data = json.loads(text)
+    if not opencode:
+        return data
+    lower = _OPENCODE_FILENAMES[:_OPENCODE_FILENAMES.index(path.name)]
+    base = next((path.with_name(name) for name in reversed(lower) if path.with_name(name).is_file()), None)
+    if base is None:
+        return data
+
+    def merge(old: Any, new: Any) -> Any:
+        if not isinstance(old, dict) or not isinstance(new, dict):
+            return new
+        result = old.copy()
+        for key, value in new.items():
+            result[key] = merge(old.get(key), value)
+        return result
+
+    return merge(_read_client_json(base), data)
+
+
+def _read_client_json(path: Path) -> Any:
+    data = _read_regular_file(path, _MCP_CONFIG_MAX)
+    return _parse_client_json(path, data.decode("utf-8")) if data is not None else None
+
+
+def _opencode_server_block(mcp: Any) -> dict:
+    """The server entries of an OpenCode `mcp` value: the V2 `servers`
+    wrapper, else the compat shape that puts the names directly under
+    `mcp`, where `timeout` and other settings sit beside them and only a
+    dict with a `type` or a `command` is a server."""
+    if not isinstance(mcp, dict):
+        return {}
+    block = mcp.get("servers")
+    if isinstance(block, dict):
+        return block
+    return {
+        k: v for k, v in mcp.items()
+        if isinstance(v, dict) and (v.get("type") is not None or "command" in v)
+    }
+
+
+def _opencode_not_started(cfg: dict) -> bool:
+    """Whether OpenCode would leave this entry unstarted: `disabled: true`
+    (V2) or `enabled: false` (the older spelling)."""
+    return (cfg.get("disabled", False) is True
+            or cfg.get("enabled", True) is False)
+
+
+def _normalize_mcp_entry(cfg: dict) -> dict:
+    """Map an OpenCode-shaped MCP entry onto the shape doctor reads
+    (Claude-style: `command` one program string, `args` list, `env` dict).
+
+    OpenCode V2 stores the whole command as a list under `command` and the
+    server's variables under `environment`; nothing downstream understands
+    those names. Claude and Cursor entries have neither a list `command` nor
+    an `environment` block and pass through unchanged. Returns a copy: the
+    parsed-file cache is shared across callers within one run and must not
+    be mutated (visible half-way between the entry discovery that
+    normalizes and the vault-access read that would otherwise normalize
+    again, or worse).
+    """
+    command = cfg.get("command")
+    environment = cfg.get("environment")
+    if not isinstance(command, list) and not isinstance(environment, dict):
+        return cfg
+    out = dict(cfg)
+    if (isinstance(command, list) and command
+            and all(isinstance(c, str) for c in command)):
+        out["command"] = command[0]
+        rest = command[1:]
+        out["args"] = [
+            *rest,
+            *(out["args"] if isinstance(out.get("args"), list) else []),
+        ]
+    if isinstance(environment, dict):
+        out["env"] = environment
+    return out
 
 
 def _looks_like_schist_entry(cfg: dict) -> bool:
@@ -1929,7 +2376,7 @@ def _discover_mcp_schist_entries(
         try:
             if not c.exists():
                 continue
-            data = json.loads(c.read_text())
+            data = _read_client_json(c)
         except Exception:
             continue
         if not isinstance(data, dict):
@@ -1949,6 +2396,29 @@ def _discover_mcp_schist_entries(
                 # An entry whose command proves it is another program (a
                 # filesystem server on ~/schist-vault matches the loose args
                 # test) is not schist; check_vault_access agrees.
+                if ((name == "schist" or _looks_like_schist_entry(cfg))
+                        and _schist_evidence(cfg) is not False):
+                    found.append((c, str(name), cfg))
+
+        # OpenCode V2: `{"mcp": {"servers": {name: entry}}}`; the V1 compat
+        # spelling puts the names directly under `mcp` (the published schema
+        # still accepts it, and a machine that migrated cannot be told from a
+        # config that never named the wrapper). Entries are normalized BEFORE
+        # the shape tests, which all read the Claude field names (#851). A
+        # `disabled` entry is never started by the client, so doctor skips it
+        # the way `_all_mcp_servers` skips an `enabled: false` one.
+        mcp = data.get("mcp")
+        if isinstance(mcp, dict):
+            block = _opencode_server_block(mcp)
+            ordered = sorted(block.items(), key=lambda kv: kv[0] != "schist")
+            for name, raw in ordered:
+                if not isinstance(raw, dict):
+                    if include_malformed and name == "schist":
+                        found.append((c, str(name), raw))
+                    continue
+                if _opencode_not_started(raw):
+                    continue
+                cfg = _normalize_mcp_entry(raw)
                 if ((name == "schist" or _looks_like_schist_entry(cfg))
                         and _schist_evidence(cfg) is not False):
                     found.append((c, str(name), cfg))
@@ -2157,6 +2627,9 @@ class _McpServer:
     # The folder the client starts this server in, when the config says
     # (a project's own config file, or Claude Code local scope).
     project: Optional[Path]
+    # An OpenCode entry: its variables are `{env:NAME}`, and `$NAME` is
+    # passed on as written.
+    opencode: bool = False
 
 
 def _all_mcp_servers(
@@ -2211,18 +2684,27 @@ def _all_mcp_servers(
                 import tomllib
                 parsed[key] = tomllib.loads(text)
             else:
-                parsed[key] = json.loads(text)
+                parsed[key] = _parse_client_json(path, text)
         except Exception:
             unreadable.append(f"{_printable(str(path))} (cannot be parsed)")
         return parsed[key]
 
     def add_map(where: str, block: Any, project: Optional[Path],
-                skip: frozenset = frozenset()) -> None:
+                skip: frozenset = frozenset(), opencode: bool = False) -> None:
         if isinstance(block, dict):
             for name, cfg in block.items():
-                if (isinstance(cfg, dict) and str(name) not in skip
-                        and cfg.get("enabled", True) is not False):
-                    servers.append(_McpServer(where, str(name), cfg, project))
+                # Claude Code local scope uses `enabled`, OpenCode `disabled`
+                # (#851); a not-started server cannot read anything.
+                if not isinstance(cfg, dict):
+                    continue
+                if (cfg.get("enabled", True) is False
+                        or cfg.get("disabled", False) is True):
+                    continue
+                if str(name) in skip:
+                    continue
+                servers.append(_McpServer(
+                    where, str(name), _normalize_mcp_entry(cfg), project,
+                    opencode))
 
     def as_path(key: Any) -> Optional[Path]:
         if not isinstance(key, str):
@@ -2247,6 +2729,13 @@ def _all_mcp_servers(
             continue
         project = vault if vault is not None and c.parent == vault / ".claude" else None
         add_map(str(c), data.get("mcpServers"), project)
+        # OpenCode V2: MCP servers under `mcp.servers` (V1 compat: directly
+        # under `mcp`), #851. add_map normalizes the per-entry fields.
+        if c == _opencode_config_path():
+            add_map(str(c), _opencode_server_block(data.get("mcp")), project,
+                    opencode=True)
+        else:
+            add_map(str(c), _opencode_server_block(data.get("mcp")), project)
         server_list = data.get("servers")
         if isinstance(server_list, list):
             for cfg in server_list:
@@ -2339,6 +2828,62 @@ _MCP_VAR = re.compile(r"\$\{([^{}$]*)\}")
 # Unbraced $VAR, which only a shell expands.
 _SHELL_VAR = re.compile(r"\$([A-Za-z_][A-Za-z0-9_]*)")
 _SHELLS = frozenset({"sh", "bash", "zsh", "dash", "ksh", "fish"})
+
+
+# OpenCode substitutes in two passes over each string of the config text
+# (packages/core/src/config/variable.ts in the OpenCode source): first
+# `{env:NAME}` (the name is everything up to the next `}`; an unset variable
+# becomes an empty string), then `{file:path}` over that result. `$NAME` is
+# not touched.
+_OPENCODE_ENV = re.compile(r"\{env:([^}]+)\}")
+_OPENCODE_FILE = re.compile(r"\{file:[^}]+\}")
+
+
+def _expand_opencode_vars(s: str) -> tuple[str, list[str], list[str]]:
+    """`s` with OpenCode's `{env:NAME}` replaced from doctor's environment,
+    the `{env:}` names it could not expand, and the `{file:...}` references
+    left in the result (including ones an `{env:}` value or expansion
+    produced). OpenCode turns an unset variable into an empty string, but its
+    environment may differ from doctor's, so an unset one is left in place
+    and reported rather than guessed to be empty, which could hide a path.
+    The content of a `{file:...}` reference is not read."""
+    missing: list[str] = []
+
+    def sub(m: "re.Match[str]") -> str:
+        value = _getenv(m.group(1))
+        if value is not None:
+            return value
+        missing.append(f"env:{m.group(1)}")
+        return m.group(0)
+
+    text = _OPENCODE_ENV.sub(sub, s)
+    return text, missing, _OPENCODE_FILE.findall(text)
+
+
+def _expand_shell_script(text: str, child_env: Optional[dict]) -> str:
+    """Expand simple shell parameters, honoring quoting and the child's environment."""
+    quoted = ""
+    pos = 0
+    parts = []
+    while pos < len(text):
+        char = text[pos]
+        if char == "\\" and quoted != "'":
+            parts.append(text[pos:pos + 2])
+            pos += 2
+            continue
+        if char in ("'", '"') and (not quoted or quoted == char):
+            quoted = "" if quoted else char
+        if char == "$" and quoted != "'":
+            match = _SHELL_VAR.match(text, pos) or _MCP_VAR.match(text, pos)
+            if match and _ENV_NAME.fullmatch(match[1]):
+                value = (child_env or {}).get(match[1], _getenv(match[1]))
+                if isinstance(value, str):
+                    parts.append(value)
+                    pos = match.end()
+                    continue
+        parts.append(char)
+        pos += 1
+    return "".join(parts)
 
 
 def _expand_mcp_vars(s: str, project: Optional[Path], shell: bool = False,
@@ -2648,24 +3193,43 @@ def check_vault_access(vault_path: Optional[str]) -> CheckResult:
         shell = isinstance(command, str) and _runner_name(command) in _SHELLS
 
         def scan(field: str, items: list[tuple[str, Any]],
-                 start: Optional[Path]) -> None:
+                 start: Optional[Path], oc: bool = False) -> None:
             hit = False
             prev: Any = None
             for key, v in items:
                 is_positional = (field == "args" and not (
                     isinstance(prev, str) and prev.startswith("-")
                     and "=" not in prev and prev != "--"))
-                prev = v
+                previous, prev = prev, v
                 if not isinstance(v, str):
                     continue
                 if len(v) > _MCP_VALUE_MAX:
                     doubts.append(f"{field}: value too long to check")
                     continue
                 try:
-                    text, missing = _expand_mcp_vars(
-                        v, s.project, shell=shell and field == "args",
-                        local=own_env)
-                    if missing and (field != "env"
+                    if oc:
+                        text, missing, files = _expand_opencode_vars(v)
+                        if files:
+                            doubts.append(f"{field}: cannot read a "
+                                          "{file:...} reference")
+                        # Only the shell's script argument expands dollar variables.
+                        script = (shell and field == "args" and isinstance(previous, str)
+                                  and re.fullmatch(r"-[a-zA-Z]*c[a-zA-Z]*", previous))
+                        if script:
+                            text = _expand_shell_script(text, own_env)
+                        # A non-shell child can implement its own expansion. Its
+                        # hypothetical path is tested separately from actual text.
+                        possible, more = _expand_mcp_vars(text, s.project, shell=True, local=own_env)
+                        missing += more
+                        if possible != text:
+                            candidates, _ = _paths_named(possible, start, budget, positional=is_positional)
+                            if any(_reaches(p, vaults, fold) for p in candidates):
+                                doubts.append(f"{field}: child variable expansion could reach the vault")
+                    else:
+                        text, missing = _expand_mcp_vars(
+                            v, s.project, shell=shell and field == "args",
+                            local=own_env)
+                    if missing and (oc or field != "env"
                                     or _PATHLIKE_ENV_KEY.search(key)):
                         names = [f"${{{n}}}" if _ENV_NAME.fullmatch(n)
                                  else "a variable" for n in missing if n != "$"]
@@ -2690,34 +3254,47 @@ def check_vault_access(vault_path: Optional[str]) -> CheckResult:
             if hit:
                 fields.append(field)
 
-        base = s.project
         cwd = cfg.get("cwd")
-        if isinstance(cwd, str):
-            try:
-                text, missing = _expand_mcp_vars(cwd, s.project)
-                text = os.path.expanduser(text)
-                if missing:
+
+        def start_folder(oc: bool) -> Optional[Path]:
+            base = s.project
+            if isinstance(cwd, str):
+                try:
+                    if oc:
+                        text, missing, files = _expand_opencode_vars(cwd)
+                        missing += files
+                        if missing or "$" in text:
+                            doubts.append("cwd: start folder depends on a variable or file reference")
+                    else:
+                        text, missing = _expand_mcp_vars(cwd, s.project)
+                    text = os.path.expanduser(text)
+                    if missing:
+                        base = None
+                    elif os.path.isabs(text):
+                        base = Path(text)
+                    elif s.project is not None:
+                        base = s.project / text
+                    else:
+                        base = None
+                except (RuntimeError, ValueError, UnicodeError):
                     base = None
-                elif os.path.isabs(text):
-                    base = Path(text)
-                elif s.project is not None:
-                    base = s.project / text
-                else:
-                    base = None
-            except (RuntimeError, ValueError, UnicodeError):
-                base = None
+            return base
+
         try:
-            scan("command", [("", command)], base)
+            oc = s.opencode
+            base = start_folder(oc)
+            scan("command", [("", command)], base, oc)
             args = cfg.get("args")
-            scan("args", [("", a) for a in args] if isinstance(args, list)
-                 else [], base)
+            scan("args", [("", a) for a in args]
+                 if isinstance(args, list) else [], base, oc)
             if own_env is not None:
-                scan("env", [(str(k), v) for k, v in own_env.items()], base)
+                scan("env", [(str(k), v) for k, v in own_env.items()],
+                     base, oc)
             forwarded = cfg.get("env_vars")
             if isinstance(forwarded, list):
                 # Codex passes these through from its own environment.
                 scan("env_vars", [(str(n), _getenv(n)) for n in forwarded
-                                  if isinstance(n, str)], base)
+                                  if isinstance(n, str)], base, oc)
         except _ScanBudgetExceeded:
             too_much = f"{_printable(s.where)}: {_printable(s.name)}"
             break
@@ -2730,7 +3307,8 @@ def check_vault_access(vault_path: Optional[str]) -> CheckResult:
                 allowed_hits.append(entry)
             continue
         if fields:
-            offenders.append(f"{entry} ({', '.join(fields)})")
+            offenders.append(
+                f"{entry} ({', '.join(dict.fromkeys(fields))})")
         unsure += [f"{entry} ({d})" for d in dict.fromkeys(doubts)]
 
     offenders = list(dict.fromkeys(offenders))
@@ -2749,7 +3327,7 @@ def check_vault_access(vault_path: Optional[str]) -> CheckResult:
             "Remove the vault path, or a folder that contains it such as ~, "
             "from those servers, or turn them off (Claude Code: "
             "`disabledMcpjsonServers` for a project's .mcp.json servers; "
-            "Codex: `enabled = false`). If one of them should read the "
+            "Codex: `enabled = false`; OpenCode: `\"disabled\": true`). If one of them should read the "
             "vault, add its name to `allowed_mcp_servers` in "
             f"{_VAULT_ACCESS_FILE} in the vault. The file is per machine "
             "and not synced: list the server on each machine where it "
@@ -2957,12 +3535,14 @@ def _mcp_config_entries(vault_path: Optional[str]):
         candidates.append(Path(vault_path) / ".claude" / "settings.json")
         candidates.append(Path(vault_path) / ".claude" / "settings.local.json")
     candidates.append(Path.home() / ".cursor" / "mcp.json")
+    opencode = _opencode_config_path()
+    candidates.append(opencode)
 
     for c in candidates:
         if not c.exists():
             continue
         try:
-            data = json.loads(c.read_text())
+            data = _read_client_json(c)
         except Exception:
             continue
         # Same non-dict/null-shape hardening as check_mcp_config (#437, #441):
@@ -2970,7 +3550,14 @@ def _mcp_config_entries(vault_path: Optional[str]):
         # under run_doctor's unshielded loop.
         if not isinstance(data, dict):
             continue
-        servers = data.get("mcpServers")
+        if c == opencode:
+            servers = {
+                k: _normalize_mcp_entry(v)
+                for k, v in _opencode_server_block(data.get("mcp")).items()
+                if isinstance(v, dict) and not _opencode_not_started(v)
+            }
+        else:
+            servers = data.get("mcpServers")
         if not isinstance(servers, dict):
             continue
         entry = servers.get("schist")
@@ -4086,15 +4673,18 @@ def run_doctor(vault_path: Optional[str], db_path: Optional[str],
         check_vault_location(vault_path),
         check_schist_yaml(vault_path),
         check_sqlite(vault_path, db_path),
+        check_note_readability(vault_path),
         check_post_commit_hook(vault_path),
         check_pre_commit_hook(vault_path),
         check_hooks_freshness(vault_path),
         check_hooks_path(vault_path),
         check_root_gitignore(vault_path),
+        check_stale_atomic_temps(vault_path),
         check_ingest_available(vault_path),
         check_spoke(vault_path),
         check_spoke_identity_env(vault_path),
         check_spoke_acl_drift(vault_path),
+        check_spoke_sparse_axes(vault_path),
         check_mcp_config(vault_path),
         check_mcp_cli_spawn(vault_path),
         check_mcp_schema_alignment(vault_path),
@@ -4108,6 +4698,8 @@ def run_doctor(vault_path: Optional[str], db_path: Optional[str],
     if hub_path:
         checks.append(check_hub_vault_yaml(hub_path))
         checks.append(check_hub_acl_drift(hub_path))
+        checks.append(check_hub_axis_grants(hub_path))
+        checks.append(check_hub_wildcard_writers(hub_path))
         checks.append(check_hub_pre_receive_hook(hub_path))
         checks.append(check_hub_key_pinning(hub_path, authorized_keys))
         checks.append(check_hub_sshd_acceptenv(hub_path))

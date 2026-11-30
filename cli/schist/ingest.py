@@ -12,6 +12,7 @@ import os
 import re
 import sqlite3
 import sys
+import tempfile
 from pathlib import Path
 
 import frontmatter
@@ -181,6 +182,14 @@ _RULE_LINE_CHARS = frozenset('-=*_+|: \t')
 _ASCII_ALNUM = frozenset(
     'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789'
 )
+
+
+def is_indexable_connection_type(conn_type: str) -> bool:
+    """True when the connection rule can index an edge of this type: it
+    starts with an ASCII letter or digit (connection_line_edge). A vocabulary
+    entry that does not is ignored. markdown-parser.ts
+    isIndexableConnectionType is its twin."""
+    return conn_type != '' and conn_type[0] in _ASCII_ALNUM
 
 
 class ConnectionScan:
@@ -429,12 +438,19 @@ def _fenced_lines(lines: list[str]) -> set[int]:
 
 
 def connections_heading_near_misses(
-    lines: list[str], heading: int | None = None,
+    lines: list[str], heading: int | None = None, problem: bool = False,
+    section_failed: bool = False,
 ) -> list[tuple[int, str]]:
     """Lines whose stripped text starts with `## Connections` (the earlier,
     looser heading rule) that the current rule does not take as the heading,
     each with the reason. `heading` is the heading scan_connections found on
-    the same lines (or None). `schist schema --validate` warns on these."""
+    the same lines (or None), and `problem` whether that heading was found by
+    searching past a problem: then no section is read, so a later heading is
+    not reported as ignored for being later (the caller already says no
+    connections are indexed). `section_failed` is set when the first section
+    holds the problem: a later heading is then reported without saying the
+    first section is read, since nothing is indexed from it.
+    `schist schema --validate` warns on these."""
     out: list[tuple[int, str]] = []
     fenced: set[int] | None = None
     for i, ln in enumerate(lines):
@@ -445,9 +461,12 @@ def connections_heading_near_misses(
                 fenced = _fenced_lines(lines)
             if heading is None or i < heading or i in fenced:
                 out.append((i, 'inside a fenced code block, so it is not a heading'))
-            elif i > heading:
+            elif i > heading and not problem:
                 out.append((
-                    i, 'a later ## Connections heading; only the first section is read',
+                    i,
+                    'a later ## Connections heading, which is not read either'
+                    if section_failed else
+                    'a later ## Connections heading; only the first section is read',
                 ))
             continue
         indent = ln[:len(ln) - len(ln.lstrip())]
@@ -676,16 +695,19 @@ def _configured_content_roots(vault: Path) -> set[str]:
     return roots
 
 
-# Authority tiers for a concept definition, LOWER wins. Three tiers and not
-# two, because `concepts/` and `Concepts/` are the SAME directory on a
-# case-insensitive filesystem (APFS/HFS+) but DIFFERENT ones on a
+# Authority tiers for a concept definition, LOWER wins. Four tiers: a direct
+# child of `concepts/`, a file in one of its subdirectories, the case-folded
+# `Concepts/` axis, and everything else. The case-folded tier is separate
+# from the literal axis because `concepts/` and `Concepts/` are the SAME
+# directory on a case-insensitive filesystem (APFS/HFS+) but DIFFERENT ones on a
 # case-sensitive filesystem (ext4 — the hub). Collapsing the two axis tiers
 # into one would let `Concepts/x.md`, which sorts BEFORE `concepts/x.md`, take
 # the slug from the literal axis on ext4 — the very hijack this ranking exists
 # to prevent.
-CONCEPT_AXIS_EXACT = 1      # `concepts/` — the reserved axis, always wins
-CONCEPT_AXIS_CASEFOLD = 2   # `Concepts/` — the reserved axis on APFS/HFS+ only
-CONCEPT_AXIS_NONE = 3       # a `concept:`-keyed file anywhere else
+CONCEPT_AXIS_EXACT = 1      # `concepts/<file>.md` — the reserved axis, always wins
+CONCEPT_AXIS_SUBDIR = 2     # `concepts/<dir>/…/<file>.md` — on the axis, below a direct child
+CONCEPT_AXIS_CASEFOLD = 3   # `Concepts/` — the reserved axis on APFS/HFS+ only
+CONCEPT_AXIS_NONE = 4       # a `concept:`-keyed file anywhere else
 
 
 def _concept_axis_rank(rel: Path) -> int:
@@ -700,7 +722,11 @@ def _concept_axis_rank(rel: Path) -> int:
     if len(rel.parts) > 1:
         top = rel.parts[0]
         if top == 'concepts':
-            return CONCEPT_AXIS_EXACT
+            # A file in a subdirectory is still a concept, but must not
+            # outrank `concepts/<slug>.md`: `sorted()` visits
+            # `concepts/algorithms/x.md` before `concepts/x.md`, so equal
+            # rank let the nested file take the slug (#505).
+            return CONCEPT_AXIS_EXACT if len(rel.parts) == 2 else CONCEPT_AXIS_SUBDIR
         if top.casefold() == 'concepts':
             return CONCEPT_AXIS_CASEFOLD
     return CONCEPT_AXIS_NONE
@@ -954,18 +980,76 @@ def paper_metadata_from_frontmatter(meta: dict, rel: Path) -> tuple | None:
     )
 
 
+def is_indexed_path(rel: Path, content_roots: set[str]) -> bool:
+    """Whether ingest reads the markdown file at this vault-relative path
+    (before its symlink checks): not a README, not a root support doc, under
+    a configured content root, outside the hidden and excluded dirs."""
+    if not rel.parts:
+        return False
+    if rel.name.casefold() == 'readme.md':
+        return False
+    if len(rel.parts) == 1:
+        if rel.name.casefold() in ROOT_SUPPORT_DOCS:
+            return False
+    elif rel.parts[0].casefold() not in content_roots:
+        return False
+    return not any(part in SKIP_DIRS for part in rel.parts)
+
+
+def ingested_head_path(db_path: str) -> Path:
+    """Where ingest records the HEAD it indexed, beside the index file."""
+    return Path(db_path).with_name(Path(db_path).name + '.ingested-head')
+
+
 def ingest(vault_path: str, db_path: str):
     vault = Path(vault_path).resolve()
     schema_path = Path(__file__).parent / 'schema.sql'
+    # Read before the scan: a commit that lands mid-ingest then leaves the
+    # stamp behind HEAD (a warning), never ahead of the index.
+    try:
+        # A standalone copy of this file (the post-commit hook can run one)
+        # has no package to import from; it records no HEAD, and
+        # _record_ingested_head then removes any earlier stamp, so a stamp
+        # is never older than the index beside it.
+        from .git_ops import vault_head
+        head = vault_head(str(vault))
+    except ImportError:
+        head = ''
 
     conn = sqlite3.connect(db_path)
     try:
         _ingest_into(conn, vault, schema_path)
     finally:
         conn.close()
+    _record_ingested_head(db_path, head)
 
 
-def _ingest_into(conn: sqlite3.Connection, vault: Path, schema_path: Path) -> None:
+def _record_ingested_head(db_path: str, head: str) -> None:
+    """Replace the stamp in one step (the viewer's build stamps work the same
+    way); no stamp for a vault with no HEAD to record. Best effort: a stamp
+    that cannot be written only means `schist build` stays silent."""
+    stamp = ingested_head_path(db_path)
+    tmp = None
+    try:
+        if not head:
+            stamp.unlink(missing_ok=True)
+            return
+        with tempfile.NamedTemporaryFile(mode='w', encoding='ascii', dir=stamp.parent,
+                                         prefix='.ingested-head-', delete=False) as stream:
+            tmp = Path(stream.name)
+            stream.write(head + '\n')
+        os.replace(tmp, stamp)
+    except OSError:
+        pass  # Advisory only. Strict builds independently compare the exported content.
+    finally:
+        if tmp is not None:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
+def _ingest_into(conn: sqlite3.Connection, vault: Path, schema_path: Path) -> int:
     """Run the actual ingest against an open connection.
 
     Split out from `ingest()` so the connection close is guaranteed via
@@ -1043,17 +1127,7 @@ def _ingest_into(conn: sqlite3.Connection, vault: Path, schema_path: Path) -> No
 
     for md_file in sorted(vault.rglob('*.md')):
         rel = md_file.relative_to(vault)
-        if not rel.parts:
-            continue
-        if rel.name.casefold() == 'readme.md':
-            continue
-        if len(rel.parts) == 1:
-            if rel.name.casefold() in ROOT_SUPPORT_DOCS:
-                continue
-        elif rel.parts[0].casefold() not in content_roots:
-            continue
-        # Skip hidden/excluded dirs
-        if any(part in SKIP_DIRS for part in rel.parts):
+        if not is_indexed_path(rel, content_roots):
             continue
 
         try:
@@ -1379,6 +1453,7 @@ def _ingest_into(conn: sqlite3.Connection, vault: Path, schema_path: Path) -> No
     if skipped_count:
         summary += f' ({skipped_count} skipped)'
     print(summary)
+    return skipped_count
 
 
 def main() -> None:
