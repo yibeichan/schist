@@ -5392,6 +5392,57 @@ describe("delete_note", () => {
     30000,
   );
 
+  // The claimant check runs before the write lock; a second claimant that
+  // lands between that read and the lock must keep the bare reference (#898).
+  // The hook is the write mutex: deleteNote takes it after the cascade has read
+  // its tokens and before it takes the vault lock, so a claimant written from
+  // inside acquire() arrives at exactly that point.
+  it.each([
+    ["a second claimant arrives before the lock", true],
+    ["no second claimant arrives", false],
+  ])("cascade re-checks the sole claimant inside the lock: %s (#914)", async (_label, racing) => {
+    const vault = await makeTempVault();
+    await fs.writeFile(
+      path.join(vault, "schist.yaml"),
+      "name: Test Vault\nwrite_branch: drafts\ndirectories:\n  - notes\n  - concepts\nstatuses:\n  - draft\n  - final\nconnection_types:\n  - extends\n  - supports\n",
+    );
+    await fs.mkdir(path.join(vault, "notes"), { recursive: true });
+    await fs.mkdir(path.join(vault, "concepts"), { recursive: true });
+    const deleted = "concepts/x.md";
+    const linkerId = "notes/linker.md";
+    await fs.writeFile(path.join(vault, deleted), "---\ntitle: C\n---\nb\n");
+    await fs.writeFile(
+      path.join(vault, linkerId),
+      "---\ntitle: Linker\n---\nbody\n\n## Connections\n\n- extends: x\n- supports: concepts/x.md\n",
+    );
+    await execFile("git", ["add", "schist.yaml", deleted, linkerId], { cwd: vault });
+    await execFile("git", ["commit", "-m", "concept and linker"], { cwd: vault });
+    const config = await loadVaultConfig(vault);
+    await seedEdgesDb(vault, [
+      { source: linkerId, target: "x", type: "extends" },
+      { source: linkerId, target: deleted, type: "supports" },
+    ]);
+
+    const acquire = writeMutex.acquire.bind(writeMutex);
+    const spy = jest.spyOn(writeMutex, "acquire").mockImplementation(async (...a: []) => {
+      if (racing) await fs.writeFile(path.join(vault, "concepts", "aaa.md"), "---\ntitle: A\nconcept: x\n---\nb\n");
+      return acquire(...a);
+    });
+    try {
+      const res = await delete_note(vault, { owner: TEST_AGENT, id: deleted, cascade: true }, config) as {
+        deleted: boolean; repaired: string[];
+      };
+      expect(res.deleted).toBe(true);
+      expect(res.repaired).toEqual([linkerId]);
+      const text = await fs.readFile(path.join(vault, linkerId), "utf-8");
+      expect(text).not.toContain(`supports: ${deleted}`);
+      if (racing) expect(text).toContain("extends: x");
+      else expect(text).not.toContain("extends: x");
+    } finally {
+      spy.mockRestore();
+    }
+  }, 30000);
+
   describe("the claimant check reads only regular files, and only their head (#499)", () => {
     async function claimantVault(extra: (vault: string) => Promise<void>) {
       const vault = await makeTempVault();
