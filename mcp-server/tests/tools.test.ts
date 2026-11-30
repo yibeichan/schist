@@ -16,7 +16,7 @@ import { get_note, loadVaultConfig, create_note, create_concept, update_note, de
 import { writeMutex } from "../src/git-writer.js";
 import Database from "better-sqlite3";
 import { INDEX_SCHEMA_VERSION, memoryDbPath } from "../src/sqlite-reader.js";
-import { frontmatterLength, parseConnections, parseNote } from "../src/markdown-parser.js";
+import { frontmatterLength, parseConnections, parseNote, isRoundTrippableTarget } from "../src/markdown-parser.js";
 import { localSchistWrapperScript, spawnHolder } from "./local-schist-bin.js";
 
 const __filename = fileURLToPath(import.meta.url);
@@ -6468,6 +6468,37 @@ describe("connection-type vocabulary token filter (#413)", () => {
       expect(warned.length).toBe(
         fixture.entries.filter((e) => !e.kept && e.entry !== "").length
       );
+      // Each warning gives the reason for its own entry: the round-trip
+      // reason for a non-token, the indexable reason for a token that
+      // starts with anything but an ASCII letter or digit (#889).
+      const messages = warned.map((c) => String(c[0]));
+      for (const e of fixture.entries.filter((x) => !x.kept && x.entry !== "")) {
+        const msg = messages.find((m) => m.includes(`entry ${JSON.stringify(e.entry)}:`));
+        expect(msg).toBeDefined();
+        expect(msg).toContain(
+          isRoundTrippableTarget(e.entry)
+            ? "does not start with an ASCII letter or digit"
+            : "not a single whitespace-free token"
+        );
+      }
+    } finally {
+      errSpy.mockRestore();
+    }
+  }, 30000);
+
+  test("a non-ASCII-start type warns with the indexable reason, not the round-trip reason (#889)", async () => {
+    const vault = await makeTempVault();
+    await fs.writeFile(
+      path.join(vault, "schist.yaml"),
+      `connection_types: ${JSON.stringify(["extends", "\u00e9largit"])}\n`
+    );
+    const errSpy = jest.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const config = await loadVaultConfig(vault);
+      expect(config.connectionTypes).toEqual(["extends"]);
+      const warn = errSpy.mock.calls.map((c) => String(c[0])).join("\n");
+      expect(warn).toContain("does not start with an ASCII letter or digit");
+      expect(warn).not.toContain("whitespace-free token");
     } finally {
       errSpy.mockRestore();
     }
