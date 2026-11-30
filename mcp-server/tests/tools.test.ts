@@ -5341,8 +5341,12 @@ describe("delete_note", () => {
       // sole claimants
       { files: { "concepts/x.md": plain, "concepts/other.md": plain }, slug: "x", deleted: "concepts/x.md", owner: true },
       { files: { "Concepts/BackProp.md": plain }, slug: "backprop", deleted: "Concepts/BackProp.md", owner: true },
-      // ingest reads no keys from a TOML `+++` block, so it claims nothing (#910)
-      { files: { "notes/toml.md": "+++\ntitle = 'T'\nconcept = 'x'\n+++\nb\n", "concepts/x.md": plain }, slug: "x", deleted: "concepts/x.md", owner: true },
+      // A TOML `+++` block with no concept key claims nothing (#910); one that
+      // could hold the key counts as a claimant, since ingest reads it when its
+      // python-frontmatter has a TOML handler.
+      { files: { "notes/toml.md": "+++\ntitle = 'T'\n+++\nb\n", "concepts/x.md": plain }, slug: "x", deleted: "concepts/x.md", owner: true },
+      { files: { "notes/toml.md": "+++\ntitle = 'T'\nconcept = 'x'\n+++\nb\n", "concepts/x.md": plain }, slug: "x", deleted: "concepts/x.md", owner: false },
+      { files: { "notes/toml.md": "+++\ntitle = 'T'\n\"concept\" = 'x'\n+++\nb\n", "concepts/x.md": plain }, slug: "x", deleted: "concepts/x.md", owner: false },
     ];
     return cases;
   })();
