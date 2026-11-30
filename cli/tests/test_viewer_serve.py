@@ -421,6 +421,28 @@ class TestProposals:
         assert 'new body' in (vault / done['written_path']).read_text()
         assert store.get(p['id'])['written_path'] == done['written_path']
 
+    def test_day_old_proposal_lists_and_writes_the_same_path(self, vault, ro, monkeypatch):
+        """`schist add` dates the file when it runs, not when the proposal was filed."""
+        import datetime as dt
+        yesterday = dt.date.today() - dt.timedelta(days=1)
+
+        class Yesterday(dt.date):
+            @classmethod
+            def today(cls):
+                return yesterday
+        store = proposals_mod.ProposalStore(vault)
+        with monkeypatch.context() as m:
+            m.setattr(proposals_mod, 'date', Yesterday)
+            p = store.propose_note(ro, title='Day old', body='b', rationale='r')
+        assert p['target'] == f'notes/{yesterday.isoformat()}-day-old.md'
+        listed = [x for x in store.list() if x['id'] == p['id']][0]
+        today = dt.date.today().isoformat()
+        assert listed['target'] == f'notes/{today}-day-old.md'
+        done = store.approve(p['id'])
+        assert done['status'] == proposals_mod.APPROVED, done['output']
+        assert done['written_path'] == listed['target']
+        assert (vault / done['written_path']).exists()
+
     def test_success_with_warning_keeps_path_and_output(self, vault, ro):
         store = proposals_mod.ProposalStore(vault)
         p = store.propose_note(ro, title='Warn', body='b', rationale='r')
@@ -471,7 +493,7 @@ class TestProposals:
             raise subprocess.TimeoutExpired(cmd, kw['timeout'])
         done = store.approve(p['id'], runner=hang)
         assert done['status'] == proposals_mod.FAILED
-        assert 'check the vault before approving again' in done['output']
+        assert 'check the vault (look for notes/*-slow*.md) before approving again' in done['output']
         assert 'written_path' not in done
 
     def test_bad_ids_cannot_escape_the_queue(self, vault):

@@ -162,6 +162,22 @@ def configured_directories(vault) -> list:
         raise ProposalError(f'schist.yaml could not be read: {e or "see the server log"}') from None
 
 
+def _with_current_target(p: dict) -> dict:
+    """An open note proposal's `target` was dated when it was filed, but `schist add`
+    dates the file when the proposal is approved. The listing shows the path
+    approving now would write (a name collision still adds a suffix); the stored
+    proposal keeps the filing-time value, and an approved one records the path
+    actually written as `written_path`."""
+    if p.get('kind') == 'create' and p.get('status') in OPEN:
+        try:
+            a = p['args']
+            p = {**p, 'target': f'{a["directory"]}/{date.today().isoformat()}-'
+                                f'{markdown_io.slugify(a["title"])}.md'}
+        except (KeyError, TypeError):
+            pass
+    return p
+
+
 def _configured_dir(vault, note_id: str) -> str:
     """The configured directory holding a note: the longest one that is a
     prefix of its id, so a link from notes/sub/x.md answers to notes/'s
@@ -361,7 +377,7 @@ class ProposalStore:
                 # reject or cleanup racing this listing): not a live proposal.
                 continue
             if status is None or p.get('status') in status:
-                out.append(p)
+                out.append(_with_current_target(p))
         return out
 
     def _new(self, kind: str, **fields) -> dict:
@@ -520,9 +536,12 @@ class ProposalStore:
                 # The command was killed, possibly after it committed: say so,
                 # since approving again would then write the note twice.
                 p['status'] = FAILED
+                where = (f' (look for {p["args"]["directory"]}/*-'
+                         f'{markdown_io.slugify(p["args"]["title"])}*.md)'
+                         if p['kind'] == 'create' else '')
                 p['output'] = (f'timed out after {APPROVE_TIMEOUT_S} s (the vault write lock may '
-                               'be busy). The change may already be committed: check the vault '
-                               'before approving again.')
+                               'be busy). The change may already be committed: check the vault'
+                               f'{where} before approving again.')
                 return self._save(p)
             p['output'] = ((r.stdout or '') + (r.stderr or ''))[-2000:]
             p['status'] = APPROVED if r.returncode == 0 else FAILED
