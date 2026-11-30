@@ -59,6 +59,14 @@ parseable, with the hub pre-receive hook as the authoritative enforcement point
 for git pushes. Reads are unrestricted: `vault.yaml` read grants are not
 enforced by local MCP read tools.
 
+With `cascade: true`, `delete_note` checks the index for inbound links and
+repairs the linking files in the deletion commit. It removes exact-path
+references and preserves bare concept slugs when another file could claim
+them. If a known linking file cannot be read, the delete reports the path and
+stops. A missing index produces an `indexWarning` and the deletion proceeds
+without repairs. `schist doctor` checks the configured content on disk for
+readability and UTF-8 encoding, including notes missing from the index.
+
 **Why no capability meta-tool.** Earlier versions required agents to call
 `request_capabilities({capability: "write"})` before writes would succeed.
 That gate was unauthenticated (any caller could flip it) and provided no
@@ -82,6 +90,10 @@ size and protect the agent's context window. Tools that adopted the protocol
 | `get_context` | n/a (tiered: `minimal` / `standard` / `full`) | n/a | no | yes — `depth: "full"` requires `verbose: "<reason ≥12 chars>"`; without it the server downgrades to `standard` + emits a `verboseNote` hint |
 
 `get_note` and `get_agent_state` are single-fetch by ID and don't paginate.
+For a note without a title or date, `get_note` returns an empty string for
+that field. An absent status is returned as `null`. When a note has a
+connection warning, the read result uses `connections_warning`.
+The corresponding field in `create_note` and `update_note` is `connectionsWarning`.
 
 ### Consuming a cursor
 

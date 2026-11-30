@@ -8,6 +8,8 @@ import bisect
 import json
 import os
 import re
+import sqlite3
+import tempfile
 import sys
 from datetime import date, datetime
 from pathlib import Path
@@ -15,11 +17,16 @@ from pathlib import Path
 from . import git_ops, markdown_io, sqlite_query
 from .ingest import (
     SchemaConfigError,
+    _configured_content_roots,
+    _ingest_into,
+    ingested_head_path,
+    is_indexed_path,
     _normalize_concept_slug,
     _normalize_tag,
     CONNECTION_RE,
     connections_heading_near_misses,
     has_connections_heading,
+    is_indexable_connection_type,
     normalize_newlines,
     note_body_offset,
     note_body_start_line,
@@ -180,6 +187,14 @@ def _connection_types(vault_path: str) -> list:
                 f'Warning: ignoring connection_types entry {s!r}: not a '
                 f'single whitespace-free token — a connection line using it '
                 f'could never round-trip through the parser',
+                file=sys.stderr,
+            )
+            continue
+        if not is_indexable_connection_type(s):
+            print(
+                f'Warning: ignoring connection_types entry {s!r}: it does not '
+                f'start with an ASCII letter or digit, so the connection rule '
+                f'indexes no edge of this type',
                 file=sys.stderr,
             )
             continue
@@ -405,6 +420,8 @@ def add(args, vault_path: str, db_path: str):
     with git_ops.vault_write_lock(vault_path):
         for attempt in range(max_collision_retries + 1):
             filepath = os.path.join(dest_dir, filename)
+            if not os.path.lexists(filepath):
+                git_ops.require_clean_write_path(vault_path, os.path.relpath(filepath, vault_path))
             try:
                 markdown_io.write_note(filepath, fm, body, exclusive=True)
                 break
@@ -433,10 +450,6 @@ def add(args, vault_path: str, db_path: str):
                 sys.exit(1)
 
         rel_path = os.path.relpath(filepath, vault_path)
-        # #419: commit under the SAME lock hold — commit() ends in a plain
-        # `git commit -m` that sweeps EVERYTHING staged, so an unserialized
-        # add racing a link's (locked) stage+commit lands this note in the
-        # link's commit and leaves this one empty.
         ok, output = git_ops.commit(vault_path, f'add: {rel_path}', [rel_path])
     if not ok:
         print(f'Warning: git commit failed: {output}', file=sys.stderr)
@@ -444,8 +457,33 @@ def add(args, vault_path: str, db_path: str):
         # The commit landed (#364) — succeed, but tell the user the index
         # may lag the write.
         print(f'Warning: {output}', file=sys.stderr)
+    _warn_unindexed_connections(filepath)
 
     print(rel_path)
+
+
+def _warn_unindexed_connections(filepath: str) -> None:
+    """Warn on stderr when a problem line (Markdown the connection rule does
+    not follow) stops the `## Connections` section of the note just written
+    from being indexed. write_note
+    checks that the file reads the body's own edges, and both sides are empty
+    for such a note, so the write succeeds. MCP create_note returns the same
+    text as `connectionsWarning`."""
+    try:
+        with open(filepath, encoding='utf-8') as f:
+            text = patch_frontmatter_flow_hashtags(f.read())
+    except (OSError, UnicodeDecodeError):
+        return
+    _lines, scan = scan_note_connections(text)
+    if scan.problem is None or scan.heading is None:
+        return
+    line, reason = scan.problem
+    print(
+        f'Warning: no connections are indexed from this note: line {line + 1}: '
+        f'{reason}. The connection rule reads a ## Connections section only '
+        'when the note holds Markdown it follows exactly; see schema/SCHEMA.md.',
+        file=sys.stderr,
+    )
 
 
 def add_concept(args, vault_path: str, db_path: str):
@@ -518,6 +556,8 @@ def add_concept(args, vault_path: str, db_path: str):
     rel_path = f'concepts/{slug}.md'
     filepath = os.path.join(vault_path, rel_path)
     with git_ops.vault_write_lock(vault_path):
+        if not os.path.lexists(filepath):
+            git_ops.require_clean_write_path(vault_path, rel_path)
         try:
             markdown_io.write_note(filepath, fm, body, exclusive=True)
         except markdown_io.ConnectionWriteError as e:
@@ -628,6 +668,7 @@ def link(args, vault_path: str, db_path: str):
     # across the RMW AND the commit so each commit stages exactly its own
     # append (mirrors MCP holding its write mutex across the git commit).
     with _vault_write_lock(vault_path):
+        git_ops.require_clean_write_path(vault_path, source_rel)
         try:
             markdown_io.append_connection(source_path, args.link_type, args.target, args.context,
                                            vault_root=vault_path)
@@ -699,7 +740,48 @@ def build(args, vault_path: str, db_path: str):
     sqlite_query.get_db(vault_path, db_path).close()
     out_dir = args.out or os.path.join(vault_path, '.schist', 'data')
     try:
-        write_site(Path(db_path), Path(out_dir))
+        try:
+            roots = _configured_content_roots(Path(vault_path))
+        except SchemaConfigError as exc:
+            if getattr(args, 'require_fresh', False):
+                raise
+            print(f'Warning: the index may differ from the vault: {exc}', file=sys.stderr)
+            roots = set()
+        changed = [p for p in git_ops.uncommitted_markdown(vault_path)
+                   if p == 'schist.yaml' or is_indexed_path(Path(p), roots)]
+        head = git_ops.vault_head(vault_path)
+        try:
+            stamp = ingested_head_path(db_path).read_text(encoding='ascii').strip()
+        except (OSError, UnicodeError):
+            stamp = ''
+        reason = None
+        if changed:
+            reason = f'uncommitted source changes ({", ".join(changed[:3])})'
+        elif head and stamp and head != stamp:
+            reason = 'the vault commit differs from the recorded ingest commit'
+        if reason:
+            print(f'Warning: the index may differ from the vault: {reason}.', file=sys.stderr)
+
+        def verify_source(graph, search):
+            from .viewer.build import build_graph, build_search_index
+            if not head or not re.fullmatch(r'[0-9a-f]{40}|[0-9a-f]{64}', stamp):
+                raise SchemaConfigError('cannot verify freshness: missing vault HEAD or ingest commit; re-ingest first')
+            # A HEAD stamp alone cannot distinguish a manual ingest of dirty
+            # files from an ingest of the clean commit. Compare the actual export.
+            with tempfile.TemporaryDirectory() as temp:
+                fresh = sqlite3.connect(Path(temp) / 'verify.db')
+                try:
+                    skipped = _ingest_into(fresh, Path(vault_path).resolve(), Path(__file__).with_name('schema.sql'))
+                    if skipped:
+                        raise SchemaConfigError('cannot verify freshness: verification ingest skipped source files')
+                    if build_graph(fresh) != graph or build_search_index(fresh) != search:
+                        raise SchemaConfigError('the index may differ from the vault; re-ingest before building')
+                except (OSError, sqlite3.Error) as exc:
+                    raise SchemaConfigError(f'cannot verify freshness: {exc}') from exc
+                finally:
+                    fresh.close()
+
+        write_site(Path(db_path), Path(out_dir), check_source=verify_source if getattr(args, 'require_fresh', False) else None)
     except ViewerPageMissing as e:
         # A broken install, like a missing default.yaml: main() prints it as
         # one Error: line rather than a traceback (#603).
@@ -893,19 +975,21 @@ def schema(args, vault_path: str, db_path: str):
             # it as "no key" on-axis, which is recoverable but not intended
             # (#482), and staying silent would leave the two tools disagreeing
             # about whether the file is well-formed.
+            # Compare against the normalized stem, as ingest's stem_rank does.
+            stem_slug = _normalize_concept_slug(rel.stem)
             if 'concept' in fm:
                 raw_key = fm['concept']
                 if not isinstance(raw_key, str) or not _normalize_concept_slug(raw_key):
                     violations.append(
                         f'{rel}: concept: key is empty or not a string — '
-                        f'remove it or set it to {rel.stem!r}',
+                        f'remove it or set it to {stem_slug!r}',
                     )
                 else:
                     key_slug = _normalize_concept_slug(raw_key)
-                    if key_slug != rel.stem:
+                    if key_slug != stem_slug:
                         violations.append(
                             f'{rel}: concept: key {key_slug!r} does not match '
-                            f'filename stem {rel.stem!r} — ingest would index '
+                            f'filename stem {stem_slug!r} — ingest would index '
                             f'this file under {key_slug!r}',
                         )
             forbidden = sorted({
@@ -998,7 +1082,18 @@ def _connections_rule_warnings(rel: Path, raw_text: str, lines: list[str], scan)
             f'no connections are indexed from this note: {scan.problem[1]}',
         ))
     heading = None if scan.heading is None else scan.heading - body_start
-    for i, reason in connections_heading_near_misses(lines[body_start:], heading):
+    # The heading is "later" for a reader only when the scan found it by
+    # searching past the problem; a heading before the problem is the real
+    # first section, and a second heading after it is not read.
+    heading_follows_problem = (
+        scan.problem is not None
+        and scan.heading is not None
+        and scan.heading > scan.problem[0]
+    )
+    for i, reason in connections_heading_near_misses(
+        lines[body_start:], heading, problem=heading_follows_problem,
+        section_failed=scan.problem is not None,
+    ):
         out.append((
             body_start + i,
             f'line starting with "## Connections" is not a connections '
