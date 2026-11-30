@@ -241,6 +241,9 @@ describe("compose_brief tool", () => {
     // The bundled SQLite uses the modern 32766 default (older builds use 999),
     // so we seed >10922 notes to cross it without the cap. The fix slices seeds
     // to 200 regardless of build, so this stays well clear on any deployment.
+    // Building and querying 11k rows takes several seconds on a busy machine,
+    // past Jest's 5 s default, so this test gets the same 30 s budget as the
+    // other large-input tests (connection-linear.test.ts).
     const COUNT = 11_000;
     const dir = await fs.mkdtemp(path.join(os.tmpdir(), "schist-compose-brief-overflow-"));
     const dbDir = path.join(dir, ".schist");
@@ -284,7 +287,7 @@ describe("compose_brief tool", () => {
     expect(brief.related_notes.every((n) => n.id.startsWith("decisions/pinned-"))).toBe(true);
 
     await fs.rm(dir, { recursive: true, force: true });
-  });
+  }, 30_000);
 
   it("validates topic and array arguments", async () => {
     await expect(compose_brief(vaultRoot, { topic: "" })).resolves.toMatchObject({

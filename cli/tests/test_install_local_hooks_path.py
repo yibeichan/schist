@@ -36,8 +36,16 @@ def test_global_hooks_path_warns_and_leaves_shared_dir_alone(tmp_path, monkeypat
     warning = sync._inactive_hooks_warning(repo)
     assert warning is not None
     assert "core.hooksPath" in warning and str(shared) in warning
+    assert "a relative value" not in warning
     assert list(shared.iterdir()) == []
     assert (repo / ".git" / "hooks" / "post-commit").exists()
+
+
+def test_relative_hooks_path_warning_explains_the_base(tmp_path, monkeypatch):
+    repo = _repo(tmp_path, monkeypatch, "[core]\n\thooksPath = shared-hooks\n")
+    warning = sync._inactive_hooks_warning(repo)
+    assert warning is not None
+    assert "(a relative value is taken from the working tree root)" in warning
 
 
 def test_empty_hooks_path_warns(tmp_path, monkeypatch):

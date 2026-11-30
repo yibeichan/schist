@@ -2145,8 +2145,8 @@ def check_hub_sshd_acceptenv(hub_path: Optional[str]) -> CheckResult:
     # usually fails for a non-root doctor run — that's fine, fall through.
     offenders: list[str] = []
     try:
-        eff = subprocess.run([SSHD_BINARY, "-T"], capture_output=True, text=True,
-                             timeout=10)
+        eff = subprocess.run([SSHD_BINARY, "-T"], capture_output=True,
+                             **git_ops._GIT_TEXT, timeout=10)
     except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
         eff = None
     if eff is not None and eff.returncode == 0:
@@ -3905,7 +3905,7 @@ def _gui_launch_path() -> str:
         try:
             out = subprocess.run(
                 ["launchctl", "getenv", "PATH"],
-                capture_output=True, text=True, timeout=5,
+                capture_output=True, **git_ops._GIT_TEXT, timeout=5,
             )
             # Unset prints nothing and still exits 0 — treat blank as unset
             # rather than as an empty PATH (`core.hooksPath=""` lesson: the

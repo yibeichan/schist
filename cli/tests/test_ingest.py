@@ -2817,3 +2817,21 @@ def test_near_misses_after_a_problem_report_no_later_heading_as_ignored() -> Non
     # Without a problem the later heading is still reported.
     clean = split_connection_lines("## Connections\n- a: b\n## Connections\n")
     assert (2, later) in connections_heading_near_misses(clean, scan_connections(clean).heading)
+
+
+def test_has_connections_heading_ignores_example_in_fence_with_separator() -> None:
+    """A closed fence holding U+0085 and a `## Connections` example line is
+    not a heading (a concept body may carry it); a real heading after the
+    fence, an unclosed fence and a fence line an unmarked separator could
+    expose still count (#901)."""
+    from schist.ingest import has_connections_heading
+
+    nel = "\u0085"
+    assert not has_connections_heading(
+        f"Concept definition.\n\n```text\nexample{nel}text\n## Connections\n```\n"
+    )
+    assert has_connections_heading(
+        f"```\n{nel}\n## Connections\n```\n## Connections\n- a: b\n"
+    )
+    assert has_connections_heading(f"```\n{nel}\n## Connections\n- a: b\n")
+    assert has_connections_heading(f"```\nx{nel}```\n## Connections\n- a: b\n```\n")
