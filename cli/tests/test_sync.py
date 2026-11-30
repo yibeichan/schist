@@ -1822,6 +1822,19 @@ def test_rebuild_index_restores_backup_on_non_lock_failure(tmp_path, monkeypatch
     assert rows == {"stale"}
 
 
+def test_hooks_reinstall_refuses_external_directory(tmp_path):
+    from schist import sync
+    from schist.doctor import check_hooks_path
+    vault = tmp_path / "vault"
+    subprocess.run(["git", "init", str(vault)], check=True, capture_output=True)
+    external = tmp_path / "shared"
+    subprocess.run(["git", "-C", str(vault), "config", "core.hooksPath", str(external)], check=True)
+    with pytest.raises(SystemExit):
+        sync.hooks_reinstall(types.SimpleNamespace(force=True), str(vault), "")
+    assert not external.exists()
+    assert "manually" in check_hooks_path(str(vault)).fix
+
+
 def test_hooks_reinstall_retrofits_schist_exclude(tmp_path):
     """#354 review (MAJOR): spokes initialized before #309 only pass through
     hooks_reinstall on upgrade — that is their catch-up path for the .schist/
@@ -2860,7 +2873,7 @@ CLI_BRANCH_FOR_MCP_CLASS = {
 
 
 @pytest.mark.parametrize("case", [c for c in _transport_parity_cases()
-                                  if c.get("cli_branch") == "hub-transient" and "cli_input" in c],
+                                  if c.get("cli_branch") in {"hub-transient", "hub-inspection"} and "cli_input" in c],
                          ids=lambda c: c["name"])
 def test_sync_push_prints_what_the_mcp_server_classifies(case, tmp_path, capsys) -> None:
     """The MCP server classifies sync_push's stderr, so the corpus `input` for
@@ -2880,7 +2893,7 @@ def test_sync_push_prints_what_the_mcp_server_classifies(case, tmp_path, capsys)
 # The CLI branches that differ from CLI_BRANCH_FOR_MCP_CLASS for an asserted
 # MCP class: the hub's own ERROR lines are transport to MCP, and the CLI says
 # so in its own words.
-CLI_BRANCH_OVERRIDES = {("transport", "hub-transient")}
+CLI_BRANCH_OVERRIDES = {("transport", "hub-transient"), ("other", "hub-inspection")}
 
 
 def test_cli_wrapped_cases_are_what_the_cli_prints() -> None:
@@ -3278,7 +3291,7 @@ def test_both_git_path_sites_go_through_the_bytes_helper(tmp_path, monkeypatch):
     (tmp_path / "gitdir").mkdir()
     sync.cleanup_stale_git_state(str(vault), force=False)
 
-    hooks = tmp_path / "hooks"
+    hooks = vault / "hooks"
     monkeypatch.setattr(doctor, "_effective_hooks_dir", lambda p: (hooks, None, None))
     sync.hooks_reinstall(types.SimpleNamespace(force=False), str(vault), "db")
 
@@ -3293,7 +3306,7 @@ def test_hooks_reinstall_survives_non_utf8_git_output_end_to_end(tmp_path, monke
     valid paths but writes undecodable bytes on stderr drives the real flow."""
     import schist.sync as sync
 
-    hooks = tmp_path / "hooks"
+    hooks = tmp_path / "vault" / ".git" / "hooks"
     exclude = tmp_path / "info" / "exclude"
     bindir = tmp_path / "fakebin"
     bindir.mkdir()
