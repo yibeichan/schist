@@ -3479,6 +3479,15 @@ class TestHubKeyPinning:
 class TestHubSshdAcceptEnv:
     """check_hub_sshd_acceptenv (#502)."""
 
+    def test_sshd_output_that_is_not_utf8_does_not_raise(self, tmp_path, monkeypatch):
+        from schist import doctor as doctor_mod
+        sshd = tmp_path / "sshd"
+        sshd.write_text("#!/bin/sh\nprintf 'include /etc/caf\\351.conf\\n'\nexit 0\n")
+        sshd.chmod(0o755)
+        monkeypatch.setattr(doctor_mod, "SSHD_BINARY", str(sshd))
+        r = doctor_mod.check_hub_sshd_acceptenv("some-hub")
+        assert r.status in ("PASS", "WARN")
+
     def _run(self, tmp_path, monkeypatch, text):
         from schist import doctor as doctor_mod
         cfg = tmp_path / "sshd_config"
