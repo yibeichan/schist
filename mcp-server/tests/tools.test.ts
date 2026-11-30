@@ -5347,6 +5347,9 @@ describe("delete_note", () => {
       { files: { "notes/toml.md": "+++\ntitle = 'T'\n+++\nb\n", "concepts/x.md": plain }, slug: "x", deleted: "concepts/x.md", owner: true },
       { files: { "notes/toml.md": "+++\ntitle = 'T'\nconcept = 'x'\n+++\nb\n", "concepts/x.md": plain }, slug: "x", deleted: "concepts/x.md", owner: false },
       { files: { "notes/toml.md": "+++\ntitle = 'T'\n\"concept\" = 'x'\n+++\nb\n", "concepts/x.md": plain }, slug: "x", deleted: "concepts/x.md", owner: false },
+      { files: { "notes/toml.md": "+++\ntitle = 'T'\n[concept]\na = 1\n+++\nb\n", "concepts/x.md": plain }, slug: "x", deleted: "concepts/x.md", owner: false },
+      { files: { "notes/toml.md": "+++\ntitle = 'T'\n[[concept]]\na = 1\n+++\nb\n", "concepts/x.md": plain }, slug: "x", deleted: "concepts/x.md", owner: false },
+      { files: { "notes/toml.md": "+++\ntitle = 'T'\n[\"concept\"]\na = 1\n+++\nb\n", "concepts/x.md": plain }, slug: "x", deleted: "concepts/x.md", owner: false },
     ];
     return cases;
   })();
