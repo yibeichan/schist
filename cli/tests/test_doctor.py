@@ -8,6 +8,7 @@ import json
 import os
 import sqlite3
 import subprocess
+import threading
 from pathlib import Path
 from unittest.mock import patch
 
@@ -6506,12 +6507,18 @@ class TestNoteReadabilityBranches:
     def test_a_fifo_named_like_a_note_warns_without_blocking(self, tmp_path):
         from schist.doctor import check_note_readability
         v = self._vault(tmp_path)
-        os.mkfifo(v / "notes" / "pipe.md")
+        fifo = v / "notes" / "pipe.md"
+        os.mkfifo(fifo)
+        # If the regular-file guard regresses, the check opens the FIFO; a
+        # writer unblocks that open so the test fails instead of hanging.
+        threading.Thread(
+            target=lambda: os.close(os.open(fifo, os.O_WRONLY)), daemon=True).start()
         r = check_note_readability(str(v))
         assert r.status == "WARN"
         assert "notes/pipe.md: not a regular file" in r.message
 
     def test_a_symlink_that_leaves_the_vault_is_not_read_or_reported(self, tmp_path):
+        # Silently skipping a note that resolves outside the vault is intended.
         from schist.doctor import check_note_readability
         (tmp_path / "vault").mkdir()
         v = self._vault(tmp_path / "vault")
