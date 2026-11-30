@@ -6485,6 +6485,50 @@ class TestSpokeSparseAxes:
         assert "Spoke sparse checkout" in [r.label for r in results]
 
 
+class TestNoteReadabilityBranches:
+    def _vault(self, tmp_path: Path) -> Path:
+        (tmp_path / "schist.yaml").write_text("directories: [notes]\n")
+        (tmp_path / "notes").mkdir()
+        return tmp_path
+
+    @pytest.mark.parametrize("vault", [None, ""])
+    def test_no_vault_skips(self, vault):
+        from schist.doctor import check_note_readability
+        assert check_note_readability(vault).status == "SKIP"
+
+    def test_missing_or_non_directory_path_skips(self, tmp_path):
+        from schist.doctor import check_note_readability
+        assert check_note_readability(str(tmp_path / "absent")).status == "SKIP"
+        a_file = tmp_path / "file"
+        a_file.write_text("x")
+        assert check_note_readability(str(a_file)).status == "SKIP"
+
+    def test_a_fifo_named_like_a_note_warns_without_blocking(self, tmp_path):
+        from schist.doctor import check_note_readability
+        v = self._vault(tmp_path)
+        os.mkfifo(v / "notes" / "pipe.md")
+        r = check_note_readability(str(v))
+        assert r.status == "WARN"
+        assert "notes/pipe.md: not a regular file" in r.message
+
+    def test_a_symlink_that_leaves_the_vault_is_not_read_or_reported(self, tmp_path):
+        from schist.doctor import check_note_readability
+        (tmp_path / "vault").mkdir()
+        v = self._vault(tmp_path / "vault")
+        outside = tmp_path / "outside.md"
+        outside.write_bytes(b"bad\xff")
+        (v / "notes" / "escaper.md").symlink_to(outside)
+        assert check_note_readability(str(v)).status == "PASS"
+
+    def test_a_symlink_inside_the_vault_is_read(self, tmp_path):
+        from schist.doctor import check_note_readability
+        v = self._vault(tmp_path)
+        (v / "notes" / "real.md").write_bytes(b"bad\xff")
+        (v / "notes" / "alias.md").symlink_to(v / "notes" / "real.md")
+        r = check_note_readability(str(v))
+        assert r.status == "WARN" and "notes/alias.md" in r.message
+
+
 def test_note_readability_finds_non_indexed_invalid_utf8_on_disk(tmp_path):
     from schist.doctor import check_note_readability
 
