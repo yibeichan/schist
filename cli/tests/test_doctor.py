@@ -6859,3 +6859,34 @@ class TestMcpServerPathResolution:
         self._config(tmp_path, monkeypatch, {
             "command": "node", "args": ["dist/index.js"], "cwd": str(tmp_path / "pkg")})
         assert check_mcp_connections_rule(None).status == "PASS"
+
+    @pytest.mark.parametrize("args", [
+        ["-p", "@schist/mcp-server", "-p", "evil", "bin"],
+        ["--package=@schist/mcp-server", "evil-bin"],
+        ["-p", "@schist/mcp-server", "evil-bin"],
+    ])
+    def test_npx_needs_every_package_and_the_binary_to_be_schists(self, tmp_path, monkeypatch, args):
+        """npx runs the named binary from the listed packages: another
+        package, or another binary, is not the schist server, so the npm
+        global install says nothing about it."""
+        from schist.ingest import CONNECTIONS_RULE_VERSION
+        from schist.doctor import check_mcp_connections_rule
+
+        dist = self._dist(tmp_path, CONNECTIONS_RULE_VERSION)
+        self._config(tmp_path, monkeypatch, {"command": "npx", "args": args},
+                     npm_global=dist / "index.js")
+        assert check_mcp_connections_rule(None).status == "WARN"
+
+    @pytest.mark.parametrize("args", [
+        ["@schist/mcp-server"],
+        ["-y", "@schist/mcp-server"],
+        ["-p", "@schist/mcp-server", "schist-memory"],
+    ])
+    def test_npx_of_the_schist_package_still_reads_the_global_install(self, tmp_path, monkeypatch, args):
+        from schist.ingest import CONNECTIONS_RULE_VERSION
+        from schist.doctor import check_mcp_connections_rule
+
+        dist = self._dist(tmp_path, CONNECTIONS_RULE_VERSION)
+        self._config(tmp_path, monkeypatch, {"command": "npx", "args": args},
+                     npm_global=dist / "index.js")
+        assert check_mcp_connections_rule(None).status == "PASS"

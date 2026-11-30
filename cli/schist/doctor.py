@@ -3612,6 +3612,11 @@ _NODE_NO_SCRIPT_OPTIONS = frozenset({
 })
 
 
+# Binaries the schist packages install; with `npx -p <package> <bin>` only
+# these run schist's own code.
+_SCHIST_BIN_NAMES = frozenset({"schist-memory", "schist-mcp-server", "schist-mcp"})
+
+
 def _unwrap_env(command: str, args: list) -> tuple[str, list]:
     """The command and args an `env` wrapper runs: `env [-i] [-u NAME]
     [NAME=VALUE ...] node dist/index.js` runs `node dist/index.js`. Any other
@@ -3766,10 +3771,15 @@ def _mcp_server_dist_dir(entry: dict) -> Optional[Path]:
         if not packages and len(positional) > 1 and positional[0] in _NODE_RUNNERS:
             # `npx tsx <script>`: the script is the server.
             return dist_of(Path(positional[1]))
-        if runner != "npx" or not any(
-            _SCHIST_NPM_SPEC.fullmatch(p) for p in packages or positional[:1]
+        specs = packages or positional[:1]
+        if runner != "npx" or not specs or not all(
+            _SCHIST_NPM_SPEC.fullmatch(p) for p in specs
         ):
-            # bunx and pnpx run their own cache, not the npm global tree.
+            # bunx and pnpx run their own cache, not the npm global tree;
+            # another package among the -p values is not the schist server.
+            return None
+        if packages and positional and positional[0] not in _SCHIST_BIN_NAMES:
+            # `npx -p @schist/mcp-server other-bin` runs another binary.
             return None
         from .mcp_locate import _npm_global_entry
 
