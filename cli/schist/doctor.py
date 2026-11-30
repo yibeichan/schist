@@ -3678,7 +3678,7 @@ def _node_script(args: list, runner: str = "node") -> Optional[str]:
     neither an option nor the value of one. Options are read only up to
     that argument (what follows is the script's own arguments), except
     that when it is not an existing file (`bun run x.ts`, `tsx watch
-    x.ts`; only for bun, tsx and ts-node, whose first argument may be a
+    x.ts`; only for bun and tsx, whose first argument may be a
     subcommand) the first later argument with a script suffix is taken. For
     node the first argument is the script, so a missing one stays missing. Long
     option names are compared with `_` read as `-`, as node does. None
@@ -3715,7 +3715,7 @@ def _node_script(args: list, runner: str = "node") -> Optional[str]:
             return first
     except (OSError, ValueError):
         return first
-    if runner not in ("bun", "tsx", "ts-node"):
+    if runner not in ("bun", "tsx"):
         return first
     return next((a for a in later if a.endswith(_SCRIPT_SUFFIXES)), first)
 

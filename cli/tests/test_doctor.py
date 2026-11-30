@@ -6895,3 +6895,14 @@ class TestMcpServerPathResolution:
         self._config(tmp_path, monkeypatch, {"command": "npx", "args": args},
                      npm_global=dist / "index.js")
         assert check_mcp_connections_rule(None).status == "WARN"
+
+    def test_ts_node_does_not_skip_a_missing_script_for_a_later_argument(self, tmp_path, monkeypatch):
+        from schist.ingest import CONNECTIONS_RULE_VERSION
+        from schist.doctor import check_mcp_connections_rule
+
+        dist = self._dist(tmp_path, CONNECTIONS_RULE_VERSION)
+        self._config(tmp_path, monkeypatch, {
+            "command": "ts-node",
+            "args": [str(tmp_path / "missing" / "gone.ts"), str(dist / "index.js")],
+        })
+        assert check_mcp_connections_rule(None).status == "WARN"
