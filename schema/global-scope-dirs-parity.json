@@ -6,6 +6,7 @@
   {"name": "leading ./ is dropped like ingest's Path().parts", "config": {"directories": ["./notes"]}, "dirs": ["notes"]},
   {"name": "doubled slash inside an entry", "config": {"directories": ["notes//x"]}, "dirs": ["notes"]},
   {"name": "absolute entry dropped", "config": {"directories": ["/etc", "notes"]}, "dirs": ["notes"]},
+  {"name": "double-slash absolute entry dropped", "config": {"directories": ["//notes", "///x", "tools"]}, "dirs": ["tools"]},
   {"name": "dot and dot-dot dropped", "config": {"directories": [".", "..", "../x", "notes"]}, "dirs": ["notes"]},
   {"name": "dot-prefixed dropped", "config": {"directories": [".schist", ".git", "notes"]}, "dirs": ["notes"]},
   {"name": "empty entry dropped", "config": {"directories": ["", "/", "notes"]}, "dirs": ["notes"]},

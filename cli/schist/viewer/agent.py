@@ -294,10 +294,13 @@ def related(db: sqlite3.Connection, node_id: str) -> dict:
 
 
 def find_concepts(db: sqlite3.Connection, query: str) -> dict:
-    pat = f'%{(query or "").strip().lower()}%'
+    # % and _ are LIKE wildcards; the model's text is a literal substring.
+    raw = (query or '').strip().lower()
+    pat = '%' + raw.replace('\\', '\\\\').replace('%', '\\%').replace('_', '\\_') + '%'
     rows = db.execute(
         """SELECT slug, title, description FROM concepts
-           WHERE lower(slug) LIKE ? OR lower(title) LIKE ? ORDER BY slug LIMIT 25""",
+           WHERE lower(slug) LIKE ? ESCAPE '\\' OR lower(title) LIKE ? ESCAPE '\\'
+           ORDER BY slug LIMIT 25""",
         (pat, pat)).fetchall()
     return {'concepts': [dict(r) for r in rows]}
 
@@ -320,7 +323,8 @@ UNKNOWN_UID = -1
 
 def listener_uids(port: int, tables=PROC_NET) -> set[int] | None:
     """uids owning a listening socket on `port` at a loopback or wildcard
-    address, from /proc/net/tcp and tcp6. None when the tables do not exist
+    address, from /proc/net/tcp and tcp6; UNKNOWN_UID stands for a listener
+    whose uid field does not parse. None when the tables do not exist
     (macOS), where the check does not apply."""
     uids: set[int] = set()
     found = False
@@ -387,10 +391,15 @@ class Agent:
             return {'available': False, 'model': self.model, 'reason': reason}
         try:
             with self._open(f'{self.ollama_url}/api/tags', timeout=3) as r:
-                names = {m.get('name') for m in json.load(r).get('models', [])}
-        except (urllib.error.URLError, OSError, ValueError):
+                data = json.load(r)
+        except (urllib.error.URLError, OSError, ValueError, AttributeError):
             return {'available': False, 'model': self.model,
                     'reason': f'Ollama is not running at {self.ollama_url}'}
+        # Whatever answers on the port may not be Ollama: take only the shape
+        # {"models": [{"name": "<str>"}, ...]} and ignore the rest.
+        models = data.get('models') if isinstance(data, dict) else None
+        names = {m['name'] for m in models if isinstance(m, dict) and isinstance(m.get('name'), str)
+                 } if isinstance(models, list) else set()
         if _with_tag(self.model) not in {_with_tag(n) for n in names if n}:
             return {'available': False, 'model': self.model,
                     'reason': f'model not pulled: run `ollama pull {self.model}`'}
@@ -476,7 +485,11 @@ class Agent:
         msgs += [{'role': m['role'], 'content': str(m['content'])} for m in history
                  if m.get('role') in ('user', 'assistant')]
         question = next((m['content'] for m in reversed(msgs) if m['role'] == 'user'), '')
-        st = self.status()
+        try:
+            st = self.status()
+        except Exception as e:
+            yield {'type': 'error', 'message': f'cannot check Ollama: {type(e).__name__}: {e}'}
+            return
         if not st['available']:
             yield {'type': 'error', 'message': st['reason']}
             return

@@ -1475,7 +1475,7 @@ def scope_dirs_from_config(raw: object) -> list[str] | None:
         if not parts:
             continue
         top = parts[0]
-        if (top in ("/", "..") or top.startswith(".")
+        if (top.startswith("/") or top == ".." or top.startswith(".")
                 or any(c in _PATHSPEC_SPECIAL_CHARS for c in top)):
             continue
         if top not in kept:

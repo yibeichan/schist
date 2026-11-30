@@ -119,6 +119,17 @@ class TestReadTools:
         assert note['title'] == 'Vault write lock' and note['concepts'] == ['locking']
         assert 'error' in agent_mod.read_note(ro, 'notes/nope.md')
 
+    @pytest.mark.parametrize('query', ['%', '_', '%%', 'lock%', 'l_cking'])
+    def test_find_concepts_treats_like_wildcards_literally(self, ro, query):
+        assert agent_mod.find_concepts(ro, query)['concepts'] == []
+
+    def test_find_concepts_escapes_the_escape_character(self, ro):
+        assert agent_mod.find_concepts(ro, chr(92))['concepts'] == []
+        assert agent_mod.find_concepts(ro, 'l' + chr(92) + 'ocking')['concepts'] == []
+
+    def test_find_concepts_still_matches_substrings(self, ro):
+        assert [c['slug'] for c in agent_mod.find_concepts(ro, 'LOCK')['concepts']] == ['locking']
+
     def test_related_both_directions(self, ro):
         out = agent_mod.related(ro, 'notes/sync.md')['connections']
         assert {'direction': 'in', 'type': 'related', 'id': 'notes/lock.md',
@@ -151,6 +162,168 @@ class TestReadTools:
 # ---------------------------------------------------------------------------
 
 class TestProposals:
+    def test_list_skips_a_proposal_deleted_while_listing(self, vault, ro, monkeypatch):
+        store = proposals_mod.ProposalStore(vault)
+        first = store.propose_note(ro, title='First', body='b', rationale='r')
+        second = store.propose_note(ro, title='Second', body='b', rationale='r')
+        real = Path.read_text
+
+        def vanishing(self, *a, **k):
+            if self.name == f'{first["id"]}.json':
+                self.unlink()   # a reject or cleanup between glob() and the read
+            return real(self, *a, **k)
+        monkeypatch.setattr(Path, 'read_text', vanishing)
+        assert [x['id'] for x in store.list()] == [second['id']]
+
+    def test_approve_writes_non_ascii_text_intact_under_a_non_utf8_locale(self, vault, ro):
+        """`schist add` receives the title as an argument and the body on
+        stdin. Encoding either with the viewer's locale raised
+        UnicodeEncodeError out of approve() (#794), or committed mojibake."""
+        store = proposals_mod.ProposalStore(vault)
+        p = store.propose_note(ro, title='Café → notes', body='naïve café — →', rationale='r')
+        code = ('import sys, locale; from schist.viewer.proposals import ProposalStore as S; '
+                'assert locale.getencoding().lower() != "utf-8", locale.getencoding(); '
+                'print(S(sys.argv[1]).approve(sys.argv[2])["status"])')
+        env = {**os.environ, 'LC_ALL': 'en_GB.iso885915', 'LANG': 'en_GB.iso885915', 'PYTHONUTF8': '0'}
+        env.pop('PYTHONIOENCODING', None)
+        out = subprocess.run([sys.executable, '-c', code, str(vault), p['id']],
+                             env=env, capture_output=True, text=True)
+        if 'AssertionError' in out.stderr:
+            pytest.skip('no non-UTF-8 locale on this host')
+        assert out.returncode == 0, out.stderr
+        assert out.stdout.strip() == proposals_mod.APPROVED
+        written = list((vault / 'notes').glob('*caf-notes.md'))
+        assert len(written) == 1
+        text = written[0].read_bytes().decode('utf-8')
+        assert 'title: Café → notes' in text and 'naïve café — →' in text
+
+    @pytest.mark.parametrize('title', ['---', '!!!', '...', '→ ←'])
+    def test_a_title_with_no_slug_is_refused_when_filed(self, vault, ro, title):
+        """`schist add` refuses such a title, so a proposal for it could only fail
+        at approval, under a target path no note would get (#760)."""
+        store = proposals_mod.ProposalStore(vault)
+        with pytest.raises(proposals_mod.ProposalError, match='alphanumeric'):
+            store.propose_note(ro, title=title, body='b', rationale='r')
+        assert store.list(status=None) == []
+
+    def test_diff_preview_quotes_a_title_the_way_the_note_is_written(self, vault, ro):
+        """A title holding ': ' is invalid YAML unquoted, and the preview must
+        show the front matter that `schist add` writes (#855)."""
+        import frontmatter
+        import yaml
+        store = proposals_mod.ProposalStore(vault)
+        title = 'Machine Learning: A Primer'
+        p = store.propose_note(ro, title=title, body='Line one.\nLine two.', rationale='r',
+                               tags=['ml', 'intro'], concepts=['locking'])
+        lines = [ln[1:] for ln in p['diff'].splitlines()]
+        assert lines[0] == '---' and lines.index('---', 1) > 1
+        end = lines.index('---', 1)
+        meta = yaml.safe_load('\n'.join(lines[1:end]))
+        assert meta == {'title': title, 'status': 'draft', 'tags': ['ml', 'intro'],
+                        'concepts': ['locking']}
+        assert lines[end + 1:] == ['', 'Line one.', 'Line two.']
+        done = store.approve(p['id'])
+        assert done['status'] == proposals_mod.APPROVED, done['output']
+        written = frontmatter.load(next((vault / 'notes').glob('*machine-learning*')))
+        assert written['title'] == title
+
+    def test_approve_passes_utf8_to_the_child_without_a_locale(self, vault, ro):
+        """What the locale test above checks, without needing a locale the CI
+        image lacks: UTF-8 pipes, a UTF-8 child, UTF-8 bytes for typed values."""
+        store = proposals_mod.ProposalStore(vault)
+        p = store.propose_note(ro, title='Café → notes', body='b', rationale='r',
+                               tags=['é'], concepts=['locking'])
+        seen = {}
+
+        def record(cmd, **kw):
+            seen['cmd'], seen['kw'] = cmd, kw
+            return subprocess.CompletedProcess(cmd, 0, '', '')
+        store.approve(p['id'], runner=record)
+        assert seen['kw']['encoding'] == 'utf-8'
+        assert seen['kw']['env']['PYTHONUTF8'] == '1'
+        assert seen['kw']['env']['PYTHONIOENCODING'] == 'utf-8'
+        assert '--title='.encode() + 'Café → notes'.encode('utf-8') in seen['cmd']
+        assert '--tags='.encode() + 'é'.encode('utf-8') in seen['cmd']
+
+    @pytest.mark.parametrize('env_extra', [
+        {'LC_ALL': 'C', 'LANG': 'C', 'PYTHONUTF8': '0', 'PYTHONCOERCECLOCALE': '0'},
+        {'PYTHONIOENCODING': 'latin-1'},
+    ], ids=['ascii-locale', 'pythonioencoding'])
+    def test_approve_commits_utf8_under_a_hostile_environment(self, vault, ro, env_extra):
+        """An ASCII locale with no UTF-8 coercion, or a PYTHONIOENCODING the
+        viewer inherited, must not change what is committed (#794)."""
+        store = proposals_mod.ProposalStore(vault)
+        p = store.propose_note(ro, title='Café → notes', body='naïve café — →', rationale='r')
+        code = ('import sys; from schist.viewer.proposals import ProposalStore as S; '
+                'print(S(sys.argv[1]).approve(sys.argv[2])["status"])')
+        env = {**os.environ, 'PYTHONUTF8': '0', **env_extra}
+        out = subprocess.run([sys.executable, '-c', code, str(vault), p['id']],
+                             env=env, capture_output=True)
+        assert out.returncode == 0, out.stderr.decode('utf-8', 'replace')
+        assert out.stdout.decode().strip() == proposals_mod.APPROVED
+        written = list((vault / 'notes').glob('*caf-notes.md'))
+        assert len(written) == 1
+        text = written[0].read_bytes().decode('utf-8')
+        assert 'title: Café → notes' in text and 'naïve café — →' in text
+
+    def test_private_dir_skips_a_file_deleted_while_scanning(self, vault, ro, monkeypatch):
+        store = proposals_mod.ProposalStore(vault)
+        first = store.propose_note(ro, title='First', body='b', rationale='r')
+        second = store.propose_note(ro, title='Second', body='b', rationale='r')
+        real = Path.lstat
+
+        def vanishing(self, *a, **k):
+            if self.name == f'{first["id"]}.json':
+                self.unlink()
+            return real(self, *a, **k)
+        monkeypatch.setattr(Path, 'lstat', vanishing)
+        assert [x['id'] for x in store.list()] == [second['id']]
+
+    @pytest.mark.parametrize('title', ['2026-01-01 notes', '2026-01-01', ' 2026-01-01-x '])
+    def test_a_date_prefixed_title_is_refused_when_filed(self, vault, ro, title):
+        store = proposals_mod.ProposalStore(vault)
+        with pytest.raises(proposals_mod.ProposalError, match='YYYY-MM-DD'):
+            store.propose_note(ro, title=title, body='b', rationale='r')
+        assert store.list(status=None) == []
+
+    @pytest.mark.parametrize('kw', [
+        {'title': 'a\x00b'}, {'title': 'a\udc80b'}, {'tags': ['x\x00']},
+        {'tags': ['x\ud800']}, {'body': 'b\udc80'},
+        {'rationale': 'r\udc80'}, {'question': 'q\udc80'},
+    ])
+    def test_text_that_cannot_reach_schist_add_is_refused_when_filed(self, vault, ro, kw):
+        store = proposals_mod.ProposalStore(vault)
+        args = {'title': 'T', 'body': 'b', 'rationale': 'r', **kw}
+        with pytest.raises(proposals_mod.ProposalError, match='NUL|surrogate'):
+            store.propose_note(ro, **args)
+        assert store.list(status=None) == []
+
+    @pytest.mark.parametrize('kw', [
+        {'context': 'c\x00d'}, {'context': 'c\udc80'}, {'rationale': 'r\udc80'}, {'question': 'q\udc80'},
+    ])
+    def test_a_link_proposal_refuses_text_that_cannot_reach_schist_link(self, vault, ro, kw):
+        store = proposals_mod.ProposalStore(vault)
+        args = {'source': 'notes/sync.md', 'target': 'locking', 'type': 'supports',
+                'rationale': 'r', **kw}
+        with pytest.raises(proposals_mod.ProposalError, match='NUL|surrogate'):
+            store.propose_link(ro, **args)
+        assert store.list(status=None) == []
+
+    @pytest.mark.parametrize('tags', [['#'], ['#', '##']])
+    def test_tags_that_all_normalize_to_nothing_are_refused_when_filed(self, vault, ro, tags):
+        """`schist add --tags "#"` exits 1, so a proposal carrying only such
+        tags could only fail at approval."""
+        store = proposals_mod.ProposalStore(vault)
+        with pytest.raises(proposals_mod.ProposalError, match='only "#"'):
+            store.propose_note(ro, title='T', body='b', rationale='r', tags=tags)
+        assert store.list(status=None) == []
+
+    def test_an_empty_tag_beside_a_real_one_still_files_and_approves(self, vault, ro):
+        store = proposals_mod.ProposalStore(vault)
+        p = store.propose_note(ro, title='Tagged', body='b', rationale='r', tags=['#', 'ok'])
+        done = store.approve(p['id'])
+        assert done['status'] == proposals_mod.APPROVED, done['output']
+
     def test_note_validation(self, vault, ro):
         store = proposals_mod.ProposalStore(vault)
         with pytest.raises(proposals_mod.ProposalError, match='directory'):
@@ -259,6 +432,28 @@ class TestProposals:
         assert 'new body' in (vault / done['written_path']).read_text()
         assert store.get(p['id'])['written_path'] == done['written_path']
 
+    def test_day_old_proposal_lists_and_writes_the_same_path(self, vault, ro, monkeypatch):
+        """`schist add` dates the file when it runs, not when the proposal was filed."""
+        import datetime as dt
+        yesterday = dt.date.today() - dt.timedelta(days=1)
+
+        class Yesterday(dt.date):
+            @classmethod
+            def today(cls):
+                return yesterday
+        store = proposals_mod.ProposalStore(vault)
+        with monkeypatch.context() as m:
+            m.setattr(proposals_mod, 'date', Yesterday)
+            p = store.propose_note(ro, title='Day old', body='b', rationale='r')
+        assert p['target'] == f'notes/{yesterday.isoformat()}-day-old.md'
+        listed = [x for x in store.list() if x['id'] == p['id']][0]
+        today = dt.date.today().isoformat()
+        assert listed['target'] == f'notes/{today}-day-old.md'
+        done = store.approve(p['id'])
+        assert done['status'] == proposals_mod.APPROVED, done['output']
+        assert done['written_path'] == listed['target']
+        assert (vault / done['written_path']).exists()
+
     def test_success_with_warning_keeps_path_and_output(self, vault, ro):
         store = proposals_mod.ProposalStore(vault)
         p = store.propose_note(ro, title='Warn', body='b', rationale='r')
@@ -309,7 +504,7 @@ class TestProposals:
             raise subprocess.TimeoutExpired(cmd, kw['timeout'])
         done = store.approve(p['id'], runner=hang)
         assert done['status'] == proposals_mod.FAILED
-        assert 'check the vault before approving again' in done['output']
+        assert 'check the vault (look for notes/*-slow*.md) before approving again' in done['output']
         assert 'written_path' not in done
 
     def test_bad_ids_cannot_escape_the_queue(self, vault):
@@ -425,6 +620,24 @@ class TestAgentLoop:
         assert events[-1] == {'type': 'done'}
         tool_msgs = [m for m in fake.requests[-1]['messages'] if m['role'] == 'tool']
         assert len(tool_msgs) == 3 and 'propose_note failed' in tool_msgs[2]['content']
+
+    @pytest.mark.parametrize('tags', [[], 'text', 3, None, {'models': None}, {'models': 3}, {'models': 'ab'},
+                                      {'models': [{'name': 5}]}, {'models': [{'name': ['x']}]},
+                                      {'models': [None, 3, 'x']}])
+    def test_a_malformed_tags_reply_means_unavailable(self, vault, db_path, tags):
+        def odd(req, timeout=None):
+            return io.BytesIO(json.dumps(tags).encode())
+        agent, _ = self._agent(vault, db_path, odd)
+        assert agent.status()['available'] is False
+        events = list(agent.run([{'role': 'user', 'content': 'hi'}]))
+        assert events[0]['type'] == 'error'
+
+    def test_a_failure_checking_ollama_becomes_an_error_event(self, vault, db_path):
+        def boom(req, timeout=None):
+            raise RuntimeError('odd')
+        agent, _ = self._agent(vault, db_path, boom)
+        events = list(agent.run([{'role': 'user', 'content': 'hi'}]))
+        assert [e['type'] for e in events] == ['error'] and 'odd' in events[0]['message']
 
     def test_ollama_down(self, vault, db_path):
         def down(req, timeout=None):
@@ -553,6 +766,102 @@ class TestServer:
         assert code == 500 and out['ok'] is False and 'timed out' in out['log']
         assert not srv.build_lock.locked() and not srv.staging.exists()
         assert (srv.out / 'index.html').read_bytes() == page
+
+    def test_non_utf8_build_failure_is_reported_not_raised(self, server, monkeypatch):
+        # A note name that is not UTF-8 reaches the build's stderr as raw bytes.
+        srv, base = server
+        real_run = subprocess.run
+        script = "import sys; sys.stderr.buffer.write(b'build failed: bad name \\xff\\xfe\\n'); sys.exit(1)"
+
+        def bad_build(cmd, **kw):
+            if 'build' in cmd:
+                return real_run([sys.executable, '-c', script], **kw)
+            return real_run(cmd, **kw)
+        monkeypatch.setattr(serve_mod.subprocess, 'run', bad_build)
+        code, body = _req(base + '/api/rebuild', 'POST', {'X-Schist-Rebuild': '1'})
+        out = json.loads(body)
+        assert code == 500 and out['ok'] is False and 'bad name' in out['log']
+        assert not srv.build_lock.locked()
+
+    def test_non_utf8_build_output_does_not_fail_a_good_build(self, server, monkeypatch):
+        srv, base = server
+        real_run = subprocess.run
+        script = ("import sys, pathlib; out = pathlib.Path(sys.argv[1]); out.mkdir(parents=True); "
+                  "(out / 'index.html').write_text('<html></html>'); "
+                  "sys.stdout.buffer.write(b'built \\xff\\xfe\\n')")
+
+        def good_build(cmd, **kw):
+            if 'build' in cmd:
+                return real_run([sys.executable, '-c', script, str(srv.staging)], **kw)
+            return real_run(cmd, **kw)
+        monkeypatch.setattr(serve_mod.subprocess, 'run', good_build)
+        code, body = _req(base + '/api/rebuild', 'POST', {'X-Schist-Rebuild': '1'})
+        out = json.loads(body)
+        assert code == 200 and out['ok'] is True and 'built' in out['log']
+
+    def test_non_utf8_git_output_does_not_raise(self, server, monkeypatch):
+        srv, _ = server
+        real_run = subprocess.run
+
+        def odd_git(cmd, **kw):
+            if cmd[0] == 'git':
+                return real_run([sys.executable, '-c',
+                                 "import sys; sys.stdout.buffer.write(b'ab\\xff\\n')"], **kw)
+            return real_run(cmd, **kw)
+        monkeypatch.setattr(serve_mod.subprocess, 'run', odd_git)
+        assert srv.vault_head().startswith('ab')
+
+    def test_startup_removes_stamp_temps_of_dead_processes(self, server):
+        srv, _ = server
+        d = srv.stamp.parent
+        dead = subprocess.Popen([sys.executable, '-c', 'pass']); dead.wait()
+        stale = [d / f'.{n}.{dead.pid}.{tid}.tmp'
+                 for n in (serve_mod.HEAD_STAMP, serve_mod.VIEWER_STAMP) for tid in (1, 2)]
+        live = d / f'.{serve_mod.HEAD_STAMP}.{os.getpid()}.7.tmp'      # a running server's
+        other = d / f'.spoke.yaml.{dead.pid}.1.tmp'                      # not ours
+        young = d / f'.{serve_mod.HEAD_STAMP}.{dead.pid}.9.tmp'         # maybe another host's, in flight
+        for p in (*stale, live, other, young):
+            p.write_text('x')
+        old = time.time() - serve_mod.STALE_TEMP_AGE_S - 60
+        for p in (*stale, live, other):
+            os.utime(p, (old, old))
+        srv.sweep_stale_temps()
+        assert not any(p.exists() for p in stale)
+        assert live.exists() and other.exists() and young.exists() and srv.stamp.exists()
+
+    def test_the_sweep_never_stops_the_server(self, server, monkeypatch):
+        srv, _ = server
+        d = srv.stamp.parent
+        old = time.time() - serve_mod.STALE_TEMP_AGE_S - 60
+        names = [f'.{serve_mod.HEAD_STAMP}.99999999999.1.tmp',        # over 10 digits
+                 f'.{serve_mod.HEAD_STAMP}.9999999999.1.tmp',         # 10 digits, over a C int
+                 f'.{serve_mod.HEAD_STAMP}.{chr(0xb2)}.1.tmp',        # isdigit() but not int()
+                 f'.{serve_mod.HEAD_STAMP}.{chr(0x664)}.1.tmp']       # Arabic-Indic digit
+        for n in names:
+            (d / n).write_text('x'); os.utime(d / n, (old, old))
+        adir = d / f'.{serve_mod.VIEWER_STAMP}.4000000.1.tmp'
+        adir.mkdir()
+        os.utime(adir, (old, old))
+        srv.sweep_stale_temps()
+        assert all((d / n).exists() for n in names) and adir.is_dir()
+        # An unlink that fails is ignored.
+        dead = subprocess.Popen([sys.executable, '-c', 'pass']); dead.wait()
+        stale = d / f'.{serve_mod.HEAD_STAMP}.{dead.pid}.1.tmp'
+        stale.write_text('x'); os.utime(stale, (old, old))
+
+        def deny(self, missing_ok=False):
+            raise PermissionError('read-only')
+        monkeypatch.setattr(Path, 'unlink', deny)
+        srv.sweep_stale_temps()
+        assert stale.exists()
+
+    def test_the_sweep_survives_an_unreadable_directory(self, server, monkeypatch):
+        srv, _ = server
+
+        def deny(self):
+            raise PermissionError('no')
+        monkeypatch.setattr(Path, 'iterdir', deny)
+        srv.sweep_stale_temps()
 
     def test_rebuild_skip_and_cooldown(self, server):
         _, base = server
@@ -843,6 +1152,21 @@ class TestPullBeforeRebuild:
         finally:
             srv.shutdown(); srv.server_close()
 
+    def test_non_utf8_pull_output_is_reported_not_raised(self, vault, db_path):
+        # A hub or path name that is not UTF-8 reaches stderr as raw bytes.
+        script = ("import sys; sys.stderr.buffer.write(b'Error: pull failed - bad host \\xff\\xfe\\n'); "
+                  "sys.exit(1)")
+
+        def real(cmd, **kw):
+            return subprocess.run([sys.executable, '-c', script], **kw)
+        srv, base = _spoke_server(vault, db_path, real)
+        try:
+            code, body = self._rebuild(base)
+            assert code == 200 and body['pull']['ok'] is False
+            assert 'bad host' in body['pull']['message']
+        finally:
+            srv.shutdown(); srv.server_close()
+
     def test_no_pull_and_non_spokes_do_not_pull(self, vault, db_path, server):
         fake = FakePull()
         srv, base = _spoke_server(vault, db_path, fake, pull=False)
@@ -1059,8 +1383,9 @@ class TestApproveCommand:
             seen['cmd'], seen['kw'] = cmd, kw
             return subprocess.CompletedProcess(cmd, 0, '', '')
         assert store.approve(p['id'], runner=record)['status'] == proposals_mod.APPROVED
-        assert not any(body in arg for arg in seen['cmd'])
-        assert not any(arg.startswith('--body') for arg in seen['cmd'])
+        argv = [a.decode('utf-8') if isinstance(a, bytes) else a for a in seen['cmd']]  # #794
+        assert not any(body in arg for arg in argv)
+        assert not any(arg.startswith('--body') for arg in argv)
         assert seen['kw']['input'] == body and 'stdin' not in seen['kw']
 
     def test_link_gets_empty_stdin(self, vault, ro):
@@ -1164,6 +1489,13 @@ class TestStartupBuild:
         _startup(srv.vault, srv.db, monkeypatch, capsys, lambda self: calls.append(1) or (True, ''))
         assert calls == [1]
 
+    def test_startup_sweeps_stale_temps(self, server, monkeypatch, capsys):
+        srv, _ = server
+        calls = []
+        monkeypatch.setattr(serve_mod.ViewerServer, 'sweep_stale_temps', lambda self: calls.append(1))
+        _startup(srv.vault, srv.db, monkeypatch, capsys, lambda self: (True, ''))
+        assert calls == [1]
+
     def test_a_failed_upgrade_rebuild_still_serves_the_old_site(self, server, monkeypatch, capsys):
         srv, _ = server
         srv.viewer_stamp.unlink()
@@ -1227,6 +1559,30 @@ class TestOllamaPortOwner:
     def test_other_ports_and_addresses_are_ignored(self, vault, db_path, tmp_path):
         rows = [('0100007F', 8080, '0A', os.getuid() + 1), ('0A00000A', 11434, '0A', os.getuid() + 1)]
         assert self._agent(vault, db_path, tmp_path, v4_rows=rows).status()['available'] is True
+
+    def test_a_row_whose_port_does_not_parse_is_skipped(self, vault, db_path, tmp_path):
+        agent = self._agent(vault, db_path, tmp_path)
+        table = tmp_path / 'tcp'
+        table.write_text('header\n   0: 0100007F:ZZZZ 00000000:0000 0A 00000000:00000000 '
+                         '00:00000000 00000000 1 0 1 1 0 100 0 0 10 0\n')
+        agent.proc_net = (str(table),)
+        assert agent.status()['available'] is True
+
+    def test_a_loopback_listener_on_our_port_with_an_unreadable_uid_is_refused(self, vault, db_path, tmp_path):
+        agent = self._agent(vault, db_path, tmp_path)
+        table = tmp_path / 'tcp'
+        table.write_text('header\n   0: 0100007F:2CAA 00000000:0000 0A 00000000:00000000 '
+                         '00:00000000 00000000 nan 0 1 1 0 100 0 0 10 0\n')
+        agent.proc_net = (str(table),)
+        st = agent.status()
+        assert st['available'] is False and 'cannot tell which user' in st['reason']
+
+    def test_a_proc_table_that_is_not_text_is_skipped(self, vault, db_path, tmp_path):
+        agent = self._agent(vault, db_path, tmp_path)
+        table = tmp_path / 'tcp'
+        table.write_bytes(b'header\n\xff\xfe\x80 not utf-8\n')
+        agent.proc_net = (str(table),)
+        assert agent.status()['available'] is True
 
     def test_no_proc_table_means_no_check(self, vault, db_path, tmp_path):
         agent = agent_mod.Agent(db_path, proposals_mod.ProposalStore(vault), opener=FakeOllama([]))
@@ -1298,6 +1654,29 @@ class TestStandards:
     def test_no_standards_means_no_requirement(self, vault, ro):
         p = proposals_mod.ProposalStore(vault).propose_note(ro, title='T', body='b', rationale='r')
         assert p['checked_standards'] == []
+
+    @pytest.mark.parametrize('save_standard', [False, True])
+    def test_reject_refuses_an_unencodable_reason(self, vault, ro, save_standard):
+        store = proposals_mod.ProposalStore(vault)
+        proposal = store.propose_note(ro, title='Draft', body='b', rationale='r')
+
+        with pytest.raises(proposals_mod.ProposalError, match='reason.*surrogate'):
+            store.reject(proposal['id'], reason='unpaired \udc80', save_standard=save_standard)
+
+        assert store.get(proposal['id'])['status'] == proposals_mod.PENDING
+
+    def test_saved_standard_refuses_nul_but_plain_rejection_keeps_it(self, vault, ro):
+        store = proposals_mod.ProposalStore(vault)
+        proposal = store.propose_note(ro, title='Draft', body='b', rationale='r')
+        reason = 'first\x00line'
+
+        with pytest.raises(proposals_mod.ProposalError, match='reason.*NUL'):
+            store.reject(proposal['id'], reason=reason, save_standard=True)
+        assert store.get(proposal['id'])['status'] == proposals_mod.PENDING
+
+        rejected = store.reject(proposal['id'], reason=reason)
+        assert rejected['status'] == proposals_mod.REJECTED
+        assert rejected['reason'] == reason
 
     def test_reject_with_a_reason_keeps_it_and_writes_nothing(self, vault, ro):
         store = proposals_mod.ProposalStore(vault)
@@ -1392,11 +1771,30 @@ class TestStandards:
             seen['cmd'], seen['input'] = cmd, kw['input']
             return subprocess.CompletedProcess(cmd, 0, '', '')
         store.reject(p['id'], reason='-' + 'w' * 300, save_standard=True, runner=record)
-        title = next(a for a in seen['cmd'] if a.startswith('--title='))[len('--title='):]
+        argv = [a.decode('utf-8') if isinstance(a, bytes) else a for a in seen['cmd']]
+        title = next(a for a in argv if a.startswith('--title='))[len('--title='):]
         assert len(title) == proposals_mod.MAX_TITLE and title.endswith('…')
         assert title.startswith('Standard: -')
-        assert '--tags=standard,applies-to:notes' in seen['cmd'] and '--dir=notes' in seen['cmd']
+        assert '--tags=standard,applies-to:notes' in argv and '--dir=notes' in argv
         assert seen['input'].startswith('-' + 'w' * 300)
+
+    def test_saving_a_standard_passes_utf8_to_the_child(self, vault, ro):
+        """The standard's `schist add` gets what approve's gets (#794): UTF-8
+        pipes, a UTF-8 child and UTF-8 bytes for the title, so a reason in any
+        script survives a non-UTF-8 locale."""
+        store = proposals_mod.ProposalStore(vault)
+        p = store.propose_note(ro, title='No', body='b', rationale='r')
+        seen = {}
+
+        def record(cmd, **kw):
+            seen['cmd'], seen['kw'] = cmd, kw
+            return subprocess.CompletedProcess(cmd, 0, '', '')
+        store.reject(p['id'], reason='Café → cite the source', save_standard=True, runner=record)
+        assert seen['kw']['encoding'] == 'utf-8'
+        assert seen['kw']['env']['PYTHONUTF8'] == '1'
+        assert seen['kw']['env']['PYTHONIOENCODING'] == 'utf-8'
+        assert 'Standard: Café → cite the source'.join(['--title=', '']).encode('utf-8') in seen['cmd']
+        assert seen['kw']['input'].startswith('Café → cite the source')
 
     def test_saving_a_standard_rechecks_the_acl(self, vault, ro):
         _acl(vault, ['notes'])
@@ -1783,6 +2181,23 @@ class TestReservedTagsAndStandardsDirectory:
         store._save(p)
         with pytest.raises(proposals_mod.ProposalError, match='does not record its directory'):
             store.reject(p['id'], reason='Too vague', save_standard=True, runner=_never)
+        assert store.reject(p['id'], reason='Too vague')['status'] == proposals_mod.REJECTED
+
+    def test_a_directory_with_a_comma_cannot_carry_a_standard(self, vault, ro):
+        """`schist add --tags` splits on commas, so `applies-to:notes,extra` would be
+        written as `applies-to:notes` plus `extra`. Nothing is written; the
+        proposal stays open."""
+        (vault / 'notes,extra').mkdir()
+        (vault / 'schist.yaml').write_text(
+            'connection_types: [related, supports]\n'
+            'directories: [notes, concepts, "notes,extra"]\n',
+            encoding='utf-8')
+        store = proposals_mod.ProposalStore(vault)
+        p = store.propose_note(ro, title='T', body='b', rationale='r', directory='notes,extra')
+        assert p['standards_dir'] == 'notes,extra'
+        with pytest.raises(proposals_mod.ProposalError, match='contains a comma'):
+            store.reject(p['id'], reason='Too vague', save_standard=True, runner=_never)
+        assert store.get(p['id'])['status'] == proposals_mod.PENDING
         assert store.reject(p['id'], reason='Too vague')['status'] == proposals_mod.REJECTED
 
     def test_a_standard_goes_where_the_reviewer_was_shown(self, vault, ro):
