@@ -3398,6 +3398,7 @@ async function readConceptKey(vaultRoot: string, rel: string): Promise<string | 
     let metadata: unknown;
     if (/^-{3,}$/.test(lines[0].trim())) metadata = yamlLoad(lines.slice(1, -1).join("\n"));
     else if (lines[0].trim() === "{") metadata = JSON.parse(header);
+    else if (/^\+{3,}$/.test(lines[0].trim())) return null; // TOML: ingest reads no keys from it
     else throw new Error("unrecognized frontmatter");
     if (!metadata || typeof metadata !== "object" || !("concept" in metadata)) return null;
     return typeof metadata.concept === "string" ? normalizeConceptSlug(metadata.concept)
