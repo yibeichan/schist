@@ -6430,6 +6430,15 @@ class TestSpokeSparseAxes:
         r = check_spoke_sparse_axes(str(v))
         assert r.status == "SKIP" and "schist.yaml" in r.message
 
+    def test_absent_schist_yaml_falls_back_to_the_packaged_axes(self, tmp_path):
+        from schist.doctor import check_spoke_sparse_axes
+        v = self._spoke(tmp_path, "directories: [notes]\n", ["notes"])
+        (v / "schist.yaml").unlink()
+        r = check_spoke_sparse_axes(str(v))
+        # The packaged axes include research, which this cone lacks.
+        assert r.status == "WARN"
+        assert "research" in r.message and "sparse-checkout add" in r.fix
+
     def test_mapping_form_directories_are_the_vaults_axes(self, tmp_path):
         from schist.doctor import check_spoke_sparse_axes
         v = self._spoke(tmp_path, "directories:\n  notes: notes/\n  figures: figures/\n",
