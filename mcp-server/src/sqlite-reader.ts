@@ -824,10 +824,13 @@ export function tryKnownConceptSlugs(vaultRoot: string, slugs: string[]): Set<st
   // Only a missing path is the quiet "no index yet" case. lstat does not follow
   // a symlink, so a dangling link or an unreadable .schist directory (EACCES,
   // ENOTDIR) goes on to the reported branch instead of looking like no index.
+  // The report names the error code and the vault-relative path, not the
+  // message, which would carry the vault's absolute path into the log.
   try {
     fs.lstatSync(dbPath);
   } catch (e) {
-    return (e as NodeJS.ErrnoException).code === "ENOENT" ? null : reportUnreadable(e);
+    const code = (e as NodeJS.ErrnoException).code;
+    return code === "ENOENT" ? null : reportUnreadable(`${code ?? "error"} on .schist/schist.db`);
   }
   try {
     const db = new Database(dbPath, { readonly: true, fileMustExist: true });

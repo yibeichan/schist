@@ -300,7 +300,10 @@ describe("unreadable index states are reported, only a missing path is silent (#
     const spy = jest.spyOn(console, "error").mockImplementation(() => undefined);
     try {
       expect(tryKnownConceptSlugs(vault, ["x"])).toBeNull();
-      expect(spy.mock.calls.filter((c) => String(c[0]).includes("concept existence check"))).toHaveLength(1);
+      const logged = spy.mock.calls.map((c) => String(c[0])).filter((m) => m.includes("concept existence check"));
+      expect(logged).toHaveLength(1);
+      expect(logged[0]).toContain("ENOTDIR on .schist/schist.db");
+      expect(logged[0]).not.toContain(vault);
     } finally {
       spy.mockRestore();
     }
