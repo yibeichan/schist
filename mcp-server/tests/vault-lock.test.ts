@@ -40,6 +40,7 @@ afterAll(() => {
 // A process that was killed but not yet reaped still answers kill(pid, 0). In
 // a container whose PID 1 does not reap orphans, a group-killed background
 // child stays a zombie for good, so liveness reads the state from /proc (#741).
+// /proc is Linux-specific: elsewhere the read fails and this reports "running".
 function isRunning(pid: number): boolean {
   // Only ESRCH means no such process; EPERM means it exists.
   try { process.kill(pid, 0); } catch (e) { if ((e as NodeJS.ErrnoException).code === "ESRCH") return false; }
@@ -118,6 +119,15 @@ test("acquire backstop: an old-style helper that prints only LOCKED still takes 
   const old = writeScript("old-style", "#!/bin/sh\necho LOCKED\nexec cat >/dev/null\n");
   const prev = process.env.SCHIST_LOCK_BIN;
   process.env.SCHIST_LOCK_BIN = old;
+  try {
+    await withVaultLock(vault, 1000, async (h) => { expect(h.crossProcess).toBe(true); });
+  } finally { process.env.SCHIST_LOCK_BIN = prev; }
+}, 30000);
+
+test("acquire: STARTED and LOCKED arriving in one chunk still take the lock", async () => {
+  const both = writeScript("both", "#!/bin/sh\nprintf 'STARTED\\nLOCKED\\n'\nexec cat >/dev/null\n");
+  const prev = process.env.SCHIST_LOCK_BIN;
+  process.env.SCHIST_LOCK_BIN = both;
   try {
     await withVaultLock(vault, 1000, async (h) => { expect(h.crossProcess).toBe(true); });
   } finally { process.env.SCHIST_LOCK_BIN = prev; }

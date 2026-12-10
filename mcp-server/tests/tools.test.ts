@@ -7207,6 +7207,25 @@ esac
   }, 60000);
 
   test.each([
+    ["sync_retry", runSyncRetry, "reason"],
+    ["background recovery", runBackgroundRecovery, "message"],
+  ] as const)("%s skips the abort, naming no holder, when the lock helper stays silent", async (_name, run, field) => {
+    const vault = await makeTempSpokeVault();
+    const { abortLog } = await setUp(vault);
+    const silent = path.join(binDir, "silent-lock");
+    await fs.writeFile(silent, "#!/bin/sh\nexec sleep 60\n", { mode: 0o755 });
+    process.env.SCHIST_LOCK_BIN = silent;
+    process.env.SCHIST_VAULT_LOCK_WAIT_MS = "300";
+    const result = await run(vault);
+    expect(await aborts(abortLog)).toBe(0);
+    const text = String(result[field]);
+    expect(text).toContain("NOT known unchanged");
+    expect(text).toContain("(skipped: ");
+    expect(text).toContain("did not report in time");
+    expect(text).not.toContain("held by");
+  }, 60000);
+
+  test.each([
     ["sync_retry", runSyncRetry],
     ["background recovery", runBackgroundRecovery],
   ] as const)("%s aborts once the lock is free", async (_name, run) => {
