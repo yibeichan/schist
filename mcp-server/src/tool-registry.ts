@@ -222,7 +222,7 @@ export function makeWriteTools(config: VaultConfig) {
     {
       name: "create_concept",
       description:
-        "Create a stable concept node at concepts/<slug>.md. Concept nodes have no date, status, or outgoing Connections section. Auto-commits to git.",
+        "Create a stable concept node at <concepts directory>/<slug>.md (the configured concept directory, `concepts` or `Concepts`). Concept nodes have no date, status, or outgoing Connections section. Auto-commits to git.",
       inputSchema: {
         type: "object" as const,
         properties: {

@@ -3059,7 +3059,7 @@ export async function create_note(
 }
 
 /**
- * Create a stable concept node under concepts/<slug>.md.
+ * Create a stable concept node under <concept dir>/<slug>.md.
  *
  * Concepts are a distinct node type, not document notes in a special folder:
  * they have a caller-chosen stable slug and omit date/status/concepts,
@@ -3083,7 +3083,10 @@ export async function create_concept(
     const syncDirty = await blockWriteIfSyncDirty(vaultRoot);
     if (syncDirty !== null) return syncDirty;
 
-    if (!config.directories.includes("concepts")) {
+    // The concept axis is matched without regard to case (isConceptDirName) and
+    // the note is written under the configured spelling (#939, #932).
+    const conceptDir = config.directories.find((d) => isConceptDirName(d));
+    if (conceptDir === undefined) {
       return {
         error: "VALIDATION_ERROR",
         message: 'Concept creation is disabled because "concepts" is not a configured directory.',
@@ -3134,7 +3137,7 @@ export async function create_concept(
       } satisfies ToolError;
     }
 
-    const relPath = `concepts/${args.slug}.md`;
+    const relPath = `${conceptDir}/${args.slug}.md`;
     const acl = loadVaultAcl(vaultRoot);
     if (acl !== null) {
       const scope = deriveScope(relPath);

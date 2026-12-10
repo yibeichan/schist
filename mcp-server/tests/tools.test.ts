@@ -7457,4 +7457,35 @@ describe("concept guards casefold the top-level directory (#475)", () => {
     expect(res.error).toBe("VALIDATION_ERROR");
     expect(res.message).toContain("Concept frontmatter may only update");
   }, 30000);
+
+  // #939 / #932: create_concept took the literal "concepts" for both the gate
+  // and the write path, so a vault configured with Concepts/ was refused.
+  it.each(["Concepts", "CONCEPTS"])("create_concept writes under the configured %s directory (#939, #932)", async (dirName) => {
+    const vault = await makeTempVault();
+    await fs.writeFile(
+      path.join(vault, "schist.yaml"),
+      `name: Test Vault\nwrite_branch: drafts\ndirectories:\n  - notes\n  - ${dirName}\nstatuses:\n  - draft\n  - final\nconnection_types:\n  - extends\n  - supports\n`,
+    );
+    await execFile("git", ["add", "schist.yaml"], { cwd: vault });
+    await execFile("git", ["commit", "-m", "add concept dir"], { cwd: vault });
+    const config = await loadVaultConfig(vault);
+    const res = await create_concept(
+      vault, { owner: TEST_AGENT, slug: "foo", title: "Foo", body: "b" }, config,
+    ) as { id?: string; path?: string; error?: string; message?: string };
+    expect(res.error).toBeUndefined();
+    expect(res.id).toBe(`${dirName}/foo.md`);
+    expect((await fs.stat(path.join(vault, dirName, "foo.md"))).isFile()).toBe(true);
+    const entries = await fs.readdir(vault);
+    expect(entries.filter((e) => e.toLowerCase() === "concepts")).toEqual([dirName]);
+  }, 30000);
+
+  it("create_concept still refuses when no concept directory is configured", async () => {
+    const vault = await makeTempVault();
+    const config = await loadVaultConfig(vault);
+    const res = await create_concept(
+      vault, { owner: TEST_AGENT, slug: "foo", title: "Foo", body: "b" }, config,
+    ) as { error?: string; message?: string };
+    expect(res.error).toBe("VALIDATION_ERROR");
+    expect(res.message).toContain("not a configured directory");
+  }, 30000);
 });
