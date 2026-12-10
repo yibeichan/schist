@@ -4,7 +4,7 @@
 
 // #940: create_note and update_note refuse concept slugs that do not exist,
 // instead of committing a note whose next ingest mints a stub concept node.
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from "@jest/globals";
+import { afterAll, beforeAll, beforeEach, describe, expect, it, jest } from "@jest/globals";
 import * as fs from "fs/promises";
 import * as os from "os";
 import * as path from "path";
@@ -235,5 +235,36 @@ describe("update_note refuses unknown concept slugs in frontmatter_patch (#940)"
     await fs.rm(path.join(vault, ".schist"), { recursive: true, force: true });
     const res = await patch({ concepts: ["not-indexed-yet"] });
     expect(res.error).toBeUndefined();
+  }, 30000);
+});
+
+describe("an index that cannot answer allows the write and says why only when it was unreadable (#940)", () => {
+  async function createWith(prepare: (v: string) => Promise<void>) {
+    const { vault, config } = await makeVault();
+    await prepare(vault);
+    const spy = jest.spyOn(console, "error").mockImplementation(() => undefined);
+    try {
+      const res = await create_note(
+        vault, { owner: TEST_AGENT, title: "T", body: "b", concepts: ["not-indexed-yet"] }, config,
+      ) as Res;
+      return { res, logged: spy.mock.calls.map((c) => String(c[0])).filter((m) => m.includes("concept existence check")) };
+    } finally {
+      spy.mockRestore();
+    }
+  }
+
+  it("is silent without a database or without a concepts table", async () => {
+    expect((await createWith(async () => undefined)).logged).toEqual([]);
+    expect((await createWith((v) => seedIndex(v, [], false))).logged).toEqual([]);
+  }, 30000);
+
+  it("logs the error once and allows the write when the database cannot be read", async () => {
+    const { res, logged } = await createWith(async (v) => {
+      await fs.mkdir(path.join(v, ".schist"), { recursive: true });
+      await fs.writeFile(path.join(v, ".schist", "schist.db"), "this is not a sqlite database".repeat(20));
+    });
+    expect(res.error).toBeUndefined();
+    expect(logged).toHaveLength(1);
+    expect(logged[0]).toContain("could not be read");
   }, 30000);
 });

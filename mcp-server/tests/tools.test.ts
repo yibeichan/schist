@@ -5379,6 +5379,18 @@ describe("delete_note", () => {
         "[ 'concept' . a ]\na = 1",
         "[[ concept ]]\na = 1",
       ].map((line): Case => ({ files: { "notes/toml.md": `+++\ntitle = 'T'\n${line}\n+++\nb\n`, "concepts/x.md": plain }, slug: "x", deleted: "concepts/x.md", owner: false }))),
+      // #934: ingest's TOML reader is Python, whose whitespace includes U+0085
+      // and U+001C-U+001F (JS `\s` has neither), so a key spelled with one still
+      // claims. A line padded with a long whitespace run claims nothing.
+      ...(["\u0085", "\u001c", "\u001d", "\u001e", "\u001f"].flatMap((c) => [
+        `concept${c}= "foo"`,
+        `${c}concept = "foo"`,
+        `"concept"${c}= 1`,
+        `[${c}concept${c}]\na = 1`,
+        `concept${c}.sub = 1`,
+        `concept =${c}"foo"`,
+      ].map((line): Case => ({ files: { "notes/toml.md": `+++\ntitle = 'T'\n${line}\n+++\nb\n`, "concepts/x.md": plain }, slug: "x", deleted: "concepts/x.md", owner: false })))),
+      { files: { "notes/toml.md": `+++\ntitle = 'T'\n${" ".repeat(30000)}x = 1\n${"\u0085".repeat(10000)}y = 2\n+++\nb\n`, "concepts/x.md": plain }, slug: "x", deleted: "concepts/x.md", owner: true },
     ];
     return cases;
   })();
@@ -7488,4 +7500,40 @@ describe("concept guards casefold the top-level directory (#475)", () => {
     expect(res.error).toBe("VALIDATION_ERROR");
     expect(res.message).toContain("not a configured directory");
   }, 30000);
+});
+
+// ---------------------------------------------------------------------------
+// TOML claimant line check: Python whitespace and linear time (#934)
+// ---------------------------------------------------------------------------
+
+describe("tomlLineMayClaimConcept", () => {
+  it("reads U+0085 and U+001C-U+001F as whitespace, as the Python TOML reader does", async () => {
+    const { tomlLineMayClaimConcept } = await import("../src/tools.js");
+    for (const c of ["\u0085", "\u001c", "\u001d", "\u001e", "\u001f"]) {
+      for (const line of [`concept${c}= 1`, `${c}concept = 1`, `"concept"${c}= 1`, `[${c}concept${c}]`, `concept${c}.a = 1`]) {
+        expect([c.charCodeAt(0), line, tomlLineMayClaimConcept(line)]).toEqual([c.charCodeAt(0), line, true]);
+      }
+    }
+  });
+
+  it.each([
+    ["spaces then a key", " ".repeat(65536) + "x = 1"],
+    ["spaces then an unterminated quote", " ".repeat(65536) + '"abc'],
+    ["spaces after a bracket", "[" + " ".repeat(65536) + "x]"],
+    ["spaces only", " ".repeat(65536)],
+    ["U+0085 then a key", "\u0085".repeat(32768) + "x = 1"],
+    ["a quote and many spaces", '"' + " ".repeat(65536)],
+  ])("takes linear time on a padded line that claims nothing: %s", async (_label, line) => {
+    const { tomlLineMayClaimConcept } = await import("../src/tools.js");
+    const start = performance.now();
+    const result = tomlLineMayClaimConcept(line);
+    expect(performance.now() - start).toBeLessThan(200);
+    expect(result).toBe(false);
+  });
+
+  it("still finds the key after a long padding", async () => {
+    const { tomlLineMayClaimConcept } = await import("../src/tools.js");
+    expect(tomlLineMayClaimConcept(" ".repeat(65536) + "concept = 1")).toBe(true);
+    expect(tomlLineMayClaimConcept("\u0085".repeat(32768) + "[concept]")).toBe(true);
+  });
 });

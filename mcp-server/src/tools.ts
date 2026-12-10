@@ -11,7 +11,7 @@ import { load as yamlLoad } from "js-yaml";
 import * as sqliteReader from "./sqlite-reader.js";
 import { writeNote, rewriteNote, updateNote, deleteNote, writeMutex, vaultLockWaitMs } from "./git-writer.js";
 import { withVaultLock, VaultLockTimeout, VaultLockFailed } from "./vault-lock.js";
-import { buildNote, buildConnectionLine, insertConnectionLine, parseNote, parseNoteForRewrite, frontmatterLength, hasNonYamlOpener, SLUG_WS_CHARS, containsLineBoundary, isRoundTrippableTarget, hasConnectionsHeading, trimConnectionWs, splitConnectionLines, normalizeNewlines, scanConnections, scanNoteConnections, connectionsProblemOf, verifyNoteConnections, isBlank, decodeNoteBytes, NoteDecodeError, ConnectionWriteError, FrontmatterSplitError, isIndexableConnectionType } from "./markdown-parser.js";
+import { PY_WHITESPACE, buildNote, buildConnectionLine, insertConnectionLine, parseNote, parseNoteForRewrite, frontmatterLength, hasNonYamlOpener, SLUG_WS_CHARS, containsLineBoundary, isRoundTrippableTarget, hasConnectionsHeading, trimConnectionWs, splitConnectionLines, normalizeNewlines, scanConnections, scanNoteConnections, connectionsProblemOf, verifyNoteConnections, isBlank, decodeNoteBytes, NoteDecodeError, ConnectionWriteError, FrontmatterSplitError, isIndexableConnectionType } from "./markdown-parser.js";
 import type { Connection } from "./types.js";
 import { validateOwner, resolveActiveOwner } from "./agent-identity.js";
 import { isConceptDirName, noteIdShapeError } from "./note-id.js";
@@ -3369,28 +3369,63 @@ async function conceptFiles(vaultRoot: string, dirs: string[]): Promise<ConceptA
 // Enough for any real frontmatter block; a note is not read past this.
 const CLAIMANT_HEAD_BYTES = 64 * 1024;
 
-// A line of a TOML frontmatter block that could set the top-level `concept`
-// key, so the file may claim a concept slug. Three shapes, each over-matching
-// on purpose (a false claimant only leaves a stale reference; a missed one
-// would strip a reference that still resolves):
-//   - a key line whose first dotted part is `concept` (bare or quoted):
-//     `concept = 'x'`, `"concept" = 'x'`, `concept.sub = 1`;
-//   - a table or array-of-tables header whose first part is `concept`:
-//     `[concept]`, `[ "concept" . a ]`, `[[concept]]`;
-//   - a quoted key or header part with a backslash escape, which can spell
-//     `concept` without containing it literally (a unicode escape for "e").
-// Case is ignored although TOML keys are case-sensitive. `concept` in a value,
-// a comment, a longer key (`concept-x`), an inline table or a nested table
-// (`[tool.concept]`) does not match.
-const TOML_CONCEPT_PART = String.raw`(?:concept|"concept"|'concept')`;
-const TOML_CONCEPT_LINE = new RegExp(
-  String.raw`^\s*(?:` +
-    String.raw`${TOML_CONCEPT_PART}\s*[=.]` +
-    String.raw`|\[\[?\s*${TOML_CONCEPT_PART}\s*(?:[\].]|$)` +
-    String.raw`|\[{0,2}\s*"[^"\n]*\\` +
-    String.raw`)`,
-  "i",
-);
+/**
+ * Whether a line of a TOML frontmatter block could set the top-level `concept`
+ * key, so the file may claim a concept slug. Shapes, each over-matching on
+ * purpose (a false claimant only leaves a stale reference; a missed one would
+ * strip a reference that still resolves):
+ *   - a key line whose first dotted part is `concept` (bare or quoted):
+ *     `concept = 'x'`, `"concept" = 'x'`, `concept.sub = 1`;
+ *   - a table or array-of-tables header whose first part is `concept`:
+ *     `[concept]`, `[ "concept" . a ]`, `[[concept]]`;
+ *   - a quoted key or header part with a backslash escape, which can spell
+ *     `concept` without containing it literally (a unicode escape for "e").
+ * Whitespace is Python's (PY_WHITESPACE: it has U+0085 and U+001C-U+001F, which
+ * JS `\s` lacks), because ingest's TOML reader is Python. Case is ignored
+ * although TOML keys are case-sensitive. `concept` in a value, a comment, a
+ * longer key (`concept-x`), an inline table or a nested table
+ * (`[tool.concept]`) does not match. One left-to-right pass, so the cost is
+ * linear in the line however it is padded (a regex with `\s*` before an
+ * optional token backtracks quadratically on a long whitespace run).
+ */
+export function tomlLineMayClaimConcept(line: string): boolean {
+  const n = line.length;
+  const skipWs = (from: number): number => {
+    let i = from;
+    while (i < n && PY_WHITESPACE.includes(line[i])) i++;
+    return i;
+  };
+  let i = skipWs(0);
+  let header = false;
+  if (line[i] === "[") {
+    header = true;
+    i++;
+    if (line[i] === "[") i++;
+    i = skipWs(i);
+  }
+  // The first key part: quoted (an escape anywhere before its end claims) or bare.
+  let part: string;
+  if (line[i] === '"' || line[i] === "'") {
+    const quote = line[i];
+    let j = i + 1;
+    while (j < n && line[j] !== quote) {
+      if (quote === '"' && line[j] === "\\") return true;
+      j++;
+    }
+    if (j >= n) return false; // unterminated: no key part
+    part = line.slice(i + 1, j);
+    i = j + 1;
+  } else {
+    let j = i;
+    while (j < n && /[A-Za-z0-9_-]/.test(line[j])) j++;
+    part = line.slice(i, j);
+    i = j;
+  }
+  if (part.toLowerCase() !== "concept") return false;
+  i = skipWs(i);
+  if (header) return i >= n || line[i] === "]" || line[i] === ".";
+  return line[i] === "=" || line[i] === ".";
+}
 
 /**
  * The `concept:` key of a regular file inside the vault, from its first
@@ -3434,9 +3469,9 @@ async function readConceptKey(vaultRoot: string, rel: string): Promise<string | 
       // python-frontmatter reads a TOML block only when its `toml` package is
       // installed in the ingest environment. A block with no line that could
       // set the top-level `concept` key claims nothing either way; any line
-      // that could (see TOML_CONCEPT_LINE) keeps the throw so the file counts
+      // that could (see tomlLineMayClaimConcept) keeps the throw so the file counts
       // as a claimant. The word in a value, a comment or a longer key does not.
-      if (lines.slice(1, -1).some((l) => TOML_CONCEPT_LINE.test(l))) throw new Error("unrecognized frontmatter");
+      if (lines.slice(1, -1).some(tomlLineMayClaimConcept)) throw new Error("unrecognized frontmatter");
       return null;
     }
     else throw new Error("unrecognized frontmatter");
