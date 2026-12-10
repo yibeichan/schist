@@ -187,7 +187,7 @@ export function makeWriteTools(config: VaultConfig) {
           title: { type: "string" },
           body: { type: "string" },
           tags: { type: "array", items: { type: "string" } },
-          concepts: { type: "array", items: { type: "string" } },
+          concepts: { type: "array", items: { type: "string" }, description: "Optional. Slugs of existing concepts (find them with list_concepts, or create one with create_concept first). A slug with no concept in the index is refused; the check is skipped while the index is unavailable." },
           status: { type: "string", enum: config.statuses },
           connections: {
             type: "array",
@@ -255,7 +255,7 @@ export function makeWriteTools(config: VaultConfig) {
           body: { type: "string", description: "Optional. Replaces the markdown body verbatim, including any '## Connections' section." },
           frontmatter_patch: {
             type: "object",
-            description: "Optional. Shallow-merged into existing frontmatter. A null value deletes that key. Does not rename the file.",
+            description: "Optional. Shallow-merged into existing frontmatter. A null value deletes that key. A `concepts` list may add only concepts that exist (as in create_note); slugs the note already carries are kept. Does not rename the file.",
           },
         },
         required: ["owner", "id"],

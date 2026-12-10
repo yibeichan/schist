@@ -800,6 +800,31 @@ export function tryIndexedEdgeKeys(vaultRoot: string, source: string): Set<strin
   }
 }
 
+/**
+ * The subset of `slugs` that has a row in the index's concepts table (aliased
+ * duplicates have rows of their own), or null when the index cannot be read:
+ * no database yet, a locked or older-schema one, or no concepts table. Like
+ * tryIndexedEdgeKeys this is a raw read-only open, so a write that checks slugs
+ * never triggers a rebuild and stays possible before the first ingest.
+ */
+export function tryKnownConceptSlugs(vaultRoot: string, slugs: string[]): Set<string> | null {
+  try {
+    const db = new Database(path.join(vaultRoot, ".schist", "schist.db"), {
+      readonly: true,
+      fileMustExist: true,
+    });
+    try {
+      db.pragma("busy_timeout = 5000");
+      const stmt = db.prepare("SELECT 1 FROM concepts WHERE slug = ?");
+      return new Set(slugs.filter((slug) => stmt.get(slug) !== undefined));
+    } finally {
+      db.close();
+    }
+  } catch {
+    return null;
+  }
+}
+
 export function tryConceptNoteAliasInfo(
   vaultRoot: string,
   id: string

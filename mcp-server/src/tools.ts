@@ -2755,6 +2755,8 @@ export async function create_note(
     if (args.concepts !== undefined) {
       const arrayError = validateNonEmptyStringArray(args.concepts, "concepts");
       if (arrayError !== null) return arrayError;
+      const unknownError = await unknownConceptsError(vaultRoot, config, args.concepts.map(normalizeConceptSlug));
+      if (unknownError !== null) return unknownError;
     }
     // #276: the JSON-Schema enum in tool-registry is a client-side hint only;
     // enforce server-side like update_note's frontmatter_patch.status check.
@@ -3447,6 +3449,46 @@ async function readConceptKey(vaultRoot: string, rel: string): Promise<string | 
 }
 
 /**
+ * #940: a note's `concepts` must name concepts that exist. A slug the index
+ * does not hold would otherwise be committed and then minted as a stub concept
+ * node by the next ingest, so a misspelling shows up as a real concept. Refuses
+ * the slugs (already normalized) that neither the index nor a concept file under
+ * the concept directory (the index can lag a just-created concept) knows, except
+ * those in `present`, which the note already carries. Allows everything when the
+ * index cannot be read, so writes stay possible before the first ingest.
+ */
+async function unknownConceptsError(
+  vaultRoot: string,
+  config: VaultConfig,
+  slugs: string[],
+  present: ReadonlySet<string> = new Set(),
+): Promise<ToolError | null> {
+  const candidates = [...new Set(slugs)].filter((slug) => !present.has(slug));
+  if (candidates.length === 0) return null;
+  const known = sqliteReader.tryKnownConceptSlugs(vaultRoot, candidates);
+  if (known === null) return null;
+  let unknown = candidates.filter((slug) => !known.has(slug));
+  if (unknown.length === 0) return null;
+  try {
+    const stems = new Set(
+      (await conceptFiles(vaultRoot, config.directories))
+        .filter(({ rel }) => isConceptDirName(rel.split("/")[0]))
+        .map(({ rel }) => normalizeConceptSlug(path.posix.basename(rel, ".md"))),
+    );
+    unknown = unknown.filter((slug) => !stems.has(slug));
+  } catch {
+    // A tree that cannot be listed leaves the index's answer as it is.
+  }
+  if (unknown.length === 0) return null;
+  return {
+    error: "VALIDATION_ERROR",
+    message:
+      `unknown concept slugs: ${unknown.map((slug) => JSON.stringify(slug)).join(", ")}. ` +
+      "Find an existing slug with list_concepts, or create the concept with create_concept first.",
+  };
+}
+
+/**
  * Whether `id` is the only file that claims the normalized concept slug. A
  * claimant is any file under a concepts directory (any case, any depth) whose
  * filename stem, or whose `concept:` frontmatter key (the key ingest reads),
@@ -3979,6 +4021,25 @@ export async function update_note(
     } catch (e: unknown) {
       if (e instanceof NoteDecodeError) return normalizeError(e);
       return { error: "NOT_FOUND", message: `Note not found: ${args.id}` } satisfies ToolError;
+    }
+
+    // #940: a patched `concepts` list may add only concepts that exist; slugs
+    // the note already carries stay, so a note can still be edited.
+    const patchedConcepts = args.frontmatter_patch?.concepts;
+    if (Array.isArray(patchedConcepts)) {
+      let present = new Set<string>();
+      try {
+        const current = parseNote(existing).metadata.concepts;
+        if (Array.isArray(current)) {
+          present = new Set(current.filter((c): c is string => typeof c === "string").map(normalizeConceptSlug));
+        }
+      } catch {
+        // Unreadable frontmatter grandfathers nothing; the write itself refuses it.
+      }
+      const unknownError = await unknownConceptsError(
+        vaultRoot, config, (patchedConcepts as string[]).map(normalizeConceptSlug), present,
+      );
+      if (unknownError !== null) return unknownError;
     }
 
     // #317: update_note never passes structured connections to buildNote, so
