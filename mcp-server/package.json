@@ -68,8 +68,22 @@
           "useESM": true,
           "tsconfig": "tsconfig.test.json"
         }
+      ],
+      "^.+\\.m?js$": [
+        "ts-jest",
+        {
+          "useESM": false,
+          "tsconfig": {
+            "allowJs": true,
+            "module": "commonjs",
+            "target": "ES2022"
+          }
+        }
       ]
     },
+    "transformIgnorePatterns": [
+      "/node_modules/(?!(jsdom|@exodus/bytes|bcp-47|bcp-47-match|is-alphabetical|is-alphanumerical|is-decimal|parse5|parse5-parser-stream|entities)/)"
+    ],
     "testPathIgnorePatterns": [
       "/node_modules/",
       "<rootDir>/dist/"
