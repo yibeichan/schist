@@ -800,6 +800,53 @@ export function tryIndexedEdgeKeys(vaultRoot: string, source: string): Set<strin
   }
 }
 
+/**
+ * The subset of `slugs` that has a row in the index's concepts table (aliased
+ * duplicates have rows of their own), or null when the index cannot answer.
+ * Like tryIndexedEdgeKeys this is a raw read-only open, so a write that checks
+ * slugs never triggers a rebuild and stays possible before the first ingest.
+ *
+ * Null covers two situations that are told apart. No database file, or a
+ * database without a concepts table, is the state before the first ingest and
+ * returns null silently. Any other failure (a database locked past the busy
+ * timeout, the table mid-rebuild during an ingest, an unreadable file, the
+ * native module failing to load) also returns null, so the caller allows the
+ * write, but is reported on stderr with the error message, once per call (so
+ * once per write, not once per slug).
+ */
+export function tryKnownConceptSlugs(vaultRoot: string, slugs: string[]): Set<string> | null {
+  const dbPath = path.join(vaultRoot, ".schist", "schist.db");
+  const reportUnreadable = (e: unknown): null => {
+    const message = e instanceof Error ? e.message : String(e);
+    console.error(`[schist] concept existence check skipped, the index could not be read: ${message}`);
+    return null;
+  };
+  // Only a missing path is the quiet "no index yet" case. lstat does not follow
+  // a symlink, so a dangling link or an unreadable .schist directory (EACCES,
+  // ENOTDIR) goes on to the reported branch instead of looking like no index.
+  // The report names the error code and the vault-relative path, not the
+  // message, which would carry the vault's absolute path into the log.
+  try {
+    fs.lstatSync(dbPath);
+  } catch (e) {
+    const code = (e as NodeJS.ErrnoException).code;
+    return code === "ENOENT" ? null : reportUnreadable(`${code ?? "error"} on .schist/schist.db`);
+  }
+  try {
+    const db = new Database(dbPath, { readonly: true, fileMustExist: true });
+    try {
+      db.pragma("busy_timeout = 5000");
+      const stmt = db.prepare("SELECT 1 FROM concepts WHERE slug = ?");
+      return new Set(slugs.filter((slug) => stmt.get(slug) !== undefined));
+    } finally {
+      db.close();
+    }
+  } catch (e) {
+    const message = e instanceof Error ? e.message : String(e);
+    return /no such table: concepts/.test(message) ? null : reportUnreadable(e);
+  }
+}
+
 export function tryConceptNoteAliasInfo(
   vaultRoot: string,
   id: string

@@ -521,3 +521,32 @@ describe("list_concepts tool — JSDoc smoke", () => {
     expect(head).toMatch(/list_concepts tool handler/);
   });
 });
+
+// ── tag spellings share one query identity (#936) ──────────────────────────
+
+describe("list_concepts tool — tag spellings are one query for cursors and refusal (#936)", () => {
+  it("a cursor issued for tags [\"#neural\"] pages the query written with [\"neural\"]", async () => {
+    await seed(vaultRoot, 10, { tags: ["neural"] });
+    const r1 = await list_concepts(vaultRoot, { tags: ["#neural"], limit: 3 });
+    if (!("concepts" in r1) || !r1.cursor) throw new Error(`expected page-1 cursor: ${JSON.stringify(r1)}`);
+    const r2 = await list_concepts(vaultRoot, { tags: ["neural"], limit: 3, cursor: r1.cursor });
+    if (!("concepts" in r2)) throw new Error(`expected page 2: ${JSON.stringify(r2)}`);
+    expect(r2.concepts.map((c) => c.slug)).toEqual(["concept-003", "concept-004", "concept-005"]);
+  });
+
+  it("the identical-query refusal holds when the repeat spells the tag differently", async () => {
+    await seed(vaultRoot, 10, { tags: ["neural"] });
+    const r1 = await list_concepts(vaultRoot, { tags: ["#neural"], limit: 3 });
+    if (!("concepts" in r1) || !r1.cursor) throw new Error(`expected page-1 cursor: ${JSON.stringify(r1)}`);
+    const r2 = await list_concepts(vaultRoot, { tags: [" ##neural"], limit: 3 });
+    expect(r2).toEqual({ error: "CURSOR_REQUIRED", message: expect.stringContaining("Identical query") });
+  });
+
+  it("different normalized tags stay different queries", async () => {
+    await seed(vaultRoot, 10, { tags: ["neural"] });
+    const r1 = await list_concepts(vaultRoot, { tags: ["#neural"], limit: 3 });
+    if (!("concepts" in r1) || !r1.cursor) throw new Error(`expected page-1 cursor: ${JSON.stringify(r1)}`);
+    const r2 = await list_concepts(vaultRoot, { tags: ["other"], limit: 3, cursor: r1.cursor });
+    expect(r2).toEqual({ error: "CURSOR_QUERY_MISMATCH", message: expect.stringContaining("different query") });
+  });
+});

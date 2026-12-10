@@ -105,7 +105,7 @@ descriptor per field, e.g.
   parsers actually handle, which is what can drift.
 
 **Concept-node boundary (#454):** concepts remain a distinct stable node type.
-MCP `create_concept` and CLI `schist add-concept` write `concepts/<slug>.md`;
+MCP `create_concept` and CLI `schist add-concept` write `<concepts dir>/<slug>.md`, where the directory is the configured one matched without regard to case (`concepts/` or `Concepts/`);
 generic document writers reject that axis. Concept nodes omit document-only
 frontmatter and outgoing Connections sections. Legacy document-shaped concept
 files remain readable and deletable, and updates may remove their invalid

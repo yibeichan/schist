@@ -579,3 +579,44 @@ describe("search_notes tool — LIKE wildcards are escaped (#225 / #229)", () =>
     }
   });
 });
+
+// ── tag spellings share one query identity (#936) ──────────────────────────
+
+describe("search_notes tool — tag spellings are one query for cursors and refusal (#936)", () => {
+  async function seedTagged(n: number): Promise<void> {
+    const db = new Database(path.join(vaultRoot, ".schist", "schist.db"));
+    try {
+      const stmt = db.prepare(
+        `INSERT INTO docs (id, title, body, tags, scope) VALUES (?, ?, 'haystack body', '["foo"]', 'global')`,
+      );
+      for (let i = 0; i < n; i++) stmt.run(`notes/${String(i).padStart(3, "0")}.md`, `Note ${i}`);
+    } finally {
+      db.close();
+    }
+  }
+
+  it("a cursor issued for tags [\"#foo\"] pages the query written with [\"foo\"]", async () => {
+    await seedTagged(10);
+    const r1 = await search_notes(vaultRoot, { query: "haystack", tags: ["#foo"], limit: 3 });
+    if (!("results" in r1) || !r1.cursor) throw new Error(`expected page-1 cursor: ${JSON.stringify(r1)}`);
+    const r2 = await search_notes(vaultRoot, { query: "haystack", tags: ["foo"], limit: 3, cursor: r1.cursor });
+    if (!("results" in r2)) throw new Error(`expected page 2: ${JSON.stringify(r2)}`);
+    expect(r2.results.map((row) => row.id)).toEqual(["notes/003.md", "notes/004.md", "notes/005.md"]);
+  });
+
+  it("the identical-query refusal holds when the repeat spells the tag differently", async () => {
+    await seedTagged(10);
+    const r1 = await search_notes(vaultRoot, { query: "haystack", tags: ["#foo"], limit: 3 });
+    if (!("results" in r1) || !r1.cursor) throw new Error(`expected page-1 cursor: ${JSON.stringify(r1)}`);
+    const r2 = await search_notes(vaultRoot, { query: "haystack", tags: [" ##foo"], limit: 3 });
+    expect(r2).toEqual({ error: "CURSOR_REQUIRED", message: expect.stringContaining("Identical query") });
+  });
+
+  it("different normalized tags stay different queries", async () => {
+    await seedTagged(10);
+    const r1 = await search_notes(vaultRoot, { query: "haystack", tags: ["#foo"], limit: 3 });
+    if (!("results" in r1) || !r1.cursor) throw new Error(`expected page-1 cursor: ${JSON.stringify(r1)}`);
+    const r2 = await search_notes(vaultRoot, { query: "haystack", tags: ["bar"], limit: 3, cursor: r1.cursor });
+    expect(r2).toEqual({ error: "CURSOR_QUERY_MISMATCH", message: expect.stringContaining("different query") });
+  });
+});

@@ -5350,6 +5350,64 @@ describe("delete_note", () => {
       { files: { "notes/toml.md": "+++\ntitle = 'T'\n[concept]\na = 1\n+++\nb\n", "concepts/x.md": plain }, slug: "x", deleted: "concepts/x.md", owner: false },
       { files: { "notes/toml.md": "+++\ntitle = 'T'\n[[concept]]\na = 1\n+++\nb\n", "concepts/x.md": plain }, slug: "x", deleted: "concepts/x.md", owner: false },
       { files: { "notes/toml.md": "+++\ntitle = 'T'\n[\"concept\"]\na = 1\n+++\nb\n", "concepts/x.md": plain }, slug: "x", deleted: "concepts/x.md", owner: false },
+      // #934: a comment line, a longer word (conceptual, AI-concept, concept-x) or a
+      // nested table header (a standalone `concept` on a key line still claims).
+      ...([
+        "description = 'This is a conceptual survey.'",
+        "# This is a conceptual note",
+        "tags = [\"AI-concept\"]",
+        "concept-related-work = true",
+        "conceptual = true",
+        "[tool.concept]\na = 1",
+        "[[tool.concept]]\na = 1",
+      ].map((line): Case => ({ files: { "notes/toml.md": `+++\ntitle = 'Conceptual Framework'\n${line}\n+++\nb\n`, "concepts/x.md": plain }, slug: "x", deleted: "concepts/x.md", owner: true }))),
+      // #934: every spelling of a top-level `concept` key or table still counts.
+      ...([
+        "concept='x'",
+        "  concept   =   'x'",
+        "'concept' = 'x'",
+        "\"concept\"='x'",
+        "Concept = 'x'",
+        "concept.sub = 1",
+        "concept . sub = 1",
+        "\"conc\\u0065pt\" = 'x'",
+        "[ concept ]\na = 1",
+        "[concept.sub]\na = 1",
+        "[ 'concept' . a ]\na = 1",
+        "[[ concept ]]\na = 1",
+        "note = 'concept = x'",
+        "meta = { concept = 'x' }",
+        "[a]\nb = 1  # concept",
+      ].map((line): Case => ({ files: { "notes/toml.md": `+++\ntitle = 'T'\n${line}\n+++\nb\n`, "concepts/x.md": plain }, slug: "x", deleted: "concepts/x.md", owner: false }))),
+      // #934: python-frontmatter's toml handler stores a dotted key ending in
+      // `concept` with a multi-line value at the top level, and accepts an empty
+      // first key part; each still claims. Longer words and comments do not.
+      ...([
+        'x.concept = """a\nb"""',
+        "a.b.\"concept\" = '''m\nn'''",
+        ".concept = 1",
+        "\"\".concept = 1",
+        "''.\"concept\" = 1",
+      ].map((line): Case => ({ files: { "notes/toml.md": `+++\ntitle = 'T'\n${line}\n+++\nb\n`, "concepts/x.md": plain }, slug: "x", deleted: "concepts/x.md", owner: false }))),
+      ...([
+        'concepts = ["a"]',
+        'description = "conceptual"',
+        "# a concept",
+        'related = ["concepts/attention"]',
+        "  # concept = 1",
+      ].map((line): Case => ({ files: { "notes/toml.md": `+++\ntitle = 'T'\n${line}\n+++\nb\n`, "concepts/x.md": plain }, slug: "x", deleted: "concepts/x.md", owner: true }))),
+      // #934: ingest's TOML reader is Python, whose whitespace includes U+0085
+      // and U+001C-U+001F (JS `\s` has neither), so a key spelled with one still
+      // claims. A line padded with a long whitespace run claims nothing.
+      ...(["\u0085", "\u001c", "\u001d", "\u001e", "\u001f"].flatMap((c) => [
+        `concept${c}= "foo"`,
+        `${c}concept = "foo"`,
+        `"concept"${c}= 1`,
+        `[${c}concept${c}]\na = 1`,
+        `concept${c}.sub = 1`,
+        `concept =${c}"foo"`,
+      ].map((line): Case => ({ files: { "notes/toml.md": `+++\ntitle = 'T'\n${line}\n+++\nb\n`, "concepts/x.md": plain }, slug: "x", deleted: "concepts/x.md", owner: false })))),
+      { files: { "notes/toml.md": `+++\ntitle = 'T'\n${" ".repeat(30000)}x = 1\n${"\u0085".repeat(10000)}y = 2\n+++\nb\n`, "concepts/x.md": plain }, slug: "x", deleted: "concepts/x.md", owner: true },
     ];
     return cases;
   })();
@@ -7428,4 +7486,119 @@ describe("concept guards casefold the top-level directory (#475)", () => {
     expect(res.error).toBe("VALIDATION_ERROR");
     expect(res.message).toContain("Concept frontmatter may only update");
   }, 30000);
+
+  // #939 / #932: create_concept took the literal "concepts" for both the gate
+  // and the write path, so a vault configured with Concepts/ was refused.
+  it.each(["Concepts", "CONCEPTS"])("create_concept writes under the configured %s directory (#939, #932)", async (dirName) => {
+    const vault = await makeTempVault();
+    await fs.writeFile(
+      path.join(vault, "schist.yaml"),
+      `name: Test Vault\nwrite_branch: drafts\ndirectories:\n  - notes\n  - ${dirName}\nstatuses:\n  - draft\n  - final\nconnection_types:\n  - extends\n  - supports\n`,
+    );
+    await execFile("git", ["add", "schist.yaml"], { cwd: vault });
+    await execFile("git", ["commit", "-m", "add concept dir"], { cwd: vault });
+    const config = await loadVaultConfig(vault);
+    const res = await create_concept(
+      vault, { owner: TEST_AGENT, slug: "foo", title: "Foo", body: "b" }, config,
+    ) as { id?: string; path?: string; error?: string; message?: string };
+    expect(res.error).toBeUndefined();
+    expect(res.id).toBe(`${dirName}/foo.md`);
+    expect((await fs.stat(path.join(vault, dirName, "foo.md"))).isFile()).toBe(true);
+    const entries = await fs.readdir(vault);
+    expect(entries.filter((e) => e.toLowerCase() === "concepts")).toEqual([dirName]);
+  }, 30000);
+
+  it("create_concept still refuses when no concept directory is configured", async () => {
+    const vault = await makeTempVault();
+    const config = await loadVaultConfig(vault);
+    const res = await create_concept(
+      vault, { owner: TEST_AGENT, slug: "foo", title: "Foo", body: "b" }, config,
+    ) as { error?: string; message?: string };
+    expect(res.error).toBe("VALIDATION_ERROR");
+    expect(res.message).toContain("not a configured directory");
+  }, 30000);
+});
+
+// ---------------------------------------------------------------------------
+// TOML claimant line check: Python whitespace and linear time (#934)
+// ---------------------------------------------------------------------------
+
+describe("tomlLineMayClaimConcept", () => {
+  it("reads U+0085 and U+001C-U+001F as whitespace, as the Python TOML reader does", async () => {
+    const { tomlLineMayClaimConcept } = await import("../src/tools.js");
+    for (const c of ["\u0085", "\u001c", "\u001d", "\u001e", "\u001f"]) {
+      for (const line of [`concept${c}= 1`, `${c}concept = 1`, `"concept"${c}= 1`, `[${c}concept${c}]`, `concept${c}.a = 1`]) {
+        expect([c.charCodeAt(0), line, tomlLineMayClaimConcept(line)]).toEqual([c.charCodeAt(0), line, true]);
+      }
+    }
+  });
+
+  it.each([
+    ["spaces then a key", " ".repeat(65536) + "x = 1"],
+    ["spaces then an unterminated quote", " ".repeat(65536) + '"abc'],
+    ["spaces after a bracket", "[" + " ".repeat(65536) + "x]"],
+    ["spaces only", " ".repeat(65536)],
+    ["U+0085 then a key", "\u0085".repeat(32768) + "x = 1"],
+    ["a quote and many spaces", '"' + " ".repeat(65536)],
+  ])("takes linear time on a padded line that claims nothing: %s", async (_label, line) => {
+    const { tomlLineMayClaimConcept } = await import("../src/tools.js");
+    const start = performance.now();
+    const result = tomlLineMayClaimConcept(line);
+    expect(performance.now() - start).toBeLessThan(200);
+    expect(result).toBe(false);
+  });
+
+  it("still finds the key after a long padding", async () => {
+    const { tomlLineMayClaimConcept } = await import("../src/tools.js");
+    expect(tomlLineMayClaimConcept(" ".repeat(65536) + "concept = 1")).toBe(true);
+    expect(tomlLineMayClaimConcept("\u0085".repeat(32768) + "[concept]")).toBe(true);
+  });
+});
+
+describe("tomlLineMayClaimConcept: the word rule for non-header lines (#934)", () => {
+  it.each([
+    'x.concept = """a',
+    "a.b.\"concept\" = '''m",
+    ".concept = 1",
+    "\"\".concept = 1",
+    "''.\"concept\" = 1",
+    "concept = 1",
+    "  \"concept\" = 1",
+    "Concept = 1",
+    "x = { concept = 1 }",
+    "[concept]",
+    "[ \"concept\" . a ]",
+    "\"conc\\u0065pt\" = 1",
+  ])("claims %s", async (line) => {
+    const { tomlLineMayClaimConcept } = await import("../src/tools.js");
+    expect(tomlLineMayClaimConcept(line)).toBe(true);
+  });
+
+  it.each([
+    'concepts = ["a"]',
+    'description = "conceptual"',
+    'tags = ["AI-concept"]',
+    "# a concept",
+    "   # a concept",
+    "[tool.concept]",
+    'related = ["concepts/attention"]',
+    "concept-related-work = true",
+    "x = 1",
+  ])("does not claim %s", async (line) => {
+    const { tomlLineMayClaimConcept } = await import("../src/tools.js");
+    expect(tomlLineMayClaimConcept(line)).toBe(false);
+  });
+
+  it.each([
+    ["one long word", "a".repeat(65536)],
+    ["a repeated partial word", "concep ".repeat(9000)],
+    ["a long word that contains concept", "concept".repeat(9000) + "s"],
+    ["hyphenated near-misses", "-concept-".repeat(7000)],
+  ])("takes linear time on %s", async (_label, line) => {
+    const { tomlLineMayClaimConcept } = await import("../src/tools.js");
+    const start = performance.now();
+    const result = tomlLineMayClaimConcept("x = " + line);
+    expect(performance.now() - start).toBeLessThan(200);
+    expect(result).toBe(false);
+  });
 });

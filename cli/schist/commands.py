@@ -522,8 +522,15 @@ def _warn_unindexed_connections(filepath: str) -> None:
 
 
 def add_concept(args, vault_path: str, db_path: str):
-    """Create a stable concept node in concepts/<slug>.md."""
-    if 'concepts' not in _directories(vault_path):
+    """Create a stable concept node in <concepts dir>/<slug>.md."""
+    # The concept axis is matched casefolded, like MCP isConceptDirName and
+    # ingest's is_concept, and the note is written under the configured
+    # spelling (a `Concepts/` vault must not gain a second `concepts/`).
+    concept_dir = next(
+        (d for d in _directories(vault_path) if d.casefold() == 'concepts'),
+        None,
+    )
+    if concept_dir is None:
         print(
             "Error: concept creation is disabled because 'concepts' is not "
             'a configured directory',
@@ -586,14 +593,14 @@ def add_concept(args, vault_path: str, db_path: str):
             sys.exit(1)
         concept_tags = normalized_tags
 
-    directory = 'concepts'
+    directory = concept_dir
     dest_dir = os.path.join(vault_path, directory)
     _assert_resolves_inside_vault(vault_path, dest_dir, 'concept directory')
     try:
         os.makedirs(dest_dir, exist_ok=True)
     except (FileExistsError, NotADirectoryError):
         print(
-            "Error: concept directory path 'concepts' is occupied by a "
+            f"Error: concept directory path '{directory}' is occupied by a "
             'non-directory',
             file=sys.stderr,
         )
@@ -603,7 +610,7 @@ def add_concept(args, vault_path: str, db_path: str):
     if concept_tags is not None:
         fm['tags'] = concept_tags
 
-    rel_path = f'concepts/{slug}.md'
+    rel_path = f'{directory}/{slug}.md'
     filepath = os.path.join(vault_path, rel_path)
     with git_ops.vault_write_lock(vault_path):
         if not os.path.lexists(filepath):
