@@ -339,7 +339,8 @@ Subcommands: `add-memory`, `search`, `state get`, `state set`. Content for
 mandatory on writes (the CLI does not fall back to `SCHIST_AGENT_ID` for
 the flag itself, but `SCHIST_AGENT_ID` is still required in the
 environment for write validation; `SCHIST_MEMORY_DB` drives the DB path
-as it does for the MCP server).
+as it does for the MCP server). `state get` prints a string value as stored
+and any other value (number, boolean, object, array) as JSON.
 
 ## Privacy notes
 
