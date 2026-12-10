@@ -16,6 +16,16 @@
  * the hub's real pre-receive hook, which is python3 importing schist: it needs
  * the schist CLI and its python on PATH (the full-suite job puts the worktree
  * venv there) and says so when they are missing.
+ *
+ * Git wording these tests depend on: the "(pre-receive hook declined)" wrapper,
+ * `died of signal 9` (hook killed by a signal) and `cannot exec` (missing
+ * interpreter). If a git upgrade rewords one, update the classifier
+ * (isAclRejection and its patterns in src/tools.ts) and then these
+ * expectations; do not loosen the assertions to pass.
+ *
+ * The #538 test pins current behavior: git ignores a non-executable hook, so
+ * the push succeeds with no refusal. It will fail when #538 is fixed, and
+ * should then be changed to expect the refusal.
  */
 import { execFile as execFileCb, execFileSync, spawn } from "node:child_process";
 import { promises as fs } from "node:fs";
