@@ -182,7 +182,10 @@ async function cmdStateGet(args: Map<string, string>, positional: string[]): Pro
       console.log(`key:        ${result.key}`);
       console.log(`owner:      ${result.owner}`);
       console.log(`updated_at: ${result.updated_at}`);
-      console.log(`value:      ${result.value}`);
+      // The value is stored as JSON and comes back parsed: print strings bare and
+      // anything else as JSON, not through String() (an object prints "[object Object]").
+      const value = typeof result.value === "string" ? result.value : JSON.stringify(result.value);
+      console.log(`value:      ${value}`);
     }
   } catch (e: unknown) {
     const err = e as { error?: string; message?: string } | Error;

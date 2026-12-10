@@ -146,8 +146,16 @@ describe("schist-memory CLI", () => {
       run(`state set eleven.blockers '[1,2,3]' --agent eleven`, env);
       const result = run(`state get eleven.blockers`, env);
       expect(result.code).toBe(0);
-      // SQLite stores JSON as serialized string; value column shows parsed content
-      expect(result.stdout).toContain("1,2,3");
+      expect(result.stdout).toContain("value:      [1,2,3]");
+    });
+
+    it("prints an object value as JSON", () => {
+      const env = { SCHIST_MEMORY_DB: tmpDb, SCHIST_AGENT_ID: "eleven" };
+      run(`state set eleven.msg '{"seq":1,"body":"ping"}' --agent eleven`, env);
+      const result = run(`state get eleven.msg`, env);
+      expect(result.code).toBe(0);
+      expect(result.stdout).toContain('value:      {"seq":1,"body":"ping"}');
+      expect(result.stdout).not.toContain("[object Object]");
     });
 
     it("rejects wrong key prefix for agent", () => {
