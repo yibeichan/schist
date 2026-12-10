@@ -11,7 +11,7 @@ import { load as yamlLoad } from "js-yaml";
 import * as sqliteReader from "./sqlite-reader.js";
 import { writeNote, rewriteNote, updateNote, deleteNote, writeMutex, vaultLockWaitMs } from "./git-writer.js";
 import { withVaultLock, VaultLockTimeout, VaultLockFailed } from "./vault-lock.js";
-import { buildNote, buildConnectionLine, insertConnectionLine, parseNote, parseNoteForRewrite, frontmatterLength, hasNonYamlOpener, SLUG_WS_CHARS, containsLineBoundary, isRoundTrippableTarget, hasConnectionsHeading, trimConnectionWs, splitConnectionLines, normalizeNewlines, scanConnections, scanNoteConnections, connectionsProblemOf, verifyNoteConnections, isBlank, decodeNoteBytes, NoteDecodeError, ConnectionWriteError, FrontmatterSplitError, isIndexableConnectionType } from "./markdown-parser.js";
+import { PY_WHITESPACE, buildNote, buildConnectionLine, insertConnectionLine, parseNote, parseNoteForRewrite, frontmatterLength, hasNonYamlOpener, SLUG_WS_CHARS, containsLineBoundary, isRoundTrippableTarget, hasConnectionsHeading, trimConnectionWs, splitConnectionLines, normalizeNewlines, scanConnections, scanNoteConnections, connectionsProblemOf, verifyNoteConnections, isBlank, decodeNoteBytes, NoteDecodeError, ConnectionWriteError, FrontmatterSplitError, isIndexableConnectionType } from "./markdown-parser.js";
 import type { Connection } from "./types.js";
 import { validateOwner, resolveActiveOwner } from "./agent-identity.js";
 import { isConceptDirName, noteIdShapeError } from "./note-id.js";
@@ -2377,10 +2377,6 @@ export async function search_notes(
   // `args.owner` first (sqlite-reader's scope=inherit resolution order),
   // then env (NAME → ID → ""). Unified across all 5 cursor handlers via #115.
   const activeOwner = resolveActiveOwner(args.owner);
-  const ch = canonicalizeQueryHash(args as Record<string, unknown>, activeOwner);
-  if (!ch.ok) return ch.error;
-  const queryHash = ch.queryHash;
-
   // #483: tags are stored normalized (no leading #), so filter on the same form.
   let filterTags: string[] | undefined;
   if (args.tags != null) {
@@ -2388,6 +2384,14 @@ export async function search_notes(
     if (tagsError !== null) return tagsError;
     filterTags = normalizeTags(args.tags);
   }
+  // #936: hash the tags the SQL runs with, so `#foo` and `foo` are one query
+  // for cursor binding and the identical-query refusal.
+  const ch = canonicalizeQueryHash(
+    (filterTags !== undefined ? { ...args, tags: filterTags } : args) as Record<string, unknown>,
+    activeOwner,
+  );
+  if (!ch.ok) return ch.error;
+  const queryHash = ch.queryHash;
 
   // Step 2: Cursor decoding + queryHash binding check. Spec: "Cursor binding
   // to queryHash" — current call's computed queryHash MUST equal the cursor's
@@ -2751,6 +2755,8 @@ export async function create_note(
     if (args.concepts !== undefined) {
       const arrayError = validateNonEmptyStringArray(args.concepts, "concepts");
       if (arrayError !== null) return arrayError;
+      const unknownError = await unknownConceptsError(vaultRoot, config, args.concepts.map(normalizeConceptSlug));
+      if (unknownError !== null) return unknownError;
     }
     // #276: the JSON-Schema enum in tool-registry is a client-side hint only;
     // enforce server-side like update_note's frontmatter_patch.status check.
@@ -3055,7 +3061,7 @@ export async function create_note(
 }
 
 /**
- * Create a stable concept node under concepts/<slug>.md.
+ * Create a stable concept node under <concept dir>/<slug>.md.
  *
  * Concepts are a distinct node type, not document notes in a special folder:
  * they have a caller-chosen stable slug and omit date/status/concepts,
@@ -3079,7 +3085,10 @@ export async function create_concept(
     const syncDirty = await blockWriteIfSyncDirty(vaultRoot);
     if (syncDirty !== null) return syncDirty;
 
-    if (!config.directories.includes("concepts")) {
+    // The concept axis is matched without regard to case (isConceptDirName) and
+    // the note is written under the configured spelling (#939, #932).
+    const conceptDir = config.directories.find((d) => isConceptDirName(d));
+    if (conceptDir === undefined) {
       return {
         error: "VALIDATION_ERROR",
         message: 'Concept creation is disabled because "concepts" is not a configured directory.',
@@ -3130,7 +3139,7 @@ export async function create_concept(
       } satisfies ToolError;
     }
 
-    const relPath = `concepts/${args.slug}.md`;
+    const relPath = `${conceptDir}/${args.slug}.md`;
     const acl = loadVaultAcl(vaultRoot);
     if (acl !== null) {
       const scope = deriveScope(relPath);
@@ -3360,6 +3369,79 @@ async function conceptFiles(vaultRoot: string, dirs: string[]): Promise<ConceptA
 // Enough for any real frontmatter block; a note is not read past this.
 const CLAIMANT_HEAD_BYTES = 64 * 1024;
 
+// The standalone word `concept`: not inside a longer bare word or key
+// (`conceptual`, `concepts`, `AI-concept`, `concept-x`). The lookbehind and
+// lookahead are single characters, so the match is linear.
+const TOML_CONCEPT_WORD = /(?<![A-Za-z0-9_-])concept(?![A-Za-z0-9_-])/i;
+
+/**
+ * Whether a line of a TOML frontmatter block could set the top-level `concept`
+ * key, so the file may claim a concept slug. ingest reads the block with
+ * python-frontmatter's `toml` handler, which is not a conforming TOML reader:
+ * it stores a dotted key that ends in `concept` and has a multi-line value at
+ * the top level (`x.concept = """a` newline `b"""` gives `{"x": {}, "concept":
+ * "a\nb"}`), and it accepts an empty first key part (`.concept = 1`,
+ * `"".concept = 1`). A scanner that looks only at the first key part misses
+ * both, so the rule over-matches (a false claimant only leaves a stale
+ * reference; a missed one would strip a reference that still resolves):
+ *   - a table or array-of-tables header (first character `[`): claims when its
+ *     first part is `concept`, bare or quoted (`[concept]`, `[[ "concept" . a ]]`);
+ *     `[tool.concept]` does not;
+ *   - any other line: claims when it contains the standalone word `concept`
+ *     anywhere (`concept = 1`, `x.concept = """a`, `"concept" = 1`,
+ *     `.concept = 1`), unless its first character is `#` (a comment). A longer
+ *     word (`conceptual`, `concepts`, `AI-concept`, `concept-x`) does not claim;
+ *   - a line that starts with a double-quoted key part holding a backslash
+ *     escape claims, since an escape can spell `concept` (a unicode escape for
+ *     "e") without containing it.
+ * Whitespace is Python's (PY_WHITESPACE: it has U+0085 and U+001C-U+001F, which
+ * JS `\s` lacks). Case is ignored although TOML keys are case-sensitive. The
+ * scan is a single pass, so the cost is linear in the line however it is
+ * padded.
+ */
+export function tomlLineMayClaimConcept(line: string): boolean {
+  const n = line.length;
+  const skipWs = (from: number): number => {
+    let i = from;
+    while (i < n && PY_WHITESPACE.includes(line[i])) i++;
+    return i;
+  };
+  let i = skipWs(0);
+  const header = line[i] === "[";
+  if (header) {
+    i++;
+    if (line[i] === "[") i++;
+    i = skipWs(i);
+  }
+  // The first key part, if quoted: a backslash before its end claims.
+  let part: string | null = null;
+  if (line[i] === '"' || line[i] === "'") {
+    const quote = line[i];
+    let j = i + 1;
+    while (j < n && line[j] !== quote) {
+      if (quote === '"' && line[j] === "\\") return true;
+      j++;
+    }
+    if (j < n) {
+      part = line.slice(i + 1, j);
+      i = j + 1;
+    }
+  }
+  if (!header) {
+    return line[skipWs(0)] !== "#" && TOML_CONCEPT_WORD.test(line);
+  }
+  if (part === null) {
+    if (line[i] === '"' || line[i] === "'") return false; // unterminated quote: no key part
+    let j = i;
+    while (j < n && /[A-Za-z0-9_-]/.test(line[j])) j++;
+    part = line.slice(i, j);
+    i = j;
+  }
+  if (part.toLowerCase() !== "concept") return false;
+  i = skipWs(i);
+  return i >= n || line[i] === "]" || line[i] === ".";
+}
+
 /**
  * The `concept:` key of a regular file inside the vault, from its first
  * CLAIMANT_HEAD_BYTES bytes. Throws when the file cannot be read as a regular
@@ -3400,11 +3482,11 @@ async function readConceptKey(vaultRoot: string, rel: string): Promise<string | 
     else if (lines[0].trim() === "{") metadata = JSON.parse(header);
     else if (/^\+{3,}$/.test(lines[0].trim())) {
       // python-frontmatter reads a TOML block only when its `toml` package is
-      // installed in the ingest environment. A block that never mentions
-      // `concept` claims nothing either way; any line that does (a key or a
-      // table header such as `[concept]`) keeps the throw so the file counts
-      // as a claimant.
-      if (lines.slice(1, -1).some((l) => /concept/i.test(l))) throw new Error("unrecognized frontmatter");
+      // installed in the ingest environment. A block with no line that could
+      // set the top-level `concept` key claims nothing either way; any line
+      // that could (see tomlLineMayClaimConcept) keeps the throw so the file counts
+      // as a claimant. The word in a value, a comment or a longer key does not.
+      if (lines.slice(1, -1).some(tomlLineMayClaimConcept)) throw new Error("unrecognized frontmatter");
       return null;
     }
     else throw new Error("unrecognized frontmatter");
@@ -3414,6 +3496,46 @@ async function readConceptKey(vaultRoot: string, rel: string): Promise<string | 
   } finally {
     await handle.close();
   }
+}
+
+/**
+ * #940: a note's `concepts` must name concepts that exist. A slug the index
+ * does not hold would otherwise be committed and then minted as a stub concept
+ * node by the next ingest, so a misspelling shows up as a real concept. Refuses
+ * the slugs (already normalized) that neither the index nor a concept file under
+ * the concept directory (the index can lag a just-created concept) knows, except
+ * those in `present`, which the note already carries. Allows everything when the
+ * index cannot be read, so writes stay possible before the first ingest.
+ */
+async function unknownConceptsError(
+  vaultRoot: string,
+  config: VaultConfig,
+  slugs: string[],
+  present: ReadonlySet<string> = new Set(),
+): Promise<ToolError | null> {
+  const candidates = [...new Set(slugs)].filter((slug) => !present.has(slug));
+  if (candidates.length === 0) return null;
+  const known = sqliteReader.tryKnownConceptSlugs(vaultRoot, candidates);
+  if (known === null) return null;
+  let unknown = candidates.filter((slug) => !known.has(slug));
+  if (unknown.length === 0) return null;
+  try {
+    const stems = new Set(
+      (await conceptFiles(vaultRoot, config.directories))
+        .filter(({ rel }) => isConceptDirName(rel.split("/")[0]))
+        .map(({ rel }) => normalizeConceptSlug(path.posix.basename(rel, ".md"))),
+    );
+    unknown = unknown.filter((slug) => !stems.has(slug));
+  } catch {
+    // A tree that cannot be listed leaves the index's answer as it is.
+  }
+  if (unknown.length === 0) return null;
+  return {
+    error: "VALIDATION_ERROR",
+    message:
+      `unknown concept slugs: ${unknown.map((slug) => JSON.stringify(slug)).join(", ")}. ` +
+      "Find an existing slug with list_concepts, or create the concept with create_concept first.",
+  };
 }
 
 /**
@@ -3951,6 +4073,25 @@ export async function update_note(
       return { error: "NOT_FOUND", message: `Note not found: ${args.id}` } satisfies ToolError;
     }
 
+    // #940: a patched `concepts` list may add only concepts that exist; slugs
+    // the note already carries stay, so a note can still be edited.
+    const patchedConcepts = args.frontmatter_patch?.concepts;
+    if (Array.isArray(patchedConcepts)) {
+      let present = new Set<string>();
+      try {
+        const current = parseNote(existing).metadata.concepts;
+        if (Array.isArray(current)) {
+          present = new Set(current.filter((c): c is string => typeof c === "string").map(normalizeConceptSlug));
+        }
+      } catch {
+        // Unreadable frontmatter grandfathers nothing; the write itself refuses it.
+      }
+      const unknownError = await unknownConceptsError(
+        vaultRoot, config, (patchedConcepts as string[]).map(normalizeConceptSlug), present,
+      );
+      if (unknownError !== null) return unknownError;
+    }
+
     // #317: update_note never passes structured connections to buildNote, so
     // a replaced body carries its `## Connections` section to disk verbatim —
     // the same vocabulary bypass as create_note's raw-body path.
@@ -4078,10 +4219,6 @@ export async function list_concepts(
   const TOOL_NAME = "list_concepts" as const;
 
   const activeOwner = resolveActiveOwner();
-  const ch = canonicalizeQueryHash(args as Record<string, unknown>, activeOwner);
-  if (!ch.ok) return ch.error;
-  const queryHash = ch.queryHash;
-
   // #483: tags are stored normalized (no leading #), so filter on the same form.
   let filterTags: string[] | undefined;
   if (args.tags != null) {
@@ -4089,6 +4226,14 @@ export async function list_concepts(
     if (tagsError !== null) return tagsError;
     filterTags = normalizeTags(args.tags);
   }
+  // #936: hash the tags the SQL runs with, so `#foo` and `foo` are one query
+  // for cursor binding and the identical-query refusal.
+  const ch = canonicalizeQueryHash(
+    (filterTags !== undefined ? { ...args, tags: filterTags } : args) as Record<string, unknown>,
+    activeOwner,
+  );
+  if (!ch.ok) return ch.error;
+  const queryHash = ch.queryHash;
 
   // Ingest generation for cursor staleness (#90); see search_notes.
   const generation = await vaultGeneration(vaultRoot);
