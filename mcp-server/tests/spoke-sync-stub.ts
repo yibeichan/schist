@@ -39,11 +39,16 @@ export async function installStub(vault: string, body: string): Promise<{ log: s
   createdDirs.add(stubDir);
   await fs.writeFile(path.join(stubDir, "schist"), `#!/bin/sh\necho "$@" >> "${log}"\n${body}\n`, { mode: 0o755 });
   const origPath = process.env.PATH;
+  // schistCliBin() prefers SCHIST_BIN; an exported value would bypass the stub.
+  const origBin = process.env.SCHIST_BIN;
+  delete process.env.SCHIST_BIN;
   process.env.PATH = `${stubDir}:${origPath}`;
   return {
     log,
     restore: async () => {
       process.env.PATH = origPath;
+      if (origBin === undefined) delete process.env.SCHIST_BIN;
+      else process.env.SCHIST_BIN = origBin;
       await fs.rm(stubDir, { recursive: true, force: true });
     },
   };

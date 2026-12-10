@@ -103,7 +103,7 @@ async function makeVault(opts: { spoke?: boolean } = {}): Promise<string> {
   return dir;
 }
 
-const envKeys = ["SCHIST_AGENT_ID", "SCHIST_AGENT_NAME", "SCHIST_ALLOWED_AGENTS", "SCHIST_MEMORY_DB", "SCHIST_VAULT_PATH"] as const;
+const envKeys = ["SCHIST_BIN", "SCHIST_AGENT_ID", "SCHIST_AGENT_NAME", "SCHIST_ALLOWED_AGENTS", "SCHIST_MEMORY_DB", "SCHIST_VAULT_PATH"] as const;
 const envSnapshot: Record<string, string | undefined> = {};
 let memDir: string;
 
@@ -262,6 +262,8 @@ describe("handler output validates against OUTPUT_SCHEMAS: sync tools (#690)", (
       await fs.writeFile(stub, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
       const ok = validated("sync_retry", await sync_retry(vault, { owner: "contract-agent", mode: "push-only" }));
       expect(ok).toMatchObject({ ok: true, mode: "push-only", phase: "push", retriable: false });
+      // Optional in the schema, but always present on success; a rename would otherwise validate.
+      expect(typeof ok.cleared_last_sync_error).toBe("boolean");
 
       await fs.writeFile(stub, "#!/bin/sh\necho 'fatal: unable to access hub' >&2\nexit 1\n", { mode: 0o755 });
       const failed = validated("sync_retry", await sync_retry(vault, { owner: "contract-agent", mode: "push-only" }));
