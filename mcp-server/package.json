@@ -69,7 +69,7 @@
           "tsconfig": "tsconfig.test.json"
         }
       ],
-      "^.+\\.m?js$": [
+      "/node_modules/.+\\.m?js$": [
         "ts-jest",
         {
           "useESM": false,
