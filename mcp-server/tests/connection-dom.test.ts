@@ -6,7 +6,7 @@
  * The connection rule against the viewer's rendered page, not only marked's
  * tokens. The Markdown rendering code of cli/schist/viewer/index.html (the
  * block between its "Markdown rendering" markers: marked 12.0.2 with raw HTML
- * shown as text, then DOMPurify 3.5.0 with the viewer's settings) runs here
+ * shown as text, then DOMPurify 3.5.1 with the viewer's settings) runs here
  * on jsdom, and the result is put into a container with innerHTML, as the
  * viewer does. Every edge the rule reads must be a list item of a top-level
  * list whose nearest preceding heading, in document order, is an h2 whose
