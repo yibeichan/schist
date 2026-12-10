@@ -2377,10 +2377,6 @@ export async function search_notes(
   // `args.owner` first (sqlite-reader's scope=inherit resolution order),
   // then env (NAME → ID → ""). Unified across all 5 cursor handlers via #115.
   const activeOwner = resolveActiveOwner(args.owner);
-  const ch = canonicalizeQueryHash(args as Record<string, unknown>, activeOwner);
-  if (!ch.ok) return ch.error;
-  const queryHash = ch.queryHash;
-
   // #483: tags are stored normalized (no leading #), so filter on the same form.
   let filterTags: string[] | undefined;
   if (args.tags != null) {
@@ -2388,6 +2384,14 @@ export async function search_notes(
     if (tagsError !== null) return tagsError;
     filterTags = normalizeTags(args.tags);
   }
+  // #936: hash the tags the SQL runs with, so `#foo` and `foo` are one query
+  // for cursor binding and the identical-query refusal.
+  const ch = canonicalizeQueryHash(
+    (filterTags !== undefined ? { ...args, tags: filterTags } : args) as Record<string, unknown>,
+    activeOwner,
+  );
+  if (!ch.ok) return ch.error;
+  const queryHash = ch.queryHash;
 
   // Step 2: Cursor decoding + queryHash binding check. Spec: "Cursor binding
   // to queryHash" — current call's computed queryHash MUST equal the cursor's
@@ -4101,10 +4105,6 @@ export async function list_concepts(
   const TOOL_NAME = "list_concepts" as const;
 
   const activeOwner = resolveActiveOwner();
-  const ch = canonicalizeQueryHash(args as Record<string, unknown>, activeOwner);
-  if (!ch.ok) return ch.error;
-  const queryHash = ch.queryHash;
-
   // #483: tags are stored normalized (no leading #), so filter on the same form.
   let filterTags: string[] | undefined;
   if (args.tags != null) {
@@ -4112,6 +4112,14 @@ export async function list_concepts(
     if (tagsError !== null) return tagsError;
     filterTags = normalizeTags(args.tags);
   }
+  // #936: hash the tags the SQL runs with, so `#foo` and `foo` are one query
+  // for cursor binding and the identical-query refusal.
+  const ch = canonicalizeQueryHash(
+    (filterTags !== undefined ? { ...args, tags: filterTags } : args) as Record<string, unknown>,
+    activeOwner,
+  );
+  if (!ch.ok) return ch.error;
+  const queryHash = ch.queryHash;
 
   // Ingest generation for cursor staleness (#90); see search_notes.
   const generation = await vaultGeneration(vaultRoot);
