@@ -3360,6 +3360,29 @@ async function conceptFiles(vaultRoot: string, dirs: string[]): Promise<ConceptA
 // Enough for any real frontmatter block; a note is not read past this.
 const CLAIMANT_HEAD_BYTES = 64 * 1024;
 
+// A line of a TOML frontmatter block that could set the top-level `concept`
+// key, so the file may claim a concept slug. Three shapes, each over-matching
+// on purpose (a false claimant only leaves a stale reference; a missed one
+// would strip a reference that still resolves):
+//   - a key line whose first dotted part is `concept` (bare or quoted):
+//     `concept = 'x'`, `"concept" = 'x'`, `concept.sub = 1`;
+//   - a table or array-of-tables header whose first part is `concept`:
+//     `[concept]`, `[ "concept" . a ]`, `[[concept]]`;
+//   - a quoted key or header part with a backslash escape, which can spell
+//     `concept` without containing it literally (a unicode escape for "e").
+// Case is ignored although TOML keys are case-sensitive. `concept` in a value,
+// a comment, a longer key (`concept-x`), an inline table or a nested table
+// (`[tool.concept]`) does not match.
+const TOML_CONCEPT_PART = String.raw`(?:concept|"concept"|'concept')`;
+const TOML_CONCEPT_LINE = new RegExp(
+  String.raw`^\s*(?:` +
+    String.raw`${TOML_CONCEPT_PART}\s*[=.]` +
+    String.raw`|\[\[?\s*${TOML_CONCEPT_PART}\s*(?:[\].]|$)` +
+    String.raw`|\[{0,2}\s*"[^"\n]*\\` +
+    String.raw`)`,
+  "i",
+);
+
 /**
  * The `concept:` key of a regular file inside the vault, from its first
  * CLAIMANT_HEAD_BYTES bytes. Throws when the file cannot be read as a regular
@@ -3400,11 +3423,11 @@ async function readConceptKey(vaultRoot: string, rel: string): Promise<string | 
     else if (lines[0].trim() === "{") metadata = JSON.parse(header);
     else if (/^\+{3,}$/.test(lines[0].trim())) {
       // python-frontmatter reads a TOML block only when its `toml` package is
-      // installed in the ingest environment. A block that never mentions
-      // `concept` claims nothing either way; any line that does (a key or a
-      // table header such as `[concept]`) keeps the throw so the file counts
-      // as a claimant.
-      if (lines.slice(1, -1).some((l) => /concept/i.test(l))) throw new Error("unrecognized frontmatter");
+      // installed in the ingest environment. A block with no line that could
+      // set the top-level `concept` key claims nothing either way; any line
+      // that could (see TOML_CONCEPT_LINE) keeps the throw so the file counts
+      // as a claimant. The word in a value, a comment or a longer key does not.
+      if (lines.slice(1, -1).some((l) => TOML_CONCEPT_LINE.test(l))) throw new Error("unrecognized frontmatter");
       return null;
     }
     else throw new Error("unrecognized frontmatter");

@@ -5350,6 +5350,35 @@ describe("delete_note", () => {
       { files: { "notes/toml.md": "+++\ntitle = 'T'\n[concept]\na = 1\n+++\nb\n", "concepts/x.md": plain }, slug: "x", deleted: "concepts/x.md", owner: false },
       { files: { "notes/toml.md": "+++\ntitle = 'T'\n[[concept]]\na = 1\n+++\nb\n", "concepts/x.md": plain }, slug: "x", deleted: "concepts/x.md", owner: false },
       { files: { "notes/toml.md": "+++\ntitle = 'T'\n[\"concept\"]\na = 1\n+++\nb\n", "concepts/x.md": plain }, slug: "x", deleted: "concepts/x.md", owner: false },
+      // #934: "concept" inside a value, a comment, a longer key or a nested
+      // table is not the top-level `concept` key ingest reads.
+      ...([
+        "description = 'This is a conceptual survey.'",
+        "# This is a conceptual note",
+        "tags = [\"AI-concept\"]",
+        "concept-related-work = true",
+        "conceptual = true",
+        "note = 'concept = x'",
+        "[tool.concept]\na = 1",
+        "[[tool.concept]]\na = 1",
+        "meta = { concept = 'x' }",
+        "[a]\nb = 1  # concept",
+      ].map((line): Case => ({ files: { "notes/toml.md": `+++\ntitle = 'Conceptual Framework'\n${line}\n+++\nb\n`, "concepts/x.md": plain }, slug: "x", deleted: "concepts/x.md", owner: true }))),
+      // #934: every spelling of a top-level `concept` key or table still counts.
+      ...([
+        "concept='x'",
+        "  concept   =   'x'",
+        "'concept' = 'x'",
+        "\"concept\"='x'",
+        "Concept = 'x'",
+        "concept.sub = 1",
+        "concept . sub = 1",
+        "\"conc\\u0065pt\" = 'x'",
+        "[ concept ]\na = 1",
+        "[concept.sub]\na = 1",
+        "[ 'concept' . a ]\na = 1",
+        "[[ concept ]]\na = 1",
+      ].map((line): Case => ({ files: { "notes/toml.md": `+++\ntitle = 'T'\n${line}\n+++\nb\n`, "concepts/x.md": plain }, slug: "x", deleted: "concepts/x.md", owner: false }))),
     ];
     return cases;
   })();
