@@ -1805,15 +1805,38 @@ class TestUtf8FileIoUnderAsciiLocale:
         assert _installed_hook_version(hook) == "pinned"
 
     def test_a_utf16_ignore_file_is_refused_not_appended_to(self, tmp_path):
-        from schist.sync import _ensure_ignore_lines
+        from schist.sync import _InitError, _ensure_ignore_lines
 
         path = tmp_path / ".gitignore"
         original = "*.swp\n".encode("utf-16")
         path.write_bytes(original)
-        with pytest.raises(SystemExit) as exc:
+        with pytest.raises(_InitError, match="not UTF-8 text"):
             _ensure_ignore_lines(path, [".schist/"])
-        assert exc.value.code == 1
         assert path.read_bytes() == original
+
+    @patch("schist.sync.git_ops.clone_shallow")
+    @patch("schist.sync.git_ops.setup_sparse_checkout", return_value=(True, ""))
+    @patch("schist.sync._rebuild_index")
+    def test_init_spoke_with_a_utf16_exclude_file_cleans_up_and_exits_1(
+        self, mock_index, mock_sparse, mock_clone, tmp_path, capsys
+    ):
+        from schist.sync import init_spoke
+
+        def clone_with_utf16_exclude(hub_url, dest_path, *a, **kw):
+            info = Path(dest_path) / ".git" / "info"
+            info.mkdir(parents=True)
+            (info / "exclude").write_bytes("*.swp\n".encode("utf-16"))
+            return True, ""
+        mock_clone.side_effect = clone_with_utf16_exclude
+
+        dest = tmp_path / "spoke"
+        args = MagicMock(hub="git@pi:vault.git", scope="s", identity="id")
+        with pytest.raises(SystemExit) as exc:
+            init_spoke(args, str(dest), str(tmp_path / "db.sqlite"))
+        assert exc.value.code == 1
+        assert "not UTF-8 text" in capsys.readouterr().err
+        assert not dest.exists()
+        assert not list(tmp_path.glob(".spoke.init-*"))
 
     def test_init_hub_writes_the_utf8_hook_and_vault_yaml(
         self, tmp_path, run_in_ascii_locale

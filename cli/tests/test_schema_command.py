@@ -836,3 +836,24 @@ class TestDirectoriesConfigResolution:
         assert isinstance(cfg, dict) and cfg["statuses"] == ["draft"]
         assert commands._resolve_schema_config(str(tmp_path))[1] is False
         assert commands._resolve_schema_config(str(tmp_path.parent / "nope"))[1] is True
+
+
+class TestSchemaOnAFileThatIsNotUtf8:
+    """A schist.yaml that cannot be decoded is a one-line refusal naming the
+    file, as it is for `schema --validate`."""
+
+    @pytest.mark.parametrize("raw", [
+        "name: François\n".encode("latin-1"),
+        "name: V\n".encode("utf-16"),
+    ], ids=["latin1", "utf16"])
+    def test_schema_refuses_cleanly(self, tmp_path, capsys, raw):
+        from argparse import Namespace
+
+        from schist import commands
+        (tmp_path / "schist.yaml").write_bytes(raw)
+        with pytest.raises(SystemExit) as exc:
+            commands.schema(Namespace(validate=False), str(tmp_path), str(tmp_path / "db"))
+        assert exc.value.code == 1
+        err = capsys.readouterr().err
+        assert "schist.yaml" in err and "not UTF-8" in err
+        assert "Traceback" not in err and len(err.strip().splitlines()) == 1

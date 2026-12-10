@@ -936,8 +936,13 @@ def schema(args, vault_path: str, db_path: str):
         # parsing the file here as well was a read whose result was
         # discarded — the third read of default.yaml per `schema --validate`
         # invocation that #583 counted.
-        with open(schema_path, encoding='utf-8') as f:
-            cfg = yaml.safe_load(f)
+        try:
+            with open(schema_path, encoding='utf-8') as f:
+                cfg = yaml.safe_load(f)
+        except UnicodeDecodeError as e:
+            print(f'Error: could not read {schema_path}: not UTF-8 text ({e})',
+                  file=sys.stderr)
+            sys.exit(1)
         print(yaml.dump(cfg, default_flow_style=False).rstrip())
         return
 

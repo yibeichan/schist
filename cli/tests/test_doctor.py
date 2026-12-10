@@ -6990,3 +6990,56 @@ class TestMcpServerPathResolution:
             "args": [str(tmp_path / "missing" / "gone.ts"), str(dist / "index.js")],
         })
         assert check_mcp_connections_rule(None).status == "WARN"
+
+
+class TestDoctorReadsVaultFilesAsUtf8:
+    """Files doctor reads are UTF-8 whatever the locale codec is, and a file
+    that really is not UTF-8 is reported as such."""
+
+    _VAULT_YAML = (
+        "vault_version: 1\nname: test\nscope_convention: flat\n"
+        "participants:\n  - name: orcd\n    type: spoke\n    default_scope: global\n"
+        "access:\n  orcd:\n    read: ['*']\n    write: [notes, papers]\n"
+    )
+
+    def _spoke(self, tmp_path: Path, schist_yaml: bytes) -> Path:
+        (tmp_path / "schist.yaml").write_bytes(schist_yaml)
+        (tmp_path / "vault.yaml").write_text(self._VAULT_YAML, encoding="utf-8")
+        (tmp_path / ".schist").mkdir()
+        (tmp_path / ".schist" / "spoke.yaml").write_text(
+            "hub: file:///fake\nidentity: orcd\nscope: global\n", encoding="utf-8")
+        return tmp_path
+
+    def test_root_gitignore_with_non_ascii_text_passes_under_an_ascii_locale(
+        self, tmp_path, run_in_ascii_locale
+    ):
+        (tmp_path / ".git").mkdir()
+        (tmp_path / ".gitignore").write_bytes(
+            ".schist/\n# café\n".encode("utf-8"))
+        out = run_in_ascii_locale(
+            "import sys; from schist.doctor import check_root_gitignore; "
+            "r = check_root_gitignore(sys.argv[1]); print(r.status)",
+            str(tmp_path),
+        )
+        assert out.returncode == 0, out.stderr
+        assert out.stdout.strip() == "PASS"
+
+    def test_spoke_drift_check_reads_a_utf8_schist_yaml_under_an_ascii_locale(
+        self, tmp_path, run_in_ascii_locale
+    ):
+        self._spoke(tmp_path, (
+            "name: François\ndirectories:\n  notes: notes/\n  papers: papers/\n"
+        ).encode("utf-8"))
+        out = run_in_ascii_locale(
+            "import sys; from schist.doctor import check_spoke_acl_drift; "
+            "r = check_spoke_acl_drift(sys.argv[1]); print(r.status)",
+            str(tmp_path),
+        )
+        assert out.returncode == 0, out.stderr
+        assert out.stdout.strip() == "PASS"
+
+    def test_spoke_drift_check_says_a_latin1_schist_yaml_is_not_utf8(self, tmp_path):
+        self._spoke(tmp_path, b"name: Fran\xe7ois\ndirectories:\n  notes: notes/\n")
+        r = check_spoke_acl_drift(str(tmp_path))
+        assert r.status == "SKIP"
+        assert "not UTF-8" in r.message

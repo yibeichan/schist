@@ -20,7 +20,9 @@ import yaml
 
 from . import git_ops
 from .acl import ACLError, NAME_RE, parse_vault_data
-from .spoke_config import SpokeConfig, is_spoke, load_spoke_config, save_spoke_config
+from .spoke_config import (
+    SpokeConfig, SpokeConfigError, is_spoke, load_spoke_config, save_spoke_config,
+)
 
 # Historical default for the now-deprecated --scope-prefix flag. Retained
 # only so init_hub can detect a user-supplied custom value and warn. Keep
@@ -315,11 +317,15 @@ def hooks_reinstall(args, vault_path: str, db_path: str) -> None:
     exclude = Path(exclude_path)
     if not exclude.is_absolute():
         exclude = target / exclude
-    _ensure_ignore_lines(
-        exclude,
-        [".schist/", ".schist/spoke.yaml"],
-        comment="schist runtime state + spoke config (never pushed to hub)",
-    )
+    try:
+        _ensure_ignore_lines(
+            exclude,
+            [".schist/", ".schist/spoke.yaml"],
+            comment="schist runtime state + spoke config (never pushed to hub)",
+        )
+    except _InitError as e:
+        print(f"Error: {e}", file=sys.stderr)
+        sys.exit(1)
 
     if written:
         print(f"Reinstalled hooks: {', '.join(written)} (template v{HOOK_VERSION})")
@@ -453,12 +459,10 @@ def _ensure_ignore_lines(path: Path, lines: list[str], comment: str | None = Non
     if raw.startswith((b"\xff\xfe", b"\xfe\xff")) or b"\x00" in raw:
         # UTF-16 (a PowerShell redirect writes it): appending ASCII lines would
         # corrupt the tail, and git ignores such a file anyway.
-        print(
-            f"Error: {path} is not UTF-8 text (UTF-16 or binary); not appending to it. "
-            "Re-save it as UTF-8 and re-run.",
-            file=sys.stderr,
+        raise _InitError(
+            f"{path} is not UTF-8 text (UTF-16 or binary); not appending to it. "
+            "Re-save it as UTF-8 and re-run."
         )
-        sys.exit(1)
     # errors="replace": the file is only appended to, never rewritten, so a
     # byte that is not UTF-8 costs a comparison, not the user's content.
     existing = raw.decode("utf-8", errors="replace").splitlines()
@@ -755,13 +759,21 @@ def _enter_pull_lock(stack: contextlib.ExitStack, vault_path: str, args) -> None
         sys.exit(PULL_LOCK_BUSY_EXIT)
 
 
+def _load_spoke_config_or_exit(vault_path: str) -> SpokeConfig:
+    try:
+        return load_spoke_config(vault_path)
+    except SpokeConfigError as e:
+        print(f"Error: {e}", file=sys.stderr)
+        sys.exit(1)
+
+
 def sync_pull(args, vault_path: str, db_path: str) -> None:
     """Pull updates from hub and rebuild SQLite index."""
     if not is_spoke(vault_path):
         print("Error: not a spoke vault (missing .schist/spoke.yaml)", file=sys.stderr)
         sys.exit(1)
 
-    config = load_spoke_config(vault_path)
+    config = _load_spoke_config_or_exit(vault_path)
     print(f"Pulling from hub as {config.identity}...")
 
     # A killed pull leaves its rebase behind, with HEAD detached, so the
@@ -1350,7 +1362,7 @@ def sync_push(args, vault_path: str, db_path: str) -> None:
         print("Error: not a spoke vault (missing .schist/spoke.yaml)", file=sys.stderr)
         sys.exit(1)
 
-    config = load_spoke_config(vault_path)
+    config = _load_spoke_config_or_exit(vault_path)
     no_commit = _no_commit_enabled(args)
     if (no_commit and not _force_enabled(args)
             and not _rebase_state_present(_operation_state_dir(vault_path))):
