@@ -893,6 +893,45 @@ container = 1000; L["win:resize"](); out.afterCancel = width();
         assert out["saved"] == "500"
         assert out["afterCancel"] == "500px"
 
+    def test_a_key_press_that_changes_nothing_keeps_the_chosen_width(self):
+        """In a narrowed window ArrowLeft at the widest width changes nothing,
+        so it must not store the clamped width as the user's choice."""
+        out = self._run_resizer("""
+L.pointerdown(ev(500)); L.pointermove(ev(320)); flush(); L.pointerup(ev(320));
+container = 500; L["win:resize"](); out.narrow = width();
+L.keydown({ key: "ArrowLeft", preventDefault() {} });
+out.afterKey = width(); out.saved = store["schist-viewer-detail-width"];
+container = 1000; L["win:resize"](); out.wide = width();
+L.keydown({ key: "ArrowRight", preventDefault() {} });
+out.narrower = width(); out.narrowerSaved = store["schist-viewer-detail-width"];
+""")
+        assert out["narrow"] == "400px" and out["afterKey"] == "400px"
+        assert out["saved"] == "500" and out["wide"] == "500px"
+        # A key press that does change the width is still a choice.
+        assert out["narrower"] == "480px" and out["narrowerSaved"] == "480"
+
+    def test_dragging_back_to_the_start_width_is_not_a_choice(self):
+        out = self._run_resizer("""
+L.pointerdown(ev(500)); L.pointermove(ev(320)); flush(); L.pointerup(ev(320));
+container = 500; L["win:resize"]();
+L.pointerdown(ev(500)); L.pointermove(ev(450)); flush(); L.pointermove(ev(500)); flush(); L.pointerup(ev(500));
+out.after = width(); out.saved = store["schist-viewer-detail-width"];
+container = 1000; L["win:resize"](); out.wide = width();
+""")
+        assert out["after"] == "400px" and out["saved"] == "500" and out["wide"] == "500px"
+
+    def test_cancelling_a_drag_after_the_window_widened_shows_the_chosen_width(self):
+        out = self._run_resizer("""
+L.pointerdown(ev(500)); L.pointermove(ev(320)); flush(); L.pointerup(ev(320));
+container = 500; L["win:resize"](); out.narrow = width();
+L.pointerdown(ev(500)); L.pointermove(ev(450)); flush();
+container = 1000; L["win:resize"]();
+L.pointercancel(ev(450));
+out.after = width(); out.saved = store["schist-viewer-detail-width"];
+""")
+        assert out["narrow"] == "400px"
+        assert out["after"] == "500px" and out["saved"] == "500"
+
     def test_panel_starts_from_the_saved_width_clamped_to_the_window(self):
         out = self._run_resizer("out.w = width();", store={"schist-viewer-detail-width": "900"})
         assert out["w"] == "800px"
