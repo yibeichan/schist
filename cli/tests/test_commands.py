@@ -1325,3 +1325,49 @@ class TestBrokenInstallReachesTheUserAsAnError:
         symlink-loop guards and the pre-#603 tests catch RuntimeError, and
         narrowing the raise must not quietly step out from under them."""
         assert issubclass(commands.SchemaConfigError, RuntimeError)
+
+
+class TestAddConceptCapitalizedDirectory:
+    """The concept axis is matched case-insensitively, as the MCP server's
+    isConceptDirName does, and the file lands in the configured spelling."""
+
+    @staticmethod
+    def _vault(tmp_path: Path, dirname: str) -> Path:
+        (tmp_path / "schist.yaml").write_text(
+            f"name: V\ndirectories:\n  - notes\n  - {dirname}\n"
+        )
+        return tmp_path
+
+    @pytest.mark.parametrize("dirname", ["Concepts", "CONCEPTS"])
+    def test_writes_under_the_configured_spelling(self, tmp_path, capsys, dirname):
+        vault = self._vault(tmp_path, dirname)
+        with patch("schist.commands.git_ops.commit", return_value=(True, "")):
+            commands.add_concept(
+                _add_concept_args(slug="foo", title="Foo"),
+                str(vault), str(vault / ".schist" / "schist.db"),
+            )
+        assert capsys.readouterr().out.strip() == f"{dirname}/foo.md"
+        assert (vault / dirname / "foo.md").is_file()
+        assert [p.name for p in vault.iterdir() if p.name.casefold() == "concepts"] == [dirname]
+
+    def test_duplicate_message_names_the_configured_path(self, tmp_path, capsys):
+        vault = self._vault(tmp_path, "Concepts")
+        with patch("schist.commands.git_ops.commit", return_value=(True, "")):
+            commands.add_concept(
+                _add_concept_args(slug="foo"), str(vault), str(vault / ".schist" / "schist.db"),
+            )
+            capsys.readouterr()
+            with pytest.raises(SystemExit):
+                commands.add_concept(
+                    _add_concept_args(slug="foo"), str(vault), str(vault / ".schist" / "schist.db"),
+                )
+        assert "concept already exists: Concepts/foo.md" in capsys.readouterr().err
+
+    def test_still_refused_without_a_concept_directory(self, tmp_path, capsys):
+        (tmp_path / "schist.yaml").write_text("name: V\ndirectories:\n  - notes\n")
+        with pytest.raises(SystemExit):
+            commands.add_concept(
+                _add_concept_args(), str(tmp_path), str(tmp_path / ".schist" / "schist.db"),
+            )
+        assert "concept creation is disabled" in capsys.readouterr().err
+        assert list(tmp_path.iterdir()) == [tmp_path / "schist.yaml"]
