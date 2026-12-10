@@ -2639,11 +2639,13 @@ class TestRefRejectionLog:
         written = (tmp_path / "hooks" / "rejected-pushes.log").read_text(encoding="utf-8")
         assert "REF_REJECTED identity=x" in written
 
-    def test_a_write_error_is_swallowed(self, tmp_path):
+    def test_a_write_error_is_swallowed(self, tmp_path, caplog):
         from schist.pre_receive import log_ref_rejection
         blocker = tmp_path / "blocker"
         blocker.write_text("a file, so the log's parent cannot be a directory")
-        log_ref_rejection("x", ["r"], log_path=blocker / "rejected-pushes.log")
+        with caplog.at_level("WARNING", logger="schist.pre_receive"):
+            log_ref_rejection("x", ["r"], log_path=blocker / "rejected-pushes.log")
+        assert "Failed to write rejection log" in caplog.text
 
 
 class TestRateLimitRejectionLog:
@@ -2699,11 +2701,22 @@ class TestRateLimitRejectionLog:
         pr.log_pinning_rejection("mallory")
         assert "PINNING_REJECTED identity=mallory" in target.read_text(encoding="utf-8")
 
-    def test_a_write_error_is_swallowed(self, tmp_path):
+    def test_a_write_error_is_swallowed(self, tmp_path, caplog):
         from schist.pre_receive import log_rate_limit_rejection
         blocker = tmp_path / "blocker"
         blocker.write_text("a file")
-        log_rate_limit_rejection("x", self._result(), log_path=blocker / "rejected-pushes.log")
+        with caplog.at_level("WARNING", logger="schist.pre_receive"):
+            log_rate_limit_rejection(
+                "x", self._result(), log_path=blocker / "rejected-pushes.log")
+        assert "Failed to write rejection log" in caplog.text
+
+    def test_pinning_log_write_error_is_swallowed(self, tmp_path, caplog):
+        from schist.pre_receive import log_pinning_rejection
+        blocker = tmp_path / "blocker"
+        blocker.write_text("a file")
+        with caplog.at_level("WARNING", logger="schist.pre_receive"):
+            log_pinning_rejection("x", log_path=blocker / "rejected-pushes.log")
+        assert "Failed to write rejection log" in caplog.text
 
 
 # ── The hook reads the same names under any locale ──────────────────────────
