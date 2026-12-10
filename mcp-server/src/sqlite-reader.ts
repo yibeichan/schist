@@ -811,11 +811,24 @@ export function tryIndexedEdgeKeys(vaultRoot: string, source: string): Set<strin
  * returns null silently. Any other failure (a database locked past the busy
  * timeout, the table mid-rebuild during an ingest, an unreadable file, the
  * native module failing to load) also returns null, so the caller allows the
- * write, but is reported once on stderr with the error message.
+ * write, but is reported on stderr with the error message, once per call (so
+ * once per write, not once per slug).
  */
 export function tryKnownConceptSlugs(vaultRoot: string, slugs: string[]): Set<string> | null {
   const dbPath = path.join(vaultRoot, ".schist", "schist.db");
-  if (!fs.existsSync(dbPath)) return null;
+  const reportUnreadable = (e: unknown): null => {
+    const message = e instanceof Error ? e.message : String(e);
+    console.error(`[schist] concept existence check skipped, the index could not be read: ${message}`);
+    return null;
+  };
+  // Only a missing path is the quiet "no index yet" case. lstat does not follow
+  // a symlink, so a dangling link or an unreadable .schist directory (EACCES,
+  // ENOTDIR) goes on to the reported branch instead of looking like no index.
+  try {
+    fs.lstatSync(dbPath);
+  } catch (e) {
+    return (e as NodeJS.ErrnoException).code === "ENOENT" ? null : reportUnreadable(e);
+  }
   try {
     const db = new Database(dbPath, { readonly: true, fileMustExist: true });
     try {
@@ -827,10 +840,7 @@ export function tryKnownConceptSlugs(vaultRoot: string, slugs: string[]): Set<st
     }
   } catch (e) {
     const message = e instanceof Error ? e.message : String(e);
-    if (!/no such table: concepts/.test(message)) {
-      console.error(`[schist] concept existence check skipped, the index could not be read: ${message}`);
-    }
-    return null;
+    return /no such table: concepts/.test(message) ? null : reportUnreadable(e);
   }
 }
 

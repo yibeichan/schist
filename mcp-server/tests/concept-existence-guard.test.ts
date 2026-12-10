@@ -13,6 +13,7 @@ import { promisify } from "util";
 import Database from "better-sqlite3";
 import { create_note, update_note, loadVaultConfig } from "../src/tools.js";
 import { parseNote } from "../src/markdown-parser.js";
+import { tryKnownConceptSlugs } from "../src/sqlite-reader.js";
 
 const execFile = promisify(execFileCb);
 const TEST_AGENT = "test-agent";
@@ -266,5 +267,42 @@ describe("an index that cannot answer allows the write and says why only when it
     expect(res.error).toBeUndefined();
     expect(logged).toHaveLength(1);
     expect(logged[0]).toContain("could not be read");
+  }, 30000);
+});
+
+describe("unreadable index states are reported, only a missing path is silent (#940)", () => {
+  async function createWith(prepare: (v: string) => Promise<void>) {
+    const { vault, config } = await makeVault();
+    await prepare(vault);
+    const spy = jest.spyOn(console, "error").mockImplementation(() => undefined);
+    try {
+      const res = await create_note(
+        vault, { owner: TEST_AGENT, title: "T", body: "b", concepts: ["not-indexed-yet"] }, config,
+      ) as Res;
+      return { res, logged: spy.mock.calls.map((c) => String(c[0])).filter((m) => m.includes("concept existence check")) };
+    } finally {
+      spy.mockRestore();
+    }
+  }
+
+  it("logs and allows the write when schist.db is a dangling symlink", async () => {
+    const { res, logged } = await createWith(async (v) => {
+      await fs.mkdir(path.join(v, ".schist"), { recursive: true });
+      await fs.symlink(path.join(v, "nowhere.db"), path.join(v, ".schist", "schist.db"));
+    });
+    expect(res.error).toBeUndefined();
+    expect(logged).toHaveLength(1);
+  }, 30000);
+
+  it("tryKnownConceptSlugs logs and returns null when .schist is a file, not a directory", async () => {
+    const { vault } = await makeVault();
+    await fs.writeFile(path.join(vault, ".schist"), "not a directory");
+    const spy = jest.spyOn(console, "error").mockImplementation(() => undefined);
+    try {
+      expect(tryKnownConceptSlugs(vault, ["x"])).toBeNull();
+      expect(spy.mock.calls.filter((c) => String(c[0]).includes("concept existence check"))).toHaveLength(1);
+    } finally {
+      spy.mockRestore();
+    }
   }, 30000);
 });

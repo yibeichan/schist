@@ -3369,24 +3369,35 @@ async function conceptFiles(vaultRoot: string, dirs: string[]): Promise<ConceptA
 // Enough for any real frontmatter block; a note is not read past this.
 const CLAIMANT_HEAD_BYTES = 64 * 1024;
 
+// The standalone word `concept`: not inside a longer bare word or key
+// (`conceptual`, `concepts`, `AI-concept`, `concept-x`). The lookbehind and
+// lookahead are single characters, so the match is linear.
+const TOML_CONCEPT_WORD = /(?<![A-Za-z0-9_-])concept(?![A-Za-z0-9_-])/i;
+
 /**
  * Whether a line of a TOML frontmatter block could set the top-level `concept`
- * key, so the file may claim a concept slug. Shapes, each over-matching on
- * purpose (a false claimant only leaves a stale reference; a missed one would
- * strip a reference that still resolves):
- *   - a key line whose first dotted part is `concept` (bare or quoted):
- *     `concept = 'x'`, `"concept" = 'x'`, `concept.sub = 1`;
- *   - a table or array-of-tables header whose first part is `concept`:
- *     `[concept]`, `[ "concept" . a ]`, `[[concept]]`;
- *   - a quoted key or header part with a backslash escape, which can spell
- *     `concept` without containing it literally (a unicode escape for "e").
+ * key, so the file may claim a concept slug. ingest reads the block with
+ * python-frontmatter's `toml` handler, which is not a conforming TOML reader:
+ * it stores a dotted key that ends in `concept` and has a multi-line value at
+ * the top level (`x.concept = """a` newline `b"""` gives `{"x": {}, "concept":
+ * "a\nb"}`), and it accepts an empty first key part (`.concept = 1`,
+ * `"".concept = 1`). A scanner that looks only at the first key part misses
+ * both, so the rule over-matches (a false claimant only leaves a stale
+ * reference; a missed one would strip a reference that still resolves):
+ *   - a table or array-of-tables header (first character `[`): claims when its
+ *     first part is `concept`, bare or quoted (`[concept]`, `[[ "concept" . a ]]`);
+ *     `[tool.concept]` does not;
+ *   - any other line: claims when it contains the standalone word `concept`
+ *     anywhere (`concept = 1`, `x.concept = """a`, `"concept" = 1`,
+ *     `.concept = 1`), unless its first character is `#` (a comment). A longer
+ *     word (`conceptual`, `concepts`, `AI-concept`, `concept-x`) does not claim;
+ *   - a line that starts with a double-quoted key part holding a backslash
+ *     escape claims, since an escape can spell `concept` (a unicode escape for
+ *     "e") without containing it.
  * Whitespace is Python's (PY_WHITESPACE: it has U+0085 and U+001C-U+001F, which
- * JS `\s` lacks), because ingest's TOML reader is Python. Case is ignored
- * although TOML keys are case-sensitive. `concept` in a value, a comment, a
- * longer key (`concept-x`), an inline table or a nested table
- * (`[tool.concept]`) does not match. One left-to-right pass, so the cost is
- * linear in the line however it is padded (a regex with `\s*` before an
- * optional token backtracks quadratically on a long whitespace run).
+ * JS `\s` lacks). Case is ignored although TOML keys are case-sensitive. The
+ * scan is a single pass, so the cost is linear in the line however it is
+ * padded.
  */
 export function tomlLineMayClaimConcept(line: string): boolean {
   const n = line.length;
@@ -3396,15 +3407,14 @@ export function tomlLineMayClaimConcept(line: string): boolean {
     return i;
   };
   let i = skipWs(0);
-  let header = false;
-  if (line[i] === "[") {
-    header = true;
+  const header = line[i] === "[";
+  if (header) {
     i++;
     if (line[i] === "[") i++;
     i = skipWs(i);
   }
-  // The first key part: quoted (an escape anywhere before its end claims) or bare.
-  let part: string;
+  // The first key part, if quoted: a backslash before its end claims.
+  let part: string | null = null;
   if (line[i] === '"' || line[i] === "'") {
     const quote = line[i];
     let j = i + 1;
@@ -3412,10 +3422,16 @@ export function tomlLineMayClaimConcept(line: string): boolean {
       if (quote === '"' && line[j] === "\\") return true;
       j++;
     }
-    if (j >= n) return false; // unterminated: no key part
-    part = line.slice(i + 1, j);
-    i = j + 1;
-  } else {
+    if (j < n) {
+      part = line.slice(i + 1, j);
+      i = j + 1;
+    }
+  }
+  if (!header) {
+    return line[skipWs(0)] !== "#" && TOML_CONCEPT_WORD.test(line);
+  }
+  if (part === null) {
+    if (line[i] === '"' || line[i] === "'") return false; // unterminated quote: no key part
     let j = i;
     while (j < n && /[A-Za-z0-9_-]/.test(line[j])) j++;
     part = line.slice(i, j);
@@ -3423,8 +3439,7 @@ export function tomlLineMayClaimConcept(line: string): boolean {
   }
   if (part.toLowerCase() !== "concept") return false;
   i = skipWs(i);
-  if (header) return i >= n || line[i] === "]" || line[i] === ".";
-  return line[i] === "=" || line[i] === ".";
+  return i >= n || line[i] === "]" || line[i] === ".";
 }
 
 /**

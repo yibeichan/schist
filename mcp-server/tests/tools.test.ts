@@ -5350,19 +5350,16 @@ describe("delete_note", () => {
       { files: { "notes/toml.md": "+++\ntitle = 'T'\n[concept]\na = 1\n+++\nb\n", "concepts/x.md": plain }, slug: "x", deleted: "concepts/x.md", owner: false },
       { files: { "notes/toml.md": "+++\ntitle = 'T'\n[[concept]]\na = 1\n+++\nb\n", "concepts/x.md": plain }, slug: "x", deleted: "concepts/x.md", owner: false },
       { files: { "notes/toml.md": "+++\ntitle = 'T'\n[\"concept\"]\na = 1\n+++\nb\n", "concepts/x.md": plain }, slug: "x", deleted: "concepts/x.md", owner: false },
-      // #934: "concept" inside a value, a comment, a longer key or a nested
-      // table is not the top-level `concept` key ingest reads.
+      // #934: a comment line, a longer word (conceptual, AI-concept, concept-x) or a
+      // nested table header (a standalone `concept` on a key line still claims).
       ...([
         "description = 'This is a conceptual survey.'",
         "# This is a conceptual note",
         "tags = [\"AI-concept\"]",
         "concept-related-work = true",
         "conceptual = true",
-        "note = 'concept = x'",
         "[tool.concept]\na = 1",
         "[[tool.concept]]\na = 1",
-        "meta = { concept = 'x' }",
-        "[a]\nb = 1  # concept",
       ].map((line): Case => ({ files: { "notes/toml.md": `+++\ntitle = 'Conceptual Framework'\n${line}\n+++\nb\n`, "concepts/x.md": plain }, slug: "x", deleted: "concepts/x.md", owner: true }))),
       // #934: every spelling of a top-level `concept` key or table still counts.
       ...([
@@ -5378,7 +5375,27 @@ describe("delete_note", () => {
         "[concept.sub]\na = 1",
         "[ 'concept' . a ]\na = 1",
         "[[ concept ]]\na = 1",
+        "note = 'concept = x'",
+        "meta = { concept = 'x' }",
+        "[a]\nb = 1  # concept",
       ].map((line): Case => ({ files: { "notes/toml.md": `+++\ntitle = 'T'\n${line}\n+++\nb\n`, "concepts/x.md": plain }, slug: "x", deleted: "concepts/x.md", owner: false }))),
+      // #934: python-frontmatter's toml handler stores a dotted key ending in
+      // `concept` with a multi-line value at the top level, and accepts an empty
+      // first key part; each still claims. Longer words and comments do not.
+      ...([
+        'x.concept = """a\nb"""',
+        "a.b.\"concept\" = '''m\nn'''",
+        ".concept = 1",
+        "\"\".concept = 1",
+        "''.\"concept\" = 1",
+      ].map((line): Case => ({ files: { "notes/toml.md": `+++\ntitle = 'T'\n${line}\n+++\nb\n`, "concepts/x.md": plain }, slug: "x", deleted: "concepts/x.md", owner: false }))),
+      ...([
+        'concepts = ["a"]',
+        'description = "conceptual"',
+        "# a concept",
+        'related = ["concepts/attention"]',
+        "  # concept = 1",
+      ].map((line): Case => ({ files: { "notes/toml.md": `+++\ntitle = 'T'\n${line}\n+++\nb\n`, "concepts/x.md": plain }, slug: "x", deleted: "concepts/x.md", owner: true }))),
       // #934: ingest's TOML reader is Python, whose whitespace includes U+0085
       // and U+001C-U+001F (JS `\s` has neither), so a key spelled with one still
       // claims. A line padded with a long whitespace run claims nothing.
@@ -7535,5 +7552,53 @@ describe("tomlLineMayClaimConcept", () => {
     const { tomlLineMayClaimConcept } = await import("../src/tools.js");
     expect(tomlLineMayClaimConcept(" ".repeat(65536) + "concept = 1")).toBe(true);
     expect(tomlLineMayClaimConcept("\u0085".repeat(32768) + "[concept]")).toBe(true);
+  });
+});
+
+describe("tomlLineMayClaimConcept: the word rule for non-header lines (#934)", () => {
+  it.each([
+    'x.concept = """a',
+    "a.b.\"concept\" = '''m",
+    ".concept = 1",
+    "\"\".concept = 1",
+    "''.\"concept\" = 1",
+    "concept = 1",
+    "  \"concept\" = 1",
+    "Concept = 1",
+    "x = { concept = 1 }",
+    "[concept]",
+    "[ \"concept\" . a ]",
+    "\"conc\\u0065pt\" = 1",
+  ])("claims %s", async (line) => {
+    const { tomlLineMayClaimConcept } = await import("../src/tools.js");
+    expect(tomlLineMayClaimConcept(line)).toBe(true);
+  });
+
+  it.each([
+    'concepts = ["a"]',
+    'description = "conceptual"',
+    'tags = ["AI-concept"]',
+    "# a concept",
+    "   # a concept",
+    "[tool.concept]",
+    'related = ["concepts/attention"]',
+    "concept-related-work = true",
+    "x = 1",
+  ])("does not claim %s", async (line) => {
+    const { tomlLineMayClaimConcept } = await import("../src/tools.js");
+    expect(tomlLineMayClaimConcept(line)).toBe(false);
+  });
+
+  it.each([
+    ["one long word", "a".repeat(65536)],
+    ["a repeated partial word", "concep ".repeat(9000)],
+    ["a long word that contains concept", "concept".repeat(9000) + "s"],
+    ["hyphenated near-misses", "-concept-".repeat(7000)],
+  ])("takes linear time on %s", async (_label, line) => {
+    const { tomlLineMayClaimConcept } = await import("../src/tools.js");
+    const start = performance.now();
+    const result = tomlLineMayClaimConcept("x = " + line);
+    expect(performance.now() - start).toBeLessThan(200);
+    expect(result).toBe(false);
   });
 });
