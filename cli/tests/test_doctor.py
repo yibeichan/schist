@@ -6975,3 +6975,175 @@ class TestMcpServerPathResolution:
             "args": [str(tmp_path / "missing" / "gone.ts"), str(dist / "index.js")],
         })
         assert check_mcp_connections_rule(None).status == "WARN"
+
+
+class TestPaperCitationMetadata:
+    """#504: papers/ notes whose citation metadata the index cannot see."""
+
+    BLOCK = (
+        "## Citation-grade metadata\n\n```yaml\n"
+        "doi: 10.1000/x\nbibtex_key: smith2020\n```\n"
+    )
+
+    def _note(self, vault, name, front, body="text\n"):
+        p = vault / "papers" / name
+        p.parent.mkdir(parents=True, exist_ok=True)
+        fm = f"---\n{front}---\n" if front is not None else ""
+        p.write_text(fm + body, encoding="utf-8")
+
+    def test_skip_without_vault_or_papers_dir(self, tmp_path):
+        from schist.doctor import check_paper_citation_metadata
+        assert check_paper_citation_metadata(None).status == "SKIP"
+        assert check_paper_citation_metadata(str(tmp_path)).status == "SKIP"
+
+    def test_body_block_without_frontmatter_ids_warns(self, tmp_path):
+        from schist.doctor import check_paper_citation_metadata
+        self._note(tmp_path, "a.md", "title: A\nyear: 2020\n", self.BLOCK)
+        r = check_paper_citation_metadata(str(tmp_path))
+        assert r.status == "WARN"
+        assert "papers/a.md" in r.message
+        assert "frontmatter" in (r.fix or "")
+
+    def test_frontmatter_doi_passes_even_with_body_block(self, tmp_path):
+        from schist.doctor import check_paper_citation_metadata
+        self._note(tmp_path, "a.md", "doi: 10.1000/x\n", self.BLOCK)
+        assert check_paper_citation_metadata(str(tmp_path)).status == "PASS"
+
+    def test_unrelated_yaml_block_is_not_flagged(self, tmp_path):
+        from schist.doctor import check_paper_citation_metadata
+        self._note(tmp_path, "a.md", "year: 2020\n",
+                   "```yaml\nname: x\n```\n")
+        assert check_paper_citation_metadata(str(tmp_path)).status == "PASS"
+
+    def test_bare_stub_is_listed_without_warning(self, tmp_path):
+        from schist.doctor import check_paper_citation_metadata
+        self._note(tmp_path, "stub.md", "title: only a title\n")
+        self._note(tmp_path, "ok.md", "doi: 10.1000/x\n")
+        r = check_paper_citation_metadata(str(tmp_path))
+        assert r.status == "PASS"
+        assert "papers/stub.md" in r.message
+        assert "papers/ok.md" not in r.message
+
+    def test_note_without_frontmatter_is_bare(self, tmp_path):
+        from schist.doctor import check_paper_citation_metadata
+        self._note(tmp_path, "nofm.md", None, "just text\n")
+        r = check_paper_citation_metadata(str(tmp_path))
+        assert r.status == "PASS" and "papers/nofm.md" in r.message
+
+    def test_long_lists_are_capped(self, tmp_path):
+        from schist.doctor import check_paper_citation_metadata
+        for i in range(13):
+            self._note(tmp_path, f"s{i:02}.md", "title: t\n")
+        r = check_paper_citation_metadata(str(tmp_path))
+        assert "13 note(s)" in r.message and "and 3 more" in r.message
+
+    def test_registered_in_run_doctor(self, tmp_path):
+        from schist.doctor import run_doctor
+        labels = [r.label for r in run_doctor(str(tmp_path), None)]
+        assert "Paper citation metadata" in labels
+
+    def test_note_ids_are_escaped(self, tmp_path):
+        from schist.doctor import check_paper_citation_metadata
+        self._note(tmp_path, "esc\x1b[31mX.md", "title: t\n")
+        self._note(tmp_path, "w\x1b[31m.md", "year: 2020\n", self.BLOCK)
+        r = check_paper_citation_metadata(str(tmp_path))
+        assert "\x1b" not in r.message and "\\x1b" in r.message
+
+    def test_readme_is_not_a_paper_note(self, tmp_path):
+        from schist.doctor import check_paper_citation_metadata
+        self._note(tmp_path, "README.md", None, "about this folder\n")
+        self._note(tmp_path, "ok.md", "doi: 10.1000/x\n")
+        r = check_paper_citation_metadata(str(tmp_path))
+        assert r.status == "PASS" and "README" not in r.message
+
+    def test_symlink_outside_the_vault_is_not_read(self, tmp_path):
+        from schist.doctor import check_paper_citation_metadata
+        vault = tmp_path / "vault"
+        outside = tmp_path / "outside.md"
+        outside.write_text("---\nyear: 2020\n---\n" + self.BLOCK)
+        (vault / "papers").mkdir(parents=True)
+        (vault / "papers" / "leak.md").symlink_to(outside)
+        r = check_paper_citation_metadata(str(vault))
+        assert r.status == "PASS" and "leak" not in r.message
+
+    def test_yaml_block_inside_an_outer_fence_is_not_flagged(self, tmp_path):
+        from schist.doctor import check_paper_citation_metadata
+        body = "````markdown\n```yaml\ndoi: 10.1000/x\n```\n````\n"
+        self._note(tmp_path, "a.md", "year: 2020\n", body)
+        assert check_paper_citation_metadata(str(tmp_path)).status == "PASS"
+
+    def test_block_with_yaml_alias_is_skipped(self, tmp_path):
+        from schist.doctor import check_paper_citation_metadata
+        body = "```yaml\nidentifier: &id 10.1000/x\ndoi: *id\n```\n"
+        self._note(tmp_path, "alias.md", "year: 2020\n", body)
+        assert check_paper_citation_metadata(str(tmp_path)).status == "PASS"
+
+    def test_papers_excluded_from_ingest_is_skipped(self, tmp_path):
+        from schist.doctor import check_paper_citation_metadata
+        self._note(tmp_path, "a.md", "year: 2020\n", self.BLOCK)
+        (tmp_path / "schist.yaml").write_text("directories: [notes]\n")
+        assert check_paper_citation_metadata(str(tmp_path)).status == "SKIP"
+
+    def test_nested_papers_outside_root_is_not_reported(self, tmp_path):
+        from schist.doctor import check_paper_citation_metadata
+        self._note(tmp_path / "notes", "nested.md", "year: 2020\n", self.BLOCK)
+        self._note(tmp_path, "ok.md", "doi: 10.1000/x\n")
+        result = check_paper_citation_metadata(str(tmp_path))
+        assert result.status == "PASS"
+        assert "1 papers/ note(s) scanned" in result.message
+
+    def test_oversized_note_is_skipped(self, tmp_path):
+        from schist.doctor import check_paper_citation_metadata
+        self._note(tmp_path, "big.md", "year: 2020\n", "x" * (3 << 20))
+        r = check_paper_citation_metadata(str(tmp_path))
+        assert "unreadable" in r.message and "papers/big.md" in r.message
+
+    def test_a_capitalized_papers_directory_is_checked(self, tmp_path):
+        from schist.doctor import check_paper_citation_metadata
+        p = tmp_path / "Papers" / "a.md"
+        p.parent.mkdir()
+        p.write_text("---\nyear: 2020\n---\n" + self.BLOCK, encoding="utf-8")
+        r = check_paper_citation_metadata(str(tmp_path))
+        assert r.status == "WARN", r.message
+        assert "Papers/a.md" in r.message
+
+    def test_unreadable_notes_are_named_up_to_a_cap(self, tmp_path):
+        from schist.doctor import check_paper_citation_metadata
+        for i in range(12):
+            p = tmp_path / "papers" / f"bad{i:02d}.md"
+            p.parent.mkdir(exist_ok=True)
+            p.write_bytes(b"---\nyear: 2020\n---\n\xff\xfe\n")
+        r = check_paper_citation_metadata(str(tmp_path))
+        assert "12 unreadable note(s) skipped" in r.message
+        assert "papers/bad00.md" in r.message and "(and 2 more)" in r.message
+        assert "papers/bad11.md" not in r.message
+
+    @pytest.mark.parametrize("block", [
+        "DOI: 10.1000/x\n", "Bibtex_Key: smith2020\n"])
+    def test_body_key_names_are_matched_case_insensitively(self, tmp_path, block):
+        from schist.doctor import check_paper_citation_metadata
+        self._note(tmp_path, "a.md", "year: 2020\n", f"```yaml\n{block}```\n")
+        assert check_paper_citation_metadata(str(tmp_path)).status == "WARN"
+
+    def test_a_nested_body_key_is_not_matched(self, tmp_path):
+        from schist.doctor import check_paper_citation_metadata
+        self._note(tmp_path, "a.md", "year: 2020\n",
+                   "```yaml\ncitation:\n  doi: 10.1000/x\n```\n")
+        assert check_paper_citation_metadata(str(tmp_path)).status == "PASS"
+
+    def test_case_variant_directories_report_each_note_once(self, tmp_path):
+        from schist.doctor import check_paper_citation_metadata
+        real = tmp_path / "Papers"
+        real.mkdir()
+        if (tmp_path / "papers").exists():
+            pytest.skip("case-insensitive filesystem")
+        (tmp_path / "papers").mkdir()
+        (real / "a.md").write_text("---\nyear: 2020\n---\n" + self.BLOCK, encoding="utf-8")
+        (tmp_path / "papers" / "b.md").write_text(
+            "---\nyear: 2020\n---\n" + self.BLOCK, encoding="utf-8")
+        (tmp_path / "PAPERS").symlink_to(real)
+        r = check_paper_citation_metadata(str(tmp_path))
+        assert r.status == "WARN", r.message
+        assert r.message.count("a.md") == 1 and r.message.count("b.md") == 1
+        assert "PAPERS/" not in r.message
+        assert r.message.startswith("2 note(s)")

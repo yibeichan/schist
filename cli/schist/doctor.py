@@ -961,6 +961,172 @@ def check_stale_atomic_temps(vault_path: Optional[str]) -> CheckResult:
     )
 
 
+_CITATION_BODY_KEYS = ("doi", "bibtex_key")
+_PAPER_LIST_LIMIT = 10
+# A paper note is a few KB; a larger file or yaml block is not read, so a
+# pushed note cannot make doctor parse without bound.
+_PAPER_NOTE_MAX = 2 << 20
+_PAPER_BLOCK_MAX = 16384
+
+
+class _NoAliasLoader(yaml.SafeLoader):
+    """SafeLoader that refuses aliases, which are what lets a small block
+    describe a huge structure."""
+
+    def compose_node(self, parent, index):
+        if self.check_event(yaml.events.AliasEvent):
+            raise yaml.YAMLError("yaml alias")
+        return super().compose_node(parent, index)
+
+
+def _body_block_citation_keys(body: str) -> list[str]:
+    """DOI / bibtex_key keys found in top-level fenced yaml blocks of a note
+    body. Fences are found the way ingest finds them for the Connections
+    rule, so a yaml block shown inside a longer outer fence is not counted."""
+    from .ingest import _FENCE_OPEN_RE, _fence_end, normalize_newlines
+
+    lines = normalize_newlines(body).split("\n")
+    found: list[str] = []
+    i = 0
+    while i < len(lines):
+        close = _fence_end(lines, i)
+        if close is None:
+            # Not a fence the connection rule accepts (an outer run with
+            # fences inside it, say): still skip what a Markdown renderer
+            # shows as its code, up to the closing run or the end.
+            m = _FENCE_OPEN_RE.fullmatch(lines[i])
+            if m is not None:
+                run = m.group(2)
+                i += 1
+                while i < len(lines) and not (
+                        lines[i].strip(" ") and set(lines[i].strip(" ")) == {run[0]}
+                        and len(lines[i].strip(" ")) >= len(run)):
+                    i += 1
+            i += 1
+            continue
+        info = lines[i].strip().lstrip("`~").strip().lower()
+        block = "\n".join(lines[i + 1:close])
+        if info in ("yaml", "yml") and len(block) <= _PAPER_BLOCK_MAX:
+            try:
+                data = yaml.load(block, Loader=_NoAliasLoader)  # noqa: S506 — safe subclass
+            except (yaml.YAMLError, RecursionError, ValueError):
+                data = None
+            if isinstance(data, dict):
+                # Top-level keys only, compared case-insensitively (DOI, Bibtex_Key).
+                present = {k.casefold() for k in data if isinstance(k, str)}
+                found.extend(k for k in _CITATION_BODY_KEYS
+                             if k in present and k not in found)
+        i = close + 1
+    return found
+
+
+def _id_list(ids: list[str]) -> str:
+    shown = ", ".join(_printable(i) for i in ids[:_PAPER_LIST_LIMIT])
+    extra = len(ids) - _PAPER_LIST_LIMIT
+    return f"{shown} (and {extra} more)" if extra > 0 else shown
+
+
+def check_paper_citation_metadata(vault_path: Optional[str]) -> CheckResult:
+    """Flag `papers/` notes whose citation metadata the index cannot see (#504).
+
+    `paper_metadata` is filled from frontmatter only (`ingest.PAPER_FIELDS`).
+    A note that carries its DOI or bibtex key in a fenced yaml block of the
+    body, under a "Citation-grade metadata" heading for instance, is indexed
+    with verified = 0 and no identifiers, and nothing says so. A note with no
+    paper field in its frontmatter at all is invisible the same way.
+
+    WARN on the first kind, with the note ids. The second is listed in the
+    result line (PASS, or after the WARN text) so bare stubs can be
+    enumerated from the files; doctor has no informational status.
+    """
+    label = "Paper citation metadata"
+    if not vault_path:
+        return CheckResult("SKIP", label, "skipped (no vault)")
+    import frontmatter
+    from .ingest import (
+        PAPER_FIELDS, SKIP_DIRS, SchemaConfigError, _configured_content_roots,
+        connection_body, is_indexed_path, patch_frontmatter_flow_hashtags,
+    )
+
+    vault = Path(vault_path).resolve()
+    # The directory is matched case-insensitively, as ingest matches content
+    # roots, so a vault that spells it `Papers` is still checked.
+    paper_dirs = sorted(
+        (d for d in vault.iterdir() if d.name.casefold() == "papers" and d.is_dir()),
+        key=lambda d: (d.is_symlink(), d.name),
+    )
+    if not paper_dirs:
+        return CheckResult("SKIP", label, "no papers/ directory")
+    try:
+        content_roots = _configured_content_roots(vault)
+    except SchemaConfigError:
+        return CheckResult("SKIP", label, "could not read ingest content directories")
+    if "papers" not in content_roots:
+        return CheckResult("SKIP", label, "papers/ is outside the configured content directories")
+    paper_dirs = [d for d in paper_dirs if d.resolve().is_relative_to(vault)]
+    if not paper_dirs:
+        return CheckResult("SKIP", label, "papers/ resolves outside the vault")
+
+    body_only: list[str] = []
+    bare: list[str] = []
+    unreadable: list[str] = []
+    scanned = 0
+    seen: set[Path] = set()
+    # Real directories come first, so a note reached through a symlinked
+    # case variant is reported once, under its real path.
+    for path in (p for d in paper_dirs for p in sorted(d.rglob("*.md"))):
+        rel = path.relative_to(vault)
+        if not is_indexed_path(rel, content_roots):
+            continue
+        try:
+            resolved = path.resolve()
+            if (
+                not resolved.is_relative_to(vault)
+                or any(part in SKIP_DIRS for part in resolved.relative_to(vault).parts)
+                or not resolved.is_file()
+            ):
+                continue
+            if resolved in seen:
+                continue
+            seen.add(resolved)
+            with resolved.open("rb") as note:
+                data = note.read(_PAPER_NOTE_MAX + 1)
+            if len(data) > _PAPER_NOTE_MAX:
+                unreadable.append(rel.as_posix())
+                continue
+            text = patch_frontmatter_flow_hashtags(data.decode("utf-8"))
+            post = frontmatter.loads(text)
+        except Exception:  # noqa: BLE001 — ingest skips such a note too
+            unreadable.append(rel.as_posix())
+            continue
+        scanned += 1
+        meta = post.metadata if isinstance(post.metadata, dict) else {}
+        if not any(k in meta for k in PAPER_FIELDS):
+            bare.append(rel.as_posix())
+        if not any(meta.get(k) for k in _CITATION_BODY_KEYS) and \
+                _body_block_citation_keys(connection_body(text)):
+            body_only.append(rel.as_posix())
+
+    tail = ""
+    if bare:
+        tail = (f"{len(bare)} note(s) have no paper field in their "
+                f"frontmatter: {_id_list(bare)}")
+    if unreadable:
+        tail += ("; " if tail else "") + (
+            f"{len(unreadable)} unreadable note(s) skipped: {_id_list(unreadable)}")
+    if body_only:
+        msg = (f"{len(body_only)} note(s) keep doi/bibtex_key in a fenced yaml "
+               f"block of the body, which the index does not read: "
+               f"{_id_list(body_only)}")
+        return CheckResult(
+            "WARN", label, msg + (f"; {tail}" if tail else ""),
+            "Promote the block's keys to the note's frontmatter; "
+            "paper_metadata only reads frontmatter.",
+        )
+    msg = f"{scanned} papers/ note(s) scanned, no body-only citation metadata"
+    return CheckResult("PASS", label, msg + (f"; {tail}" if tail else ""))
+
+
 def check_root_gitignore(vault_path: Optional[str]) -> CheckResult:
     """Warn when the vault root's tracked .gitignore does not cover .schist/.
 
@@ -4706,6 +4872,7 @@ def run_doctor(vault_path: Optional[str], db_path: Optional[str],
         check_hooks_freshness(vault_path),
         check_hooks_path(vault_path),
         check_root_gitignore(vault_path),
+        check_paper_citation_metadata(vault_path),
         check_stale_atomic_temps(vault_path),
         check_ingest_available(vault_path),
         check_spoke(vault_path),
