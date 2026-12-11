@@ -27,6 +27,7 @@ import Database from "better-sqlite3";
 import {
   INDEX_CONTRACT_FALLBACK,
   INDEX_SCHEMA_VERSION,
+  REQUIRED_CONCEPTS_COLUMNS,
   loadIndexContract,
 } from "../src/sqlite-reader.js";
 import type { IndexContract } from "../src/sqlite-reader.js";
@@ -106,6 +107,22 @@ describe("index-contract ↔ schema.sql parity", () => {
     const { docsColumns } = materializeSchema();
     for (const c of contract.requiredDocsColumns) {
       expect(docsColumns).toContain(c);
+    }
+  });
+
+  test("REQUIRED_CONCEPTS_COLUMNS ⊆ the concepts columns schema.sql creates (#494)", () => {
+    const db = new Database(":memory:");
+    try {
+      db.exec(schemaSql);
+      const cols = (db.pragma("table_info(concepts)") as Array<{ name: string }>).map(
+        (c) => c.name,
+      );
+      expect(REQUIRED_CONCEPTS_COLUMNS.size).toBeGreaterThan(0);
+      for (const c of REQUIRED_CONCEPTS_COLUMNS) {
+        expect(cols).toContain(c);
+      }
+    } finally {
+      db.close();
     }
   });
 

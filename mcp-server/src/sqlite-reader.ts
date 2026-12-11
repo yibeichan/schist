@@ -143,6 +143,17 @@ const REQUIRED_DOCS_COLUMNS: ReadonlySet<string> = new Set([
   "body", "scope", "source", "confidence", "file_ref",
 ]);
 
+// Columns listConcepts() SELECTs from `concepts` (edgeCount and the alias
+// columns are computed, not stored). Same `new Set([...])` literal rule as
+// above: cli/schist/doctor.py parses it out of the compiled dist
+// (_REQUIRED_CONCEPTS_RE). Exported so a test can hold it to the DDL.
+export const REQUIRED_CONCEPTS_COLUMNS: ReadonlySet<string> = new Set([
+  "slug", "title", "description", "tags",
+]);
+// The SELECT list is built from the constant, so the declaration doctor checks
+// is the column list the query uses.
+const CONCEPT_SELECT_COLUMNS = [...REQUIRED_CONCEPTS_COLUMNS].map((c) => `c.${c}`).join(", ");
+
 // Baked-in mirror of <repo>/schema/index-contract.json. Do not edit one
 // without the other — the drift test pins them equal as parsed JSON.
 // concept_aliases sits in requiredTables so vaults upgraded from a
@@ -914,7 +925,7 @@ export function listConcepts(
       ? `, ${ALIAS_OF_SUBQUERY} as aliasOf, ${ALIASES_SUBQUERY} as aliases`
       : "";
     let sql = `
-      SELECT c.slug, c.title, c.description, c.tags,
+      SELECT ${CONCEPT_SELECT_COLUMNS},
              COUNT(e.id) as edgeCount${aliasCols}
       FROM concepts c
       LEFT JOIN edges e ON ${conceptEdgeJoinCondition("e", "c")}

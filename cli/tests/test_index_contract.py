@@ -176,6 +176,12 @@ def test_doctor_textual_parsers_match_the_real_mcp_source() -> None:
         contract["requiredDocsColumns"]
     )
 
+    from schist.doctor import _REQUIRED_CONCEPTS_RE, _canonical_concepts_columns
+    cm = _REQUIRED_CONCEPTS_RE.search(src)
+    assert cm is not None, "REQUIRED_CONCEPTS_COLUMNS Set literal no longer parseable"
+    declared = set(_DOC_COL_STRING_RE.findall(cm.group(1)))
+    assert declared and declared <= _canonical_concepts_columns()
+
     block = _INDEX_CONTRACT_FALLBACK_RE.search(src)
     assert block is not None, "INDEX_CONTRACT_FALLBACK literal no longer parseable"
     version = _SCHEMA_VERSION_KEY_RE.search(block.group(1))

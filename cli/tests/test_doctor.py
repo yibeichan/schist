@@ -2047,15 +2047,51 @@ class TestCheckMcpSchemaAlignment:
     (mcp-server/src/sqlite-reader.ts:140-146).
     """
 
-    def _write_dist_with_columns(self, dist_dir: Path, cols: list[str]) -> None:
+    def _write_dist_with_columns(self, dist_dir: Path, cols: list[str],
+                                 concepts_cols: list[str] | None = None) -> None:
         """Stub a `sqlite-reader.js` containing a REQUIRED_DOCS_COLUMNS
-        Set literal matching the regex in doctor.py."""
+        Set literal matching the regex in doctor.py, plus a
+        REQUIRED_CONCEPTS_COLUMNS one when `concepts_cols` is given."""
         dist_dir.mkdir(parents=True, exist_ok=True)
         (dist_dir / "index.js").write_text("// stub\n")
         col_strs = ", ".join(f'"{c}"' for c in cols)
-        (dist_dir / "sqlite-reader.js").write_text(
-            f"const REQUIRED_DOCS_COLUMNS = new Set([\n  {col_strs},\n]);\n"
-        )
+        text = f"const REQUIRED_DOCS_COLUMNS = new Set([\n  {col_strs},\n]);\n"
+        if concepts_cols is not None:
+            cc = ", ".join(f'"{c}"' for c in concepts_cols)
+            text += f"export const REQUIRED_CONCEPTS_COLUMNS = new Set([\n  {cc},\n]);\n"
+        (dist_dir / "sqlite-reader.js").write_text(text)
+
+    def _run(self, tmp_path, monkeypatch, docs_cols, concepts_cols):
+        dist_dir = tmp_path / "mcp" / "dist"
+        self._write_dist_with_columns(dist_dir, docs_cols, concepts_cols)
+        self._write_claude_json(tmp_path, dist_dir)
+        monkeypatch.setattr("pathlib.Path.home", lambda: tmp_path)
+        return check_mcp_schema_alignment(None)
+
+    def test_warn_when_mcp_expects_a_concepts_column_the_schema_lacks(self, tmp_path, monkeypatch):
+        """#494: the same skew on the `concepts` table, which the docs-only
+        check passed."""
+        from schist.doctor import _canonical_concepts_columns, _canonical_docs_columns
+        concepts = _canonical_concepts_columns()
+        assert concepts is not None and {"slug", "title"} <= concepts
+        r = self._run(tmp_path, monkeypatch, sorted(_canonical_docs_columns()),
+                      sorted(concepts | {"summary"}))
+        assert r.status == "WARN", r.message
+        assert "concepts.summary" in r.message
+        assert r.fix is not None and "npm run build" in r.fix
+
+    def test_pass_when_concepts_columns_are_in_the_schema(self, tmp_path, monkeypatch):
+        from schist.doctor import _canonical_docs_columns
+        r = self._run(tmp_path, monkeypatch, sorted(_canonical_docs_columns()),
+                      ["slug", "title", "description", "tags"])
+        assert r.status == "PASS", r.message
+        assert "4 required concepts columns" in r.message
+
+    def test_a_dist_without_the_concepts_constant_is_checked_on_docs_alone(self, tmp_path, monkeypatch):
+        from schist.doctor import _canonical_docs_columns
+        r = self._run(tmp_path, monkeypatch, sorted(_canonical_docs_columns()), None)
+        assert r.status == "PASS", r.message
+        assert "concepts" not in r.message
 
     def _write_claude_json(self, tmp_path: Path, dist_dir: Path) -> None:
         (tmp_path / ".claude.json").write_text(json.dumps({
@@ -2946,6 +2982,49 @@ class TestCheckHubVaultYaml:
     def test_a_readable_vault_yaml_passes(self, hub):
         from schist.doctor import check_hub_vault_yaml
         assert check_hub_vault_yaml(str(hub)).status == "PASS"
+
+    def test_a_git_that_stalls_on_the_head_check_warns_instead_of_crashing(self, hub, monkeypatch):
+        """vault.yaml reads and parses, then the detached-HEAD probe times out.
+        The doctor run must degrade to a WARN, not raise (#883). The read
+        itself calls `symbolic-ref` too, so only the later call stalls."""
+        import subprocess
+        from schist.doctor import check_hub_vault_yaml
+        real_run = subprocess.run
+        seen = []
+
+        def run(cmd, *a, **kw):
+            if "symbolic-ref" in cmd:
+                seen.append(cmd)
+                if len(seen) > 1:
+                    raise subprocess.TimeoutExpired(cmd=cmd, timeout=10)
+            return real_run(cmd, *a, **kw)
+
+        monkeypatch.setattr(subprocess, "run", run)
+        r = check_hub_vault_yaml(str(hub))
+        assert len(seen) == 2, "the stall must hit the probe after the read"
+        assert r.status == "WARN", r.message
+        assert "detached-HEAD" in r.message and "TimeoutExpired" in r.message
+        assert "symbolic-ref HEAD" in r.message
+
+    def test_the_stalled_probe_fix_command_quotes_a_path_with_spaces(self, hub, tmp_path, monkeypatch):
+        import subprocess
+        from schist.doctor import check_hub_vault_yaml
+        spaced = tmp_path / "my hub"
+        spaced.symlink_to(hub)
+        real_run = subprocess.run
+        seen = []
+
+        def run(cmd, *a, **kw):
+            if "symbolic-ref" in cmd:
+                seen.append(cmd)
+                if len(seen) > 1:
+                    raise subprocess.TimeoutExpired(cmd=cmd, timeout=10)
+            return real_run(cmd, *a, **kw)
+
+        monkeypatch.setattr(subprocess, "run", run)
+        r = check_hub_vault_yaml(str(spaced))
+        assert r.status == "WARN", r.message
+        assert f"--git-dir '{spaced}' symbolic-ref HEAD" in r.message
 
     def test_a_vault_yaml_that_is_not_utf8_fails(self, hub):
         from schist.doctor import check_hub_vault_yaml
@@ -4371,6 +4450,26 @@ class TestHubFilesThatAreNotUtf8:
         r = check_hub_acl_drift(str(hub))
         assert r.status == "SKIP"
         assert "vault.yaml on the hub is not valid UTF-8" in r.message
+
+    def test_acl_drift_check_blames_schist_yaml_when_it_is_the_bad_file(self, tmp_path):
+        """vault.yaml is fine here; the SKIP must not send the operator to it (#743)."""
+        from schist.doctor import check_hub_acl_drift
+        work = tmp_path / "hub-work"
+        subprocess.run(["git", "init", "-q", "-b", "main", str(work)], check=True)
+        (work / "vault.yaml").write_text(
+            "name: v\nvault_version: 1\nscope_convention: flat\n"
+            "participants:\n  - {name: a, type: agent}\n"
+            "access:\n  a: {read: ['*'], write: ['*']}\n")
+        (work / "schist.yaml").write_bytes(b"directories: caf\xe9\n")
+        for args in (["config", "user.email", "t@example.com"], ["config", "user.name", "t"],
+                     ["add", "vault.yaml", "schist.yaml"], ["commit", "-qm", "seed"]):
+            subprocess.run(["git", *args], cwd=work, check=True)
+        hub = tmp_path / "hub.git"
+        subprocess.run(["git", "clone", "-q", "--bare", str(work), str(hub)], check=True)
+        r = check_hub_acl_drift(str(hub))
+        assert r.status == "SKIP"
+        assert "schist.yaml on the hub is not valid UTF-8" in r.message
+        assert "hub vault.yaml" not in r.message
 
     def test_hub_acl_loader_names_the_file(self, tmp_path):
         from schist.doctor import _load_hub_acl
