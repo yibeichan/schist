@@ -14,7 +14,16 @@ import { spawn, type ChildProcess } from "child_process";
 export interface VaultLockHandle { assertStillHeld(): void; readonly crossProcess: boolean }
 
 export class VaultLockTimeout extends Error {
-  constructor(public holder: string) { super(`vault write lock busy (held by ${holder})`); }
+  /**
+   * `reported` is false when the helper never said anything before the
+   * backstop (#742): the lock may be busy or the helper slow to start, and
+   * no holder is known, so the message must not claim one.
+   */
+  constructor(public holder: string, public reported: boolean = true) {
+    super(reported
+      ? `vault write lock busy (held by ${holder})`
+      : "vault write lock not acquired: the lock helper did not report in time (the lock may be busy, or the helper slow to start)");
+  }
 }
 
 /**
@@ -73,7 +82,7 @@ function acquire(vaultRoot: string, timeoutMs: number): Promise<Acquired | { una
       return;
     }
     let pending = "", out = "", err = "", settled = false;
-    let expired = false, dead = false, spawnError: string | null = null;
+    let expired = false, dead = false, started = false, spawnError: string | null = null;
     let deadWhy = "";
     const exited = (): string | null => {
       if (spawnError !== null) return spawnError;
@@ -90,7 +99,12 @@ function acquire(vaultRoot: string, timeoutMs: number): Promise<Acquired | { una
       settled = true;
       endStdin(child);
       killGroup(child, "SIGKILL");
-      reject(new VaultLockTimeout("unknown"));
+      // STARTED means the helper ran and is waiting on the flock, so the
+      // lock is busy and only its holder is unknown. Without it the helper
+      // may be slow to start or an older CLI that never prints the line:
+      // either way the cause is not known, so it stays the retryable timeout
+      // but says so instead of naming a holder.
+      reject(new VaultLockTimeout("unknown", started));
     }, timeoutMs + ACQUIRE_GRACE_MS);
     const settle = () => { settled = true; clearTimeout(backstop); };
     child.stdout!.setEncoding("utf-8");
@@ -103,7 +117,9 @@ function acquire(vaultRoot: string, timeoutMs: number): Promise<Acquired | { una
         const line = pending.slice(0, nl).trim();
         pending = pending.slice(nl + 1);
         out += line + "\n";
-        if (line === "LOCKED" && !settled) {
+        if (line === "STARTED") {
+          started = true;
+        } else if (line === "LOCKED" && !settled) {
           settle();
           resolve({ child, exited });
         } else if (line === "EXPIRED") {
