@@ -131,7 +131,7 @@ def _no_schist_mcp_server_registered() -> tuple[bool, list[str]]:
             if not c.exists():
                 continue
             checked.append(str(c))
-            data = json.loads(c.read_text())
+            data = json.loads(c.read_text(encoding="utf-8"))
             if not isinstance(data, dict):
                 return False, checked
             projects = data.get("projects")
@@ -146,7 +146,7 @@ def _no_schist_mcp_server_registered() -> tuple[bool, list[str]]:
         codex = Path.home() / ".codex" / "config.toml"
         if codex.exists():
             checked.append(str(codex))
-            if "schist" in codex.read_text():
+            if "schist" in codex.read_text(encoding="utf-8"):
                 return False, checked
     except Exception:
         return False, checked
@@ -428,7 +428,7 @@ def check_schist_yaml(vault_path: Optional[str]) -> CheckResult:
         return CheckResult("FAIL", "schist.yaml", "not found",
                            f"Run `schist init {vault_path}` to scaffold.")
     try:
-        with open(yml) as f:
+        with open(yml, encoding="utf-8") as f:
             yaml.safe_load(f)
         return CheckResult("PASS", "schist.yaml", "valid")
     except Exception as e:
@@ -792,10 +792,10 @@ def _installed_hook_version(hook_path: Path) -> Optional[str]:
     would also fail.
     """
     try:
-        text = hook_path.read_text()
+        text = hook_path.read_text(encoding="utf-8", errors="replace")
     except FileNotFoundError:
         return None
-    except (OSError, UnicodeDecodeError) as e:
+    except OSError as e:
         raise HookReadError(f"cannot read {hook_path}: {e}") from e
     m = _HOOK_VERSION_RE.search(text)
     return m.group(1) if m else None
@@ -990,7 +990,7 @@ def check_root_gitignore(vault_path: Optional[str]) -> CheckResult:
     )
     gitignore = Path(vault_path) / ".gitignore"
     try:
-        text = gitignore.read_text()
+        text = gitignore.read_text(encoding="utf-8")
     except FileNotFoundError:
         return CheckResult(
             "WARN", label,
@@ -1065,7 +1065,7 @@ def check_ingest_available(vault_path: Optional[str]) -> CheckResult:
                     f"but this installed schist expects v{INDEX_SCHEMA_VERSION}"
                 )
         try:
-            script_text = vault_script.read_text()
+            script_text = vault_script.read_text(encoding="utf-8")
         except (OSError, UnicodeDecodeError):
             script_text = ""
         if re.search(r"PRAGMA user_version = 1\b", script_text):
@@ -1252,7 +1252,7 @@ def check_spoke_acl_drift(vault_path: Optional[str]) -> CheckResult:
     # branch: an authored `directories:` still has to be honoured as written.
     declared: Any = None
     try:
-        raw = yaml.safe_load((vault / "schist.yaml").read_text()) or {}
+        raw = yaml.safe_load((vault / "schist.yaml").read_text(encoding="utf-8")) or {}
         # A non-dict top-level (hand-edited list/scalar) must degrade to "no
         # keys" rather than crash `.get()` — same shape as commands.py's
         # `_resolve_schema_config`, which this falls through to below.
@@ -1365,7 +1365,7 @@ def _hub_expected_dirs(hub: Path) -> list[str]:
     else:
         # Fallback: packaged default.yaml (sibling of this module).
         default_path = Path(__file__).resolve().parent / "default.yaml"
-        dirs = _dirs_from(default_path.read_text())
+        dirs = _dirs_from(default_path.read_text(encoding="utf-8"))
 
     # Infra dirs are never expected participant grants, regardless of source.
     return [d for d in dirs if d not in _INFRA_DIRS]
@@ -1810,13 +1810,13 @@ def check_hub_key_pinning(hub_path: Optional[str],
     from schist.hub_keys import default_authorized_keys_path, parse_authorized_keys
     ak_path = Path(authorized_keys) if authorized_keys else default_authorized_keys_path()
     try:
-        entries = parse_authorized_keys(ak_path.read_text())
+        entries = parse_authorized_keys(ak_path.read_text(encoding="utf-8"))
     except FileNotFoundError:
         return CheckResult(
             "WARN", label, f"{ak_path} not found — cannot verify key pinning",
             fix="Pass --authorized-keys <path> if the hub user's key file lives elsewhere.",
         )
-    except OSError as e:
+    except (OSError, UnicodeDecodeError) as e:
         return CheckResult("WARN", label, f"cannot read {ak_path}: {e}")
 
     participants = {p.name for p in acl.participants}
@@ -2163,7 +2163,7 @@ def check_hub_sshd_acceptenv(hub_path: Optional[str]) -> CheckResult:
         scanned = 0
         for path in paths:
             try:
-                text = path.read_text()
+                text = path.read_text(encoding="utf-8", errors="replace")
             except (FileNotFoundError, PermissionError, OSError):
                 continue
             scanned += 1
@@ -3791,7 +3791,7 @@ def _extract_mcp_required_columns(dist_dir: Path) -> Optional[set[str]]:
     """
     reader = dist_dir / "sqlite-reader.js"
     try:
-        text = reader.read_text()
+        text = reader.read_text(encoding="utf-8")
     except (OSError, UnicodeDecodeError):
         return None
     m = _REQUIRED_DOCS_RE.search(text)
@@ -3807,7 +3807,7 @@ def _extract_mcp_tool_names(dist_dir: Path) -> Optional[set[str]]:
     """
     registry = dist_dir / "tool-registry.js"
     try:
-        text = registry.read_text()
+        text = registry.read_text(encoding="utf-8")
     except (OSError, UnicodeDecodeError):
         return None
     names = set(_MCP_TOOL_NAME_RE.findall(text))
@@ -3820,7 +3820,7 @@ def _extract_mcp_removed_tools(dist_dir: Path) -> set[str]:
     """
     registry = dist_dir / "tool-registry.js"
     try:
-        text = registry.read_text()
+        text = registry.read_text(encoding="utf-8")
     except (OSError, UnicodeDecodeError):
         return set()
     block = _MCP_REMOVED_BLOCK_RE.search(text)
@@ -3846,7 +3846,7 @@ def _scan_skill_tool_refs(skills_dir: Path) -> dict[str, set[str]]:
                 continue
             md = Path(root) / fname
             try:
-                text = md.read_text()
+                text = md.read_text(encoding="utf-8")
             except (OSError, UnicodeDecodeError):
                 continue
             rel = str(md.relative_to(skills_dir))
@@ -3869,7 +3869,7 @@ def _canonical_docs_columns() -> Optional[set[str]]:
     try:
         conn = sqlite3.connect(":memory:")
         try:
-            conn.executescript(schema_path.read_text())
+            conn.executescript(schema_path.read_text(encoding="utf-8"))
             cols = {row[1] for row in conn.execute("PRAGMA table_info(docs)").fetchall()}
         finally:
             conn.close()
@@ -4248,7 +4248,7 @@ def _extract_mcp_default_vocab(dist_dir: Path) -> Optional[dict]:
     """
     tools_js = dist_dir / "tools.js"
     try:
-        text = tools_js.read_text()
+        text = tools_js.read_text(encoding="utf-8")
     except (OSError, UnicodeDecodeError):
         return None
     from .markdown_io import is_round_trippable_token
@@ -4375,7 +4375,7 @@ def _extract_mcp_index_schema_version(dist_dir: Path) -> Optional[int]:
     """
     reader = dist_dir / "sqlite-reader.js"
     try:
-        text = reader.read_text()
+        text = reader.read_text(encoding="utf-8")
     except (OSError, UnicodeDecodeError):
         return None
     block = _INDEX_CONTRACT_FALLBACK_RE.search(text)

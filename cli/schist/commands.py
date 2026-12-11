@@ -111,7 +111,7 @@ def _load_default_config() -> dict:
     default_schema = _default_schema_path()
     if not default_schema.exists():
         return {}
-    return yaml.safe_load(default_schema.read_text()) or {}
+    return yaml.safe_load(default_schema.read_text(encoding='utf-8')) or {}
 
 
 def _resolve_schema_config(vault_path: str) -> tuple[dict, bool]:
@@ -135,7 +135,7 @@ def _resolve_schema_config(vault_path: str) -> tuple[dict, bool]:
         # back to the packaged default here: a corrupt config silently
         # widening the vocabulary is worse than stopping.
         try:
-            parsed = yaml.safe_load(vault_schema.read_text())
+            parsed = yaml.safe_load(vault_schema.read_text(encoding='utf-8'))
         except (yaml.YAMLError, OSError, UnicodeDecodeError) as e:
             print(f'Error: could not read schist.yaml: {e}', file=sys.stderr)
             sys.exit(1)
@@ -936,8 +936,13 @@ def schema(args, vault_path: str, db_path: str):
         # parsing the file here as well was a read whose result was
         # discarded — the third read of default.yaml per `schema --validate`
         # invocation that #583 counted.
-        with open(schema_path) as f:
-            cfg = yaml.safe_load(f)
+        try:
+            with open(schema_path, encoding='utf-8') as f:
+                cfg = yaml.safe_load(f)
+        except UnicodeDecodeError as e:
+            print(f'Error: could not read {schema_path}: not UTF-8 text ({e})',
+                  file=sys.stderr)
+            sys.exit(1)
         print(yaml.dump(cfg, default_flow_style=False).rstrip())
         return
 
