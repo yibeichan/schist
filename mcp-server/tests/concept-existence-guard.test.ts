@@ -175,6 +175,21 @@ describe("create_note refuses unknown concept slugs (#940)", () => {
   }, 30000);
 });
 
+describe("create_note writes each normalized concept slug once (#967)", () => {
+  it("collapses spellings that normalize to the same slug, keeping first-occurrence order", async () => {
+    const { vault, config } = await makeVault();
+    await seedIndex(vault, ["ml", "machine-learning"]);
+    const res = await create_note(
+      vault,
+      { owner: TEST_AGENT, title: "T", body: "b", concepts: ["ml", "Machine Learning", "ML", "machine-learning", "ml"] },
+      config,
+    ) as Res;
+    expect(res.error).toBeUndefined();
+    const written = parseNote(await fs.readFile(path.join(vault, res.id!), "utf-8"));
+    expect(written.metadata.concepts).toEqual(["ml", "machine-learning"]);
+  }, 30000);
+});
+
 describe("update_note refuses unknown concept slugs in frontmatter_patch (#940)", () => {
   let vault: string;
   let config: Config;
@@ -215,6 +230,18 @@ describe("update_note refuses unknown concept slugs in frontmatter_patch (#940)"
 
   it("keeps a slug the note already carries, so a legacy note stays editable", async () => {
     const res = await patch({ concepts: ["old-phantom", "machine-learning"] });
+    expect(res.error).toBeUndefined();
+    expect(await conceptsOnDisk()).toEqual(["old-phantom", "machine-learning"]);
+  }, 30000);
+
+  it("writes each normalized slug once and keeps first-occurrence order (#967)", async () => {
+    const res = await patch({ concepts: ["Machine Learning", "machine-learning", "MACHINE  LEARNING"] });
+    expect(res.error).toBeUndefined();
+    expect(await conceptsOnDisk()).toEqual(["machine-learning"]);
+  }, 30000);
+
+  it("collapses a grandfathered slug repeated under two spellings (#967)", async () => {
+    const res = await patch({ concepts: ["Old Phantom", "machine-learning", "old-phantom"] });
     expect(res.error).toBeUndefined();
     expect(await conceptsOnDisk()).toEqual(["old-phantom", "machine-learning"]);
   }, 30000);
