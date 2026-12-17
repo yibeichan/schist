@@ -214,6 +214,30 @@ class TestCmdLayer:
         assert "Removed 1" in capsys.readouterr().out
         assert parse_authorized_keys(ak.read_text()) == []
 
+    def test_key_add_keeps_non_ascii_comments_under_an_ascii_locale(
+        self, hub, ak, tmp_path, run_in_ascii_locale
+    ):
+        text, _ = key_add("", "alpha", KEY_A + " caf\u00e9")
+        ak.write_bytes(text.encode("utf-8"))
+        code = (
+            "import sys; from types import SimpleNamespace as N; "
+            "from schist.hub_keys import cmd_key_add; "
+            "hub, ak = sys.argv[1:3]; "
+            "cmd_key_add(N(participant='beta', key=None, key_file=sys.argv[3], hub_path=hub, authorized_keys=ak))"
+        )
+        kf = tmp_path / "beta.pub"
+        kf.write_bytes((KEY_B + " caf\u00e9\n").encode("utf-8"))
+        out = run_in_ascii_locale(code, str(hub), str(ak), str(kf))
+        assert out.returncode == 0, out.stderr
+        entries = parse_authorized_keys(ak.read_text(encoding="utf-8"))
+        assert [e.pinned_identity for e in entries] == ["alpha", "beta"]
+        assert all(e.comment.endswith("caf\u00e9") for e in entries)
+
+    def test_non_utf8_authorized_keys_is_a_hub_admin_error(self, hub, ak):
+        ak.write_bytes(b"# caf\xe9\n")
+        with pytest.raises(HubAdminError, match="not UTF-8"):
+            cmd_key_list(SimpleNamespace(hub_path=str(hub), authorized_keys=str(ak)))
+
     def test_add_unknown_participant_rejected(self, hub, ak):
         with pytest.raises(HubAdminError, match="unknown participant"):
             cmd_key_add(SimpleNamespace(participant="mallory", key=KEY_A,

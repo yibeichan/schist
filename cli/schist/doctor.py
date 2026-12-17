@@ -1995,7 +1995,13 @@ def check_hub_key_pinning(hub_path: Optional[str],
             "WARN", label, f"{ak_path} not found — cannot verify key pinning",
             fix="Pass --authorized-keys <path> if the hub user's key file lives elsewhere.",
         )
-    except (OSError, UnicodeDecodeError) as e:
+    except UnicodeDecodeError:
+        return CheckResult(
+            "WARN", label,
+            f"cannot read {ak_path}: not UTF-8 text — cannot verify key pinning",
+            fix="Re-save the file as UTF-8 (sshd accepts any bytes in a comment).",
+        )
+    except OSError as e:
         return CheckResult("WARN", label, f"cannot read {ak_path}: {e}")
 
     participants = {p.name for p in acl.participants}
@@ -2272,7 +2278,7 @@ def check_hub_pre_receive_hook(hub_path: Optional[str]) -> CheckResult:
     # the hub side inspected none.
     hook = hooks_dir / "pre-receive"
     try:
-        body = hook.read_text(errors="replace")
+        body = hook.read_text(encoding="utf-8", errors="replace")
     except OSError as e:
         return CheckResult(
             "FAIL", label, f"executable but unreadable: {hook} ({e})",

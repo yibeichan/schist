@@ -280,9 +280,12 @@ def _locked(path: Path):
 
 def _read_authorized_keys(path: Path) -> str:
     try:
-        return path.read_text()
+        return path.read_text(encoding="utf-8")
     except FileNotFoundError:
         return ""
+    except UnicodeDecodeError:
+        raise HubAdminError(
+            f"cannot read {path}: not UTF-8 text; re-save it as UTF-8 first")
     except OSError as e:
         raise HubAdminError(f"cannot read {path}: {e}")
 
@@ -295,7 +298,7 @@ def _write_authorized_keys(path: Path, text: str) -> None:
     try:
         fd, tmp = tempfile.mkstemp(dir=parent, prefix=".authorized_keys.schist-")
         try:
-            with os.fdopen(fd, "w") as f:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
                 f.write(text)
             os.chmod(tmp, 0o600)
             os.replace(tmp, path)
@@ -336,7 +339,9 @@ def cmd_key_add(args) -> None:
 
     if getattr(args, "key_file", None):
         try:
-            pubkey = Path(args.key_file).read_text()
+            pubkey = Path(args.key_file).read_text(encoding="utf-8")
+        except UnicodeDecodeError:
+            raise HubAdminError(f"key file {args.key_file} is not UTF-8 text")
         except OSError as e:
             raise HubAdminError(f"cannot read key file {args.key_file}: {e}")
     elif getattr(args, "key", None):
