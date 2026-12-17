@@ -3523,6 +3523,39 @@ class TestHubKeyPinning:
         assert r.status == "WARN"
         assert "not found" in r.message
 
+    def test_non_ascii_comment_in_authorized_keys_is_read_under_an_ascii_locale(
+        self, tmp_path, run_in_ascii_locale
+    ):
+        hub = self._make_hub(tmp_path)
+        ak = tmp_path / "ak"
+        ak.write_bytes((self.PIN_ALPHA + " caf\u00e9\n").encode("utf-8"))
+        out = run_in_ascii_locale(
+            "import sys; from schist.doctor import check_hub_key_pinning; "
+            "r = check_hub_key_pinning(sys.argv[1], sys.argv[2]); print(r.status)",
+            str(hub), str(ak),
+        )
+        assert out.returncode == 0, out.stderr
+        assert out.stdout.strip() != "", out.stderr
+
+    def test_warn_says_a_latin1_authorized_keys_is_not_utf8(self, tmp_path):
+        from schist.doctor import check_hub_key_pinning
+        hub = self._make_hub(tmp_path)
+        ak = tmp_path / "ak"
+        ak.write_bytes(self.PIN_ALPHA.encode() + b" caf\xe9\n")
+        r = check_hub_key_pinning(str(hub), str(ak))
+        assert r.status == "WARN"
+        assert "not UTF-8" in r.message
+
+    def test_a_lone_cr_inside_a_line_is_not_read_as_a_line_break(self, tmp_path):
+        # sshd and `schist hub key` split authorized_keys on "\\n" only; a CR
+        # inside a line must not make doctor see an extra, unpinned key.
+        from schist.doctor import check_hub_key_pinning
+        hub = self._make_hub(tmp_path)
+        ak = tmp_path / "ak"
+        ak.write_bytes((self.PIN_ALPHA + "\r" + self.UNPINNED + "\n").encode("utf-8"))
+        r = check_hub_key_pinning(str(hub), str(ak))
+        assert r.status != "FAIL" and "line 2" not in r.message, r.message
+
     def test_fail_on_unpinned_key_without_enforcement(self, tmp_path):
         from schist.doctor import check_hub_key_pinning
         hub = self._make_hub(tmp_path, require_pinned=False)
