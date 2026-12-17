@@ -1365,7 +1365,10 @@ async function abortRebaseUnderVaultLock(
     });
   } catch (e) {
     if (e instanceof VaultLockTimeout) {
-      return { ok: false, error: e.message, lockBusy: e.holder };
+      // An unreported helper names no holder: do not say one holds the lock.
+      return e.reported
+        ? { ok: false, error: e.message, lockBusy: e.holder }
+        : { ok: false, error: e.message, lockSkipped: e.message };
     }
     if (e instanceof VaultLockFailed) {
       return { ok: false, error: e.message, lockSkipped: e.message };
