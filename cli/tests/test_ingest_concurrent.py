@@ -127,3 +127,34 @@ def test_lock_released_after_failed_ingest(tmp_path: Path, monkeypatch) -> None:
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)  # raises if still held
     finally:
         os.close(fd)
+
+
+def test_get_db_waits_for_the_running_rebuild_and_skips_its_own(tmp_path: Path) -> None:
+    """An index that looks unfinished only because a rebuild is running: the
+    reader waits for the lock, finds the finished index and does not ingest."""
+    import threading
+    from unittest.mock import patch
+
+    from schist.ingest import reindex_lock
+
+    vault, db = _make_vault(tmp_path)
+    held = threading.Event()
+
+    def rebuild() -> None:
+        with reindex_lock(str(db)):
+            held.set()
+            time.sleep(0.5)
+            ingest_unlocked_done.append(True)
+            import schist.ingest as m
+            m._ingest_locked(str(vault), str(db))
+
+    ingest_unlocked_done: list[bool] = []
+    t = threading.Thread(target=rebuild)
+    t.start()
+    assert held.wait(5)
+    with patch("schist.sqlite_query._run_ingest") as run_ingest:
+        conn = get_db(str(vault), str(db))
+        conn.close()
+    t.join()
+    run_ingest.assert_not_called()
+    _assert_complete(db, 12)
