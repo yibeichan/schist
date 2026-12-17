@@ -275,6 +275,54 @@ def _directories(vault_path: str) -> list:
     return [str(value).rstrip('/') for value in directories if str(value).rstrip('/')]
 
 
+def _unknown_concept_slugs(vault_path: str, db_path: str, slugs: list) -> list:
+    """Slugs (already normalized) that neither the index nor a concept file knows.
+
+    Mirrors the MCP `unknownConceptsError` (#940): a slug the vault lacks would
+    be committed and minted as a stub concept node by the next ingest. The index
+    is opened read-only; a concept file under a configured `concepts` directory
+    (any case) covers a concept created since the last ingest. The check is
+    skipped (returns []) when the index cannot answer, so writes stay possible
+    before the first ingest.
+    """
+    candidates = list(dict.fromkeys(slugs))
+    if not candidates:
+        return []
+    if not os.path.lexists(db_path):
+        return []
+    try:
+        conn = sqlite3.connect(f'file:{db_path}?mode=ro', uri=True, timeout=5)
+        try:
+            known = {
+                slug for slug in candidates
+                if conn.execute('SELECT 1 FROM concepts WHERE slug = ?', (slug,)).fetchone()
+            }
+        finally:
+            conn.close()
+    except sqlite3.Error as e:
+        if 'no such table: concepts' not in str(e):
+            print(
+                f'[schist] concept existence check skipped, the index could not be read: {e}',
+                file=sys.stderr,
+            )
+        return []
+    unknown = [slug for slug in candidates if slug not in known]
+    if not unknown:
+        return []
+    try:
+        stems = set()
+        for d in _directories(vault_path):
+            if d.casefold() != 'concepts':
+                continue
+            for f in Path(vault_path, d).rglob('*.md'):
+                stems.add(_normalize_concept_slug(f.stem))
+        unknown = [slug for slug in unknown if slug not in stems]
+    except (OSError, SchemaConfigError):
+        # A tree that cannot be listed leaves the index's answer as it is.
+        pass
+    return unknown
+
+
 def add(args, vault_path: str, db_path: str):
     """Create a new note in the vault."""
     # Validate the status against the configured vocabulary before writing
@@ -374,6 +422,16 @@ def add(args, vault_path: str, db_path: str):
             print(
                 'Error: --concepts produced no valid concepts after normalization '
                 '(every value was empty)',
+                file=sys.stderr,
+            )
+            sys.exit(1)
+        unknown = _unknown_concept_slugs(vault_path, db_path, concepts_list)
+        if unknown:
+            print(
+                'Error: unknown concept slugs: '
+                + ', '.join(json.dumps(slug) for slug in unknown)
+                + '. Find an existing slug with list_concepts, '
+                'or create the concept with `schist add-concept` first.',
                 file=sys.stderr,
             )
             sys.exit(1)

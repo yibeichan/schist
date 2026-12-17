@@ -1371,3 +1371,61 @@ class TestAddConceptCapitalizedDirectory:
             )
         assert "concept creation is disabled" in capsys.readouterr().err
         assert list(tmp_path.iterdir()) == [tmp_path / "schist.yaml"]
+
+
+class TestAddConceptExistence:
+    """`schist add --concepts` refuses a slug the vault does not know (#969),
+    as MCP create_note does (#940): a misspelling would otherwise be committed
+    and minted as a stub concept node by the next ingest."""
+
+    @staticmethod
+    def _index(vault: Path, slugs, *, with_table=True) -> str:
+        import sqlite3
+        db_path = vault / ".schist" / "schist.db"
+        db_path.parent.mkdir(parents=True, exist_ok=True)
+        conn = sqlite3.connect(db_path)
+        if with_table:
+            conn.execute("CREATE TABLE concepts (slug TEXT PRIMARY KEY, title TEXT)")
+            conn.executemany("INSERT INTO concepts (slug, title) VALUES (?, ?)",
+                             [(s, s) for s in slugs])
+        conn.commit()
+        conn.close()
+        return str(db_path)
+
+    def _add(self, vault, db_path, concepts):
+        with patch("schist.commands.git_ops.commit", return_value=(True, "")):
+            commands.add(_add_args("Note", concepts=concepts), str(vault), db_path)
+
+    def test_unknown_slug_is_refused_and_nothing_is_written(self, tmp_path, capsys):
+        db = self._index(tmp_path, ["machine-learning"])
+        with pytest.raises(SystemExit) as exc:
+            self._add(tmp_path, db, "Machine Learning, Machne Learning")
+        assert exc.value.code == 1
+        err = capsys.readouterr().err
+        assert '"machne-learning"' in err
+        assert '"machine-learning"' not in err
+        assert not (tmp_path / "notes").exists()
+
+    def test_known_slugs_pass_in_any_spelling(self, tmp_path, capsys):
+        db = self._index(tmp_path, ["foo-bar"])
+        self._add(tmp_path, db, "Foo Bar, foo-bar")
+        capsys.readouterr()
+        assert _written_frontmatter(tmp_path)["concepts"] == ["foo-bar", "foo-bar"]
+
+    def test_concept_file_the_index_has_not_seen_counts(self, tmp_path, capsys):
+        db = self._index(tmp_path, [])
+        (tmp_path / "concepts").mkdir()
+        (tmp_path / "concepts" / "Fresh-Idea.md").write_text("---\nconcept: fresh-idea\n---\n")
+        self._add(tmp_path, db, "Fresh Idea")
+        capsys.readouterr()
+        assert _written_frontmatter(tmp_path)["concepts"] == ["fresh-idea"]
+
+    @pytest.mark.parametrize("with_table", [False, True])
+    def test_check_skipped_before_first_ingest(self, tmp_path, capsys, with_table):
+        # No database file (with_table=False models a db without the table).
+        db = str(tmp_path / ".schist" / "schist.db")
+        if with_table is False:
+            self._index(tmp_path, [], with_table=False)
+        self._add(tmp_path, db, "anything-goes")
+        capsys.readouterr()
+        assert _written_frontmatter(tmp_path)["concepts"] == ["anything-goes"]
