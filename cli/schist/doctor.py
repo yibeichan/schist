@@ -1989,7 +1989,7 @@ def check_hub_key_pinning(hub_path: Optional[str],
     from schist.hub_keys import default_authorized_keys_path, parse_authorized_keys
     ak_path = Path(authorized_keys) if authorized_keys else default_authorized_keys_path()
     try:
-        entries = parse_authorized_keys(ak_path.read_text(encoding="utf-8"))
+        entries = parse_authorized_keys(ak_path.read_bytes().decode("utf-8"))
     except FileNotFoundError:
         return CheckResult(
             "WARN", label, f"{ak_path} not found — cannot verify key pinning",
