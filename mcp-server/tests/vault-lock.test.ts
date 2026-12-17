@@ -115,6 +115,37 @@ test("acquire backstop: a helper that printed nothing is a retryable timeout tha
   expect(ms).toBeLessThan(15000);
 }, 30000);
 
+test("acquire backstop: STARTED printed just before the backstop is not reported as a busy lock (#964)", async () => {
+  // The helper starts late (cold uv cache, slow mount) and prints STARTED a
+  // moment before the backstop (timeout + 5 s) kills it. It has waited on the
+  // flock for far less than its own timeout, so the lock is not known to be
+  // busy and the error must not say it is.
+  const late = writeScript("late-started", "#!/bin/sh\nsleep 6.5\necho STARTED\nexec sleep 60\n");
+  const prev = process.env.SCHIST_LOCK_BIN;
+  process.env.SCHIST_LOCK_BIN = late;
+  try {
+    const err = await withVaultLock(vault, 2000, async () => {}).catch((e) => e);
+    expect(err).toBeInstanceOf(VaultLockTimeout);
+    expect(err.reported).toBe(false);
+    expect(err.message).toMatch(/did not report in time/);
+    expect(err.message).not.toMatch(/held by/);
+  } finally { process.env.SCHIST_LOCK_BIN = prev; }
+}, 30000);
+
+test("acquire backstop: STARTED printed well before the backstop is still a busy lock (#964)", async () => {
+  // Waited most of its own timeout (STARTED at once, the backstop 5 s after
+  // the timeout): the flock wait was real.
+  const early = writeScript("early-started", "#!/bin/sh\necho STARTED\nexec sleep 60\n");
+  const prev = process.env.SCHIST_LOCK_BIN;
+  process.env.SCHIST_LOCK_BIN = early;
+  try {
+    const err = await withVaultLock(vault, 2000, async () => {}).catch((e) => e);
+    expect(err).toBeInstanceOf(VaultLockTimeout);
+    expect(err.reported).toBe(true);
+    expect(err.message).toBe("vault write lock busy (held by unknown)");
+  } finally { process.env.SCHIST_LOCK_BIN = prev; }
+}, 30000);
+
 test("acquire backstop: an old-style helper that prints only LOCKED still takes the lock", async () => {
   const old = writeScript("old-style", "#!/bin/sh\necho LOCKED\nexec cat >/dev/null\n");
   const prev = process.env.SCHIST_LOCK_BIN;

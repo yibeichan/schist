@@ -82,7 +82,7 @@ function acquire(vaultRoot: string, timeoutMs: number): Promise<Acquired | { una
       return;
     }
     let pending = "", out = "", err = "", settled = false;
-    let expired = false, dead = false, started = false, spawnError: string | null = null;
+    let expired = false, dead = false, startedAt: number | null = null, spawnError: string | null = null;
     let deadWhy = "";
     const exited = (): string | null => {
       if (spawnError !== null) return spawnError;
@@ -99,12 +99,15 @@ function acquire(vaultRoot: string, timeoutMs: number): Promise<Acquired | { una
       settled = true;
       endStdin(child);
       killGroup(child, "SIGKILL");
-      // STARTED means the helper ran and is waiting on the flock, so the
-      // lock is busy and only its holder is unknown. Without it the helper
-      // may be slow to start or an older CLI that never prints the line:
-      // either way the cause is not known, so it stays the retryable timeout
-      // but says so instead of naming a holder.
-      reject(new VaultLockTimeout("unknown", started));
+      // STARTED means the helper ran and began waiting on the flock. If it
+      // had waited for most of its own timeout the lock is busy and only its
+      // holder is unknown. A helper that printed STARTED just before the
+      // backstop (a late start) has not waited long enough to know, and one
+      // that never printed it may be slow to start or an older CLI: in those
+      // cases the cause is not known, so it stays the retryable timeout but
+      // says so instead of naming a holder (#964).
+      const waited = startedAt === null ? 0 : Date.now() - startedAt;
+      reject(new VaultLockTimeout("unknown", startedAt !== null && waited >= timeoutMs / 2));
     }, timeoutMs + ACQUIRE_GRACE_MS);
     const settle = () => { settled = true; clearTimeout(backstop); };
     child.stdout!.setEncoding("utf-8");
@@ -118,7 +121,7 @@ function acquire(vaultRoot: string, timeoutMs: number): Promise<Acquired | { una
         pending = pending.slice(nl + 1);
         out += line + "\n";
         if (line === "STARTED") {
-          started = true;
+          startedAt ??= Date.now();
         } else if (line === "LOCKED" && !settled) {
           settle();
           resolve({ child, exited });
