@@ -392,3 +392,85 @@ class TestAuthorizedKeysEncoding:
         with pytest.raises(HubAdminError, match="authorized_keys.*not UTF-8"):
             _read_authorized_keys(ak)
         assert ak.read_bytes() == raw
+
+
+class TestLinesAreNewlineDelimited:
+    """authorized_keys lines are split on newlines only, as sshd reads them."""
+
+    ODD = ["\u0085", "\u2028", "\u2029", "\x0b", "\x0c", "\x1c", "\x1d", "\x1e"]
+
+    @pytest.mark.parametrize("sep", ODD)
+    def test_one_sshd_line_stays_one_line_through_remove_and_add(self, sep):
+        odd = f"ssh-ed25519 {BLOB_A} c{sep}ssh-ed25519 {BLOB_B} x"
+        pinned_b = (
+            f'restrict,command="schist-shell bob" ssh-rsa {BLOB_B} bob@hpc'
+        )
+        text = f"{odd}\n{pinned_b}\n"
+        assert len(parse_authorized_keys(text)) == 2
+        # Removing another participant's key leaves the odd line byte-identical.
+        new, n = key_remove(text, "bob")
+        assert (new, n) == (f"{odd}\n", 1)
+        # Adding an unrelated key keeps it too.
+        added, action = key_add(text, "alice", f"ssh-ed25519 {base64.b64encode(b'c').decode()}")
+        assert action == "added" and added.split("\n")[0] == odd
+
+    def test_crlf_lines_are_still_read(self):
+        entries = parse_authorized_keys(f"{KEY_A}\r\n{KEY_B}\r\n")
+        assert [e.comment for e in entries] == ["alice@laptop", "bob@hpc"]
+
+
+class TestNonUtf8Refusal:
+    @pytest.fixture()
+    def hub(self, tmp_path):
+        from schist.sync import init_hub
+        hub = tmp_path / "hub.git"
+        init_hub(SimpleNamespace(name="test-vault", participant=["alpha"]), str(hub))
+        return hub
+
+    def test_add_and_remove_leave_a_latin1_file_byte_identical(self, hub, tmp_path):
+        ak = tmp_path / "authorized_keys"
+        raw = f"ssh-ed25519 {BLOB_A} Bj\u00f6rn\n".encode("latin-1")
+        ak.write_bytes(raw)
+        with pytest.raises(HubAdminError, match="not UTF-8"):
+            cmd_key_add(SimpleNamespace(participant="alpha", key=KEY_B, key_file=None,
+                                        hub_path=str(hub), authorized_keys=str(ak)))
+        assert ak.read_bytes() == raw
+        with pytest.raises(HubAdminError, match="not UTF-8"):
+            cmd_key_remove(SimpleNamespace(participant="alpha", authorized_keys=str(ak)))
+        assert ak.read_bytes() == raw
+
+    def test_a_non_utf8_key_file_is_refused(self, hub, tmp_path):
+        kf = tmp_path / "id.pub"
+        kf.write_bytes(f"ssh-ed25519 {BLOB_A} Bj\u00f6rn\n".encode("latin-1"))
+        ak = tmp_path / "authorized_keys"
+        with pytest.raises(HubAdminError, match="key file.*not UTF-8"):
+            cmd_key_add(SimpleNamespace(participant="alpha", key=None, key_file=str(kf),
+                                        hub_path=str(hub), authorized_keys=str(ak)))
+        assert not ak.exists()
+
+    def _add_key_under_ascii_locale(self, hub, ak, key):
+        return _run_in_ascii_locale(
+            "import sys; from types import SimpleNamespace as N; "
+            "from schist.hub_keys import cmd_key_add; "
+            "from schist.hub_admin import HubAdminError; "
+            "k = sys.argv[3]\nif k.startswith('@'): k = k[1:]\n"
+            "try:\n cmd_key_add(N(participant='alpha', key=k, key_file=None, "
+            "hub_path=sys.argv[1], authorized_keys=sys.argv[2]))\n"
+            "except HubAdminError as e:\n print('ERR', e); sys.exit(3)",
+            str(hub), str(ak), key,
+        )
+
+    def test_key_argument_with_non_ascii_comment_under_an_ascii_locale(self, hub, tmp_path):
+        ak = tmp_path / "authorized_keys"
+        out = self._add_key_under_ascii_locale(
+            hub, ak, f"ssh-ed25519 {BLOB_A} Bj\u00f6rn@laptop")
+        assert out.returncode == 0, out.stderr
+        assert "Bj\u00f6rn@laptop" in ak.read_text(encoding="utf-8")
+
+    def test_key_argument_that_is_not_utf8_is_refused_under_an_ascii_locale(self, hub, tmp_path):
+        ak = tmp_path / "authorized_keys"
+        out = self._add_key_under_ascii_locale(
+            hub, ak, f"ssh-ed25519 {BLOB_A} Bj\u00f6rn".encode("latin-1"))
+        assert out.returncode == 3, out.stderr
+        assert "ERR --key is not valid UTF-8 text" in out.stdout
+        assert not ak.exists()

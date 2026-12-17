@@ -105,6 +105,32 @@ def _split_options(line: str) -> tuple[str, str]:
     return line, ""
 
 
+def _split_lines(text: str) -> list[str]:
+    """Split on newlines only, as sshd reads the file. str.splitlines() also
+    breaks on U+0085, U+2028, U+2029, \\x0b, \\x0c and \\x1c-\\x1e, which
+    would turn one sshd line into two on rewrite. A trailing CR (CRLF files)
+    is dropped, as before."""
+    lines = text.split("\n")
+    if lines and lines[-1] == "":
+        lines.pop()
+    return [line[:-1] if line.endswith("\r") else line for line in lines]
+
+
+def _argv_text(value: str, what: str) -> str:
+    """Text from a command-line value. Under a non-UTF-8 locale argv arrives
+    with undecodable bytes as lone surrogates; recover the original bytes and
+    decode them as UTF-8, or refuse with a message."""
+    try:
+        value.encode("utf-8")
+        return value
+    except UnicodeEncodeError:
+        pass
+    try:
+        return os.fsencode(value).decode("utf-8")
+    except UnicodeDecodeError:
+        raise HubAdminError(f"{what} is not valid UTF-8 text")
+
+
 def parse_authorized_keys(text: str) -> list[KeyEntry]:
     """Parse authorized_keys text into KeyEntry rows, skipping comments/blanks.
 
@@ -112,7 +138,7 @@ def parse_authorized_keys(text: str) -> list[KeyEntry]:
     care about them should diff rendered output against the original.
     """
     entries: list[KeyEntry] = []
-    for line_no, raw in enumerate(text.splitlines(), start=1):
+    for line_no, raw in enumerate(_split_lines(text), start=1):
         line = raw.strip()
         if not line or line.startswith("#"):
             continue
@@ -204,7 +230,7 @@ def key_add(
     keytype, blob, comment = parse_public_key(pubkey)
     new_entry = KeyEntry(pinned_options(identity, repo), keytype, blob, comment, 0)
 
-    lines = text.splitlines()
+    lines = _split_lines(text)
     matches = [e for e in parse_authorized_keys(text) if e.blob == blob]
     if matches:
         # Replace the first line carrying this blob and drop any duplicates —
@@ -237,7 +263,7 @@ def key_remove(text: str, identity: str) -> tuple[str, int]:
         return text, 0
     lines = [
         line
-        for line_no, line in enumerate(text.splitlines(), start=1)
+        for line_no, line in enumerate(_split_lines(text), start=1)
         if line_no not in doomed
     ]
     return _join(lines), len(doomed)
@@ -345,7 +371,7 @@ def cmd_key_add(args) -> None:
         except OSError as e:
             raise HubAdminError(f"cannot read key file {args.key_file}: {e}")
     elif getattr(args, "key", None):
-        pubkey = args.key
+        pubkey = _argv_text(args.key, "--key")
     else:
         raise HubAdminError("pass the public key via --key-file <path> or --key '<line>'")
 
