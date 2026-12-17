@@ -424,6 +424,17 @@ class TestLinesAreNewlineDelimited:
         added, _ = key_add(keep, "alice", f"ssh-ed25519 {base64.b64encode(b'c').decode()}")
         assert added.startswith(keep)
 
+    def test_crlf_line_without_a_comment_is_repinned_not_duplicated(self, capsys):
+        bare = f"ssh-ed25519 {BLOB_A}"
+        other = f"{self.PINNED_B}\r\n"
+        text = f"{bare}\r\n{other}"
+        entries = parse_authorized_keys(text)
+        assert entries[0].blob == BLOB_A and entries[0].fingerprint.startswith("SHA256:")
+        new, action = key_add(text, "alice", bare)
+        assert action == "repinned" and new.count(BLOB_A) == 1
+        assert new.endswith(other)
+        assert new.split("\n")[0].startswith('restrict,command="schist-shell alice"')
+
     def test_lone_cr_stays_inside_its_line_on_disk(self, tmp_path):
         # read_text() would translate the CR to LF and split the line.
         from schist.hub_keys import _read_authorized_keys, _write_authorized_keys

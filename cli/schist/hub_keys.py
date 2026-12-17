@@ -162,7 +162,9 @@ def parse_authorized_keys(text: str) -> list[KeyEntry]:
     """
     entries: list[KeyEntry] = []
     for line_no, raw in enumerate(_split_lines(text), start=1):
-        line = raw.strip(" \t")
+        # A CR before the newline is dropped for parsing only; rewrites use
+        # the original line text, so CRLF lines stay byte-identical.
+        line = (raw[:-1] if raw.endswith("\r") else raw).strip(" \t")
         if not line or line.startswith("#"):
             continue
 
