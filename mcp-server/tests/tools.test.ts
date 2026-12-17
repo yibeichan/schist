@@ -1674,11 +1674,11 @@ describe("triggerIngestion — SCHIST_INGEST_BIN env override (#123)", () => {
     }
   }, 10000);
 
-  // Empty-string SCHIST_INGEST_BIN falling back to default "schist-ingest"
-  // on PATH is exercised by every test in this file that DOESN'T set the
-  // env var — they all call create_note → triggerIngestion successfully.
-  // A dedicated PATH-stub test was attempted but flaked on spawn lookup
-  // ordering with a globally-installed schist-ingest on the dev machine.
+  // The jest run pins SCHIST_INGEST_BIN to a no-op (tests/setup-ingest-stub.cjs),
+  // so the tests in this file that don't set it do not run the PATH fallback.
+  // Empty-string fallback to "schist-ingest" on PATH is not asserted here: a
+  // PATH-stub test flaked on spawn lookup ordering with a globally-installed
+  // schist-ingest on the dev machine.
 });
 
 describe("maybeSpokePull", () => {
@@ -7204,6 +7204,25 @@ esac
     } finally {
       errSpy.mockRestore();
     }
+  }, 60000);
+
+  test.each([
+    ["sync_retry", runSyncRetry, "reason"],
+    ["background recovery", runBackgroundRecovery, "message"],
+  ] as const)("%s skips the abort, naming no holder, when the lock helper stays silent", async (_name, run, field) => {
+    const vault = await makeTempSpokeVault();
+    const { abortLog } = await setUp(vault);
+    const silent = path.join(binDir, "silent-lock");
+    await fs.writeFile(silent, "#!/bin/sh\nexec sleep 60\n", { mode: 0o755 });
+    process.env.SCHIST_LOCK_BIN = silent;
+    process.env.SCHIST_VAULT_LOCK_WAIT_MS = "300";
+    const result = await run(vault);
+    expect(await aborts(abortLog)).toBe(0);
+    const text = String(result[field]);
+    expect(text).toContain("NOT known unchanged");
+    expect(text).toContain("(skipped: ");
+    expect(text).toContain("did not report in time");
+    expect(text).not.toContain("held by");
   }, 60000);
 
   test.each([

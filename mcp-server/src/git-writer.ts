@@ -108,8 +108,11 @@ async function underVaultLock<T>(vaultRoot: string, fn: (vlock: VaultLockHandle)
     });
   } catch (e) {
     if (e instanceof VaultLockTimeout) {
+      const why = e.reported
+        ? `held by ${e.holder}`
+        : "and the lock helper did not report in time (the lock may be busy, or the helper slow to start; a cold cache or slow mount can cause the latter)";
       throw Object.assign(
-        new Error(`Git write timed out after ${waitMs / 1000}s waiting for the vault write lock, held by ${e.holder}; retry the write`),
+        new Error(`Git write timed out after ${waitMs / 1000}s waiting for the vault write lock, ${why}; retry the write`),
         { error: "WRITE_TIMEOUT" },
       );
     }
