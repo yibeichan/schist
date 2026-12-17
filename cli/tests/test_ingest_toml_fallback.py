@@ -1,3 +1,7 @@
+# SPDX-FileCopyrightText: 2026 Yibei Chen
+#
+# SPDX-License-Identifier: Apache-2.0
+
 """A note whose `+++` TOML frontmatter is invalid is indexed with empty
 metadata and the text after the block as its body, not skipped (#968).
 
