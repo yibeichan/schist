@@ -17,6 +17,9 @@ from .index_contract import INDEX_SCHEMA_VERSION, REQUIRED_TABLES, TABLES
 # consumes — so the two languages can no longer drift apart (#339, #130 D3).
 ALLOWED_TABLES = TABLES
 
+# How long get_db waits for a running rebuild before ingesting anyway (#928).
+REINDEX_WAIT_SECONDS = 60.0
+
 
 def get_db(vault_path: str, db_path: str | None = None) -> sqlite3.Connection:
     """Open SQLite connection, running ingest if DB missing or empty."""
@@ -24,19 +27,33 @@ def get_db(vault_path: str, db_path: str | None = None) -> sqlite3.Connection:
         db_path = os.path.join(vault_path, '.schist', 'schist.db')
 
     os.makedirs(os.path.dirname(db_path), exist_ok=True)
+    serialize = True
     needs_ingest = _index_needs_ingest(db_path)
     if needs_ingest:
         # An unfinished index is also what a running rebuild leaves behind
         # (#928). Wait for it, then look again: a finished index needs no
         # second ingest racing the first on the same file.
-        from .ingest import reindex_lock
-        with reindex_lock(db_path):
-            pass
-        needs_ingest = _index_needs_ingest(db_path)
+        from .ingest import ReindexLockTimeout, reindex_lock
+        try:
+            with reindex_lock(db_path, timeout=REINDEX_WAIT_SECONDS):
+                pass
+            needs_ingest = _index_needs_ingest(db_path)
+        except ReindexLockTimeout:
+            # A stuck holder (stopped, or hung on a dead network mount) must
+            # not hang every reader: ingest unserialized, as before #928.
+            serialize = False
+            print(
+                f"Warning: another process has held the index rebuild lock for "
+                f"{REINDEX_WAIT_SECONDS:g}s; rebuilding without it.",
+                file=sys.stderr,
+            )
 
     if needs_ingest:
         try:
-            _run_ingest(vault_path, db_path)
+            if serialize:
+                _run_ingest(vault_path, db_path)
+            else:
+                _run_ingest(vault_path, db_path, serialize=False)
         except sqlite3.OperationalError as e:
             # Concurrent-writer race (#330): mid-ingest, another process's DB
             # legitimately looks incomplete (user_version=0, empty docs), so
@@ -184,7 +201,7 @@ def _is_db_locked_error(exc: BaseException) -> bool:
     return isinstance(exc, sqlite3.OperationalError) and "locked" in str(exc).lower()
 
 
-def _run_ingest(vault_path: str, db_path: str):
+def _run_ingest(vault_path: str, db_path: str, serialize: bool = True):
     """Run ingestion in-process via schist.ingest.
 
     Deletes the partial DB file on failure so a subsequent get_db() call
@@ -194,9 +211,23 @@ def _run_ingest(vault_path: str, db_path: str):
     present-but-empty, causing get_db() to silently return an empty DB
     on the next call.
     """
+    import contextlib
+
+    from .ingest import reindex_lock
+    # The failure cleanup below runs under the same lock as the ingest (the
+    # lock is re-entrant): released first, a waiting rebuilder could take it
+    # and start building, and this unlink would delete its live files (#928).
+    with reindex_lock(db_path) if serialize else contextlib.nullcontext():
+        _run_ingest_locked(vault_path, db_path, serialize)
+
+
+def _run_ingest_locked(vault_path: str, db_path: str, serialize: bool):
     from .ingest import ingest
     try:
-        ingest(vault_path, db_path)
+        if serialize:
+            ingest(vault_path, db_path)
+        else:
+            ingest(vault_path, db_path, serialize=False)
     except Exception as e:
         if _is_db_locked_error(e):
             # SQLITE_BUSY/SQLITE_LOCKED (#330): another writer — typically a

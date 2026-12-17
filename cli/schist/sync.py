@@ -2147,6 +2147,15 @@ def _move_db_with_wal(src: Path, dst: Path) -> None:
 
 
 def _rebuild_index(vault_path: str, db_path: str) -> None:
+    """Rebuild the index with `reindex_lock` held across the backup move, the
+    ingest and the restore, so no other rebuilder sees the index missing or
+    half moved (#928)."""
+    from .ingest import reindex_lock
+    with reindex_lock(db_path):
+        _rebuild_index_locked(vault_path, db_path)
+
+
+def _rebuild_index_locked(vault_path: str, db_path: str) -> None:
     """Delete existing SQLite and re-ingest from markdown files.
 
     Uses rename-on-success: old DB is only removed after ingest succeeds.

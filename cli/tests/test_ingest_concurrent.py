@@ -158,3 +158,147 @@ def test_get_db_waits_for_the_running_rebuild_and_skips_its_own(tmp_path: Path) 
     t.join()
     run_ingest.assert_not_called()
     _assert_complete(db, 12)
+
+
+def _lock_is_held_elsewhere(db: Path) -> bool:
+    """Probe from a second descriptor: flock conflicts across descriptors even
+    within one process."""
+    import fcntl
+
+    import schist.ingest as m
+
+    fd = os.open(m.reindex_lock_path(str(db)), os.O_RDWR | os.O_CREAT)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True
+        return False
+    finally:
+        os.close(fd)
+
+
+def test_failed_ingest_cleanup_runs_while_the_lock_is_still_held(tmp_path: Path) -> None:
+    """_run_ingest deletes the partial DB after a failed ingest. A waiter that
+    took the lock between the failure and the unlink would lose its files."""
+    from unittest.mock import patch
+
+    from schist.sqlite_query import _run_ingest
+
+    vault, db = _make_vault(tmp_path)
+    held_at_unlink: list[bool] = []
+    real_unlink = os.unlink
+
+    def spy(path, *a, **kw):
+        if str(path) == str(db):
+            held_at_unlink.append(_lock_is_held_elsewhere(db))
+        return real_unlink(path, *a, **kw)
+
+    def failing_ingest(*args, **kwargs):
+        db.write_bytes(b"partial")
+        raise RuntimeError("boom")
+
+    with patch("schist.ingest.ingest", failing_ingest), \
+         patch("schist.sqlite_query.os.unlink", spy), \
+         pytest.raises(RuntimeError):
+        _run_ingest(str(vault), str(db))
+    assert held_at_unlink == [True]
+    assert not db.exists()
+
+
+def test_reindex_lock_is_reentrant_in_process(tmp_path: Path) -> None:
+    from schist.ingest import reindex_lock
+
+    db = tmp_path / "x.db"
+    with reindex_lock(str(db)):
+        with reindex_lock(str(db), timeout=1):
+            assert _lock_is_held_elsewhere(db)
+        assert _lock_is_held_elsewhere(db)  # inner exit keeps the outer hold
+    assert not _lock_is_held_elsewhere(db)
+
+
+def test_reindex_lock_times_out_for_another_thread(tmp_path: Path) -> None:
+    import threading
+
+    from schist.ingest import ReindexLockTimeout, reindex_lock
+
+    db = tmp_path / "x.db"
+    held, release = threading.Event(), threading.Event()
+
+    def holder() -> None:
+        with reindex_lock(str(db)):
+            held.set()
+            release.wait(5)
+
+    t = threading.Thread(target=holder)
+    t.start()
+    assert held.wait(5)
+    try:
+        with pytest.raises(ReindexLockTimeout):
+            with reindex_lock(str(db), timeout=0.2):
+                pass
+    finally:
+        release.set()
+        t.join()
+
+
+def test_get_db_falls_back_with_a_warning_when_the_wait_times_out(tmp_path: Path, capsys) -> None:
+    import threading
+    from unittest.mock import patch
+
+    from schist.ingest import reindex_lock
+
+    vault, db = _make_vault(tmp_path)
+    held, release = threading.Event(), threading.Event()
+
+    def holder() -> None:
+        with reindex_lock(str(db)):
+            held.set()
+            release.wait(10)
+
+    t = threading.Thread(target=holder)
+    t.start()
+    assert held.wait(5)
+    try:
+        with patch("schist.sqlite_query.REINDEX_WAIT_SECONDS", 0.2), \
+             patch("schist.sqlite_query._run_ingest") as run_ingest:
+            get_db(str(vault), str(db)).close()
+    finally:
+        release.set()
+        t.join()
+    run_ingest.assert_called_once_with(str(vault), str(db), serialize=False)
+    assert "rebuilding without it" in capsys.readouterr().err
+
+
+def test_unserialized_rebuild_warns_once(tmp_path: Path, capsys, monkeypatch) -> None:
+    import schist.ingest as m
+
+    monkeypatch.setattr(m, "_unserialized_warned", False)
+    missing = tmp_path / "no-such-dir" / "x.db"  # lock file cannot be created
+    for _ in range(2):
+        with m.reindex_lock(str(missing)):
+            pass
+    err = capsys.readouterr().err
+    assert err.count("not serialized") == 1
+
+
+def test_rebuild_index_holds_the_lock_for_the_whole_rebuild(tmp_path: Path) -> None:
+    from unittest.mock import patch
+
+    from schist.sync import _rebuild_index
+
+    vault, db = _make_vault(tmp_path)
+    ingest(str(vault), str(db))
+    seen: list[bool] = []
+    real_ingest = ingest
+
+    def spy_ingest(v, d, serialize=True):
+        seen.append(_lock_is_held_elsewhere(db))
+        return real_ingest(v, d, serialize=serialize)
+
+    with patch("schist.ingest.ingest", spy_ingest), \
+         patch("schist.sync._preserve_side_tables",
+               side_effect=lambda *a: seen.append(_lock_is_held_elsewhere(db))):
+        _rebuild_index(str(vault), str(db))
+    assert seen == [True, True]
+    _assert_complete(db, 12)
