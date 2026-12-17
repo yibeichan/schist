@@ -214,30 +214,6 @@ class TestCmdLayer:
         assert "Removed 1" in capsys.readouterr().out
         assert parse_authorized_keys(ak.read_text()) == []
 
-    def test_key_add_keeps_non_ascii_comments_under_an_ascii_locale(
-        self, hub, ak, tmp_path, run_in_ascii_locale
-    ):
-        text, _ = key_add("", "alpha", KEY_A + " caf\u00e9")
-        ak.write_bytes(text.encode("utf-8"))
-        code = (
-            "import sys; from types import SimpleNamespace as N; "
-            "from schist.hub_keys import cmd_key_add; "
-            "hub, ak = sys.argv[1:3]; "
-            "cmd_key_add(N(participant='beta', key=None, key_file=sys.argv[3], hub_path=hub, authorized_keys=ak))"
-        )
-        kf = tmp_path / "beta.pub"
-        kf.write_bytes((KEY_B + " caf\u00e9\n").encode("utf-8"))
-        out = run_in_ascii_locale(code, str(hub), str(ak), str(kf))
-        assert out.returncode == 0, out.stderr
-        entries = parse_authorized_keys(ak.read_text(encoding="utf-8"))
-        assert [e.pinned_identity for e in entries] == ["alpha", "beta"]
-        assert all(e.comment.endswith("caf\u00e9") for e in entries)
-
-    def test_non_utf8_authorized_keys_is_a_hub_admin_error(self, hub, ak):
-        ak.write_bytes(b"# caf\xe9\n")
-        with pytest.raises(HubAdminError, match="not UTF-8"):
-            cmd_key_list(SimpleNamespace(hub_path=str(hub), authorized_keys=str(ak)))
-
     def test_add_unknown_participant_rejected(self, hub, ak):
         with pytest.raises(HubAdminError, match="unknown participant"):
             cmd_key_add(SimpleNamespace(participant="mallory", key=KEY_A,
@@ -326,3 +302,236 @@ class TestRepoBinding:
                                     any_repo=True))
         e = parse_authorized_keys(ak.read_text())[0]
         assert e.options == pinned_options("alpha")
+
+
+def _run_in_ascii_locale(code: str, *argv: str):
+    """Run a snippet in a child interpreter whose locale codec is ASCII, so a
+    bare open() or read_text() fails on non-ASCII text whatever the test
+    runner's own locale is. Keep the snippet ASCII: build text with chr()."""
+    import os
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    env = {
+        "PATH": os.environ["PATH"],
+        "LC_ALL": "C",
+        "LANG": "C",
+        "PYTHONCOERCECLOCALE": "0",
+        "PYTHONUTF8": "0",
+        "PYTHONPATH": str(Path(__file__).resolve().parents[1]),
+        "PYTHONDONTWRITEBYTECODE": "1",
+    }
+    return subprocess.run(
+        [sys.executable, "-c", code, *argv],
+        env=env, capture_output=True, text=True, encoding="utf-8",
+    )
+
+
+class TestAuthorizedKeysEncoding:
+    """#937: authorized_keys and key files are UTF-8 whatever the locale codec is."""
+
+    COMMENT = "Bj\u00f6rn@laptop"
+
+    def test_read_and_write_non_ascii_under_an_ascii_locale(self, tmp_path):
+        ak = tmp_path / "authorized_keys"
+        ak.write_bytes(f"ssh-ed25519 {BLOB_A} {self.COMMENT}\n".encode("utf-8"))
+        out = _run_in_ascii_locale(
+            "import sys; from pathlib import Path; "
+            "from schist.hub_keys import _read_authorized_keys as r, "
+            "_write_authorized_keys as w; "
+            "p = Path(sys.argv[1]); t = r(p); w(p, t + 'ssh-rsa x ' + chr(0xe9) + chr(10)); "
+            "print(ascii(r(p)))",
+            str(ak),
+        )
+        assert out.returncode == 0, out.stderr
+        assert ak.read_bytes() == (
+            f"ssh-ed25519 {BLOB_A} {self.COMMENT}\nssh-rsa x \u00e9\n".encode("utf-8")
+        )
+
+    def test_write_keeps_mode_0600_under_an_ascii_locale(self, tmp_path):
+        ak = tmp_path / "authorized_keys"
+        ak.write_text("old\n", encoding="utf-8")
+        ak.chmod(0o644)
+        out = _run_in_ascii_locale(
+            "import sys; from pathlib import Path; "
+            "from schist.hub_keys import _write_authorized_keys as w; "
+            "w(Path(sys.argv[1]), 'k ' + chr(0xe9) + chr(10))",
+            str(ak),
+        )
+        assert out.returncode == 0, out.stderr
+        assert (ak.stat().st_mode & 0o777) == 0o600
+        assert sorted(p.name for p in tmp_path.iterdir()) == ["authorized_keys"]
+
+    def test_key_file_with_non_ascii_comment_under_an_ascii_locale(self, tmp_path):
+        from schist.sync import init_hub
+        kf = tmp_path / "id.pub"
+        kf.write_bytes(f"ssh-ed25519 {BLOB_A} {self.COMMENT}\n".encode("utf-8"))
+        hub = tmp_path / "hub.git"
+        ak = tmp_path / "authorized_keys"
+        # Built here: init_hub's own locale handling is not under test.
+        init_hub(SimpleNamespace(name="v", participant=["alpha"]), str(hub))
+        out = _run_in_ascii_locale(
+            "import sys; from types import SimpleNamespace as N; "
+            "from schist.hub_keys import cmd_key_add; "
+            "cmd_key_add(N(participant='alpha', key=None, key_file=sys.argv[2], "
+            "hub_path=sys.argv[1], authorized_keys=sys.argv[3]))",
+            str(hub), str(kf), str(ak),
+        )
+        assert out.returncode == 0, out.stderr
+        assert self.COMMENT in ak.read_text(encoding="utf-8")
+
+    @pytest.mark.parametrize("raw", [
+        f"ssh-ed25519 {BLOB_A} Bj\u00f6rn\n".encode("latin-1"),
+        f"ssh-ed25519 {BLOB_A} x\n".encode("utf-16"),
+    ])
+    def test_a_non_utf8_authorized_keys_is_refused_and_left_alone(self, tmp_path, raw):
+        from schist.hub_keys import _read_authorized_keys
+        ak = tmp_path / "authorized_keys"
+        ak.write_bytes(raw)
+        with pytest.raises(HubAdminError, match="authorized_keys.*not UTF-8"):
+            _read_authorized_keys(ak)
+        assert ak.read_bytes() == raw
+
+
+class TestLinesAreNewlineDelimited:
+    """authorized_keys lines are split on newlines only, as sshd reads them."""
+
+    ODD = ["\r", "\u0085", "\u2028", "\u2029", "\x0b", "\x0c", "\x1c", "\x1d", "\x1e"]
+
+    @pytest.mark.parametrize("sep", ODD)
+    def test_one_sshd_line_stays_one_line_through_remove_and_add(self, sep):
+        odd = f"ssh-ed25519 {BLOB_A} c{sep}ssh-ed25519 {BLOB_B} x"
+        pinned_b = (
+            f'restrict,command="schist-shell bob" ssh-rsa {BLOB_B} bob@hpc'
+        )
+        text = f"{odd}\n{pinned_b}\n"
+        assert len(parse_authorized_keys(text)) == 2
+        # Removing another participant's key leaves the odd line byte-identical.
+        new, n = key_remove(text, "bob")
+        assert (new, n) == (f"{odd}\n", 1)
+        # Adding an unrelated key keeps it too.
+        added, action = key_add(text, "alice", f"ssh-ed25519 {base64.b64encode(b'c').decode()}")
+        assert action == "added" and added.split("\n")[0] == odd
+
+    PINNED_B = f'restrict,command="schist-shell bob" ssh-rsa {BLOB_B} bob@hpc'
+
+    def test_crlf_file_round_trips_byte_identical(self):
+        text = f"{KEY_A}\r\n# note\r\n{self.PINNED_B}\r\n"
+        new, n = key_remove(text, "bob")
+        assert (new, n) == (f"{KEY_A}\r\n# note\r\n", 1)
+        keep = f'restrict,command="schist-shell carol" ssh-ed25519 {BLOB_A} c\r\n'
+        added, _ = key_add(keep, "alice", f"ssh-ed25519 {base64.b64encode(b'c').decode()}")
+        assert added.startswith(keep)
+
+    def test_crlf_line_without_a_comment_is_repinned_not_duplicated(self, capsys):
+        bare = f"ssh-ed25519 {BLOB_A}"
+        other = f"{self.PINNED_B}\r\n"
+        text = f"{bare}\r\n{other}"
+        entries = parse_authorized_keys(text)
+        assert entries[0].blob == BLOB_A and entries[0].fingerprint.startswith("SHA256:")
+        new, action = key_add(text, "alice", bare)
+        assert action == "repinned" and new.count(BLOB_A) == 1
+        assert new.endswith(other)
+        assert new.split("\n")[0].startswith('restrict,command="schist-shell alice"')
+
+    def test_lone_cr_stays_inside_its_line_on_disk(self, tmp_path):
+        # read_text() would translate the CR to LF and split the line.
+        from schist.hub_keys import _read_authorized_keys, _write_authorized_keys
+        ak = tmp_path / "authorized_keys"
+        raw = f"ssh-ed25519 {BLOB_A} c\rssh-ed25519 {BLOB_B} x\r\n{self.PINNED_B}\n"
+        ak.write_bytes(raw.encode("utf-8"))
+        text = _read_authorized_keys(ak)
+        assert text == raw
+        new, n = key_remove(text, "bob")
+        _write_authorized_keys(ak, new)
+        assert (n, ak.read_bytes()) == (
+            1, f"ssh-ed25519 {BLOB_A} c\rssh-ed25519 {BLOB_B} x\r\n".encode("utf-8"))
+        assert len(parse_authorized_keys(new)) == 1
+
+    @pytest.mark.parametrize("bad", [
+        "\r", "\x00", "\x0b", "\x0c", "\x1b", "\x1c", "\x7f", "\u0080", "\u0085", "\u009f",
+        "\u2028", "\u2029",
+    ])
+    def test_key_with_a_control_character_is_refused(self, bad):
+        for key in (f"ssh-ed25519 {BLOB_A} c{bad}ssh-ed25519 {BLOB_B} evil",
+                    f"ssh-ed25519 {BLOB_A}{bad}evil"):
+            with pytest.raises(HubAdminError, match="control character"):
+                key_add("", "alice", key)
+
+    def test_key_with_an_inner_newline_is_refused(self):
+        with pytest.raises(HubAdminError, match="could not parse"):
+            key_add("", "alice", f"ssh-ed25519 {BLOB_A} c\nfoo")
+
+    def test_key_file_style_trailing_newline_is_accepted(self):
+        new, action = key_add("", "alice", KEY_A + "\r\n")
+        assert action == "added" and new.count("\n") == 1
+
+    def test_blob_followed_by_vertical_tab_is_not_a_valid_key(self):
+        entries = parse_authorized_keys(f"ssh-ed25519 {BLOB_A}\x0bevil\n")
+        assert [e.blob for e in entries] != [BLOB_A]
+        with pytest.raises(HubAdminError):
+            parse_public_key(f"ssh-ed25519 {BLOB_A}\x0bevil")
+
+    def test_fields_split_on_space_and_tab_only(self):
+        entries = parse_authorized_keys(f"ssh-ed25519\t{BLOB_A}\t  c d\n")
+        assert (entries[0].blob, entries[0].comment) == (BLOB_A, "c d")
+        nb = "\u00a0"
+        assert parse_authorized_keys(f"ssh-ed25519{nb}{BLOB_A} c\n") == []
+
+
+class TestNonUtf8Refusal:
+    @pytest.fixture()
+    def hub(self, tmp_path):
+        from schist.sync import init_hub
+        hub = tmp_path / "hub.git"
+        init_hub(SimpleNamespace(name="test-vault", participant=["alpha"]), str(hub))
+        return hub
+
+    def test_add_and_remove_leave_a_latin1_file_byte_identical(self, hub, tmp_path):
+        ak = tmp_path / "authorized_keys"
+        raw = f"ssh-ed25519 {BLOB_A} Bj\u00f6rn\n".encode("latin-1")
+        ak.write_bytes(raw)
+        with pytest.raises(HubAdminError, match="not UTF-8"):
+            cmd_key_add(SimpleNamespace(participant="alpha", key=KEY_B, key_file=None,
+                                        hub_path=str(hub), authorized_keys=str(ak)))
+        assert ak.read_bytes() == raw
+        with pytest.raises(HubAdminError, match="not UTF-8"):
+            cmd_key_remove(SimpleNamespace(participant="alpha", authorized_keys=str(ak)))
+        assert ak.read_bytes() == raw
+
+    def test_a_non_utf8_key_file_is_refused(self, hub, tmp_path):
+        kf = tmp_path / "id.pub"
+        kf.write_bytes(f"ssh-ed25519 {BLOB_A} Bj\u00f6rn\n".encode("latin-1"))
+        ak = tmp_path / "authorized_keys"
+        with pytest.raises(HubAdminError, match="key file.*not UTF-8"):
+            cmd_key_add(SimpleNamespace(participant="alpha", key=None, key_file=str(kf),
+                                        hub_path=str(hub), authorized_keys=str(ak)))
+        assert not ak.exists()
+
+    def _add_key_under_ascii_locale(self, hub, ak, key):
+        return _run_in_ascii_locale(
+            "import sys; from types import SimpleNamespace as N; "
+            "from schist.hub_keys import cmd_key_add; "
+            "from schist.hub_admin import HubAdminError; "
+            "k = sys.argv[3]\nif k.startswith('@'): k = k[1:]\n"
+            "try:\n cmd_key_add(N(participant='alpha', key=k, key_file=None, "
+            "hub_path=sys.argv[1], authorized_keys=sys.argv[2]))\n"
+            "except HubAdminError as e:\n print('ERR', e); sys.exit(3)",
+            str(hub), str(ak), key,
+        )
+
+    def test_key_argument_with_non_ascii_comment_under_an_ascii_locale(self, hub, tmp_path):
+        ak = tmp_path / "authorized_keys"
+        out = self._add_key_under_ascii_locale(
+            hub, ak, f"ssh-ed25519 {BLOB_A} Bj\u00f6rn@laptop")
+        assert out.returncode == 0, out.stderr
+        assert "Bj\u00f6rn@laptop" in ak.read_text(encoding="utf-8")
+
+    def test_key_argument_that_is_not_utf8_is_refused_under_an_ascii_locale(self, hub, tmp_path):
+        ak = tmp_path / "authorized_keys"
+        out = self._add_key_under_ascii_locale(
+            hub, ak, f"ssh-ed25519 {BLOB_A} Bj\u00f6rn".encode("latin-1"))
+        assert out.returncode == 3, out.stderr
+        assert "ERR --key is not valid UTF-8 text" in out.stdout
+        assert not ak.exists()

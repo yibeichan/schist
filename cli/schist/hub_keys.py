@@ -100,9 +100,58 @@ def _split_options(line: str) -> tuple[str, str]:
         if c == '"':
             in_quote = not in_quote
         elif c in (" ", "\t") and not in_quote:
-            return line[:i], line[i:].lstrip()
+            return line[:i], line[i:].lstrip(" \t")
         i += 1
     return line, ""
+
+
+_FIELD_SEP = re.compile(r"[ \t]+")
+
+
+def _split_lines(text: str) -> list[str]:
+    """Split on "\\n" only, as sshd reads the file. Every other character,
+    including CR, stays inside its line, so rewriting the file reproduces the
+    lines of a CRLF file byte for byte. (str.splitlines() also breaks on
+    CR, U+0085, U+2028, U+2029, \\x0b, \\x0c and \\x1c-\\x1e.)"""
+    lines = text.split("\n")
+    if lines and lines[-1] == "":
+        lines.pop()
+    return lines
+
+
+def _check_key_text(pubkey: str, what: str) -> str:
+    """Refuse a public key containing a control character, DEL, a C1 control
+    or U+2028/U+2029 (other than tab, and newline or CR at the very end), so
+    the text is one line under every reader's definition of a line break."""
+    body = pubkey.strip(" \t\r\n")
+    if "\n" in body:
+        raise HubAdminError(
+            "could not parse a public key from the input — expected one "
+            "'<keytype> <base64> [comment]' line (as in id_ed25519.pub)"
+        )
+    for c in body:
+        o = ord(c)
+        if (o < 0x20 and c != "\t") or 0x7F <= o <= 0x9F or o in (0x2028, 0x2029):
+            raise HubAdminError(
+                f"{what} contains a control character (U+{o:04X}); "
+                "a public key must be a single plain line"
+            )
+    return body
+
+
+def _argv_text(value: str, what: str) -> str:
+    """Text from a command-line value. Under a non-UTF-8 locale argv arrives
+    with undecodable bytes as lone surrogates; recover the original bytes and
+    decode them as UTF-8, or refuse with a message."""
+    try:
+        value.encode("utf-8")
+        return value
+    except UnicodeEncodeError:
+        pass
+    try:
+        return os.fsencode(value).decode("utf-8")
+    except UnicodeDecodeError:
+        raise HubAdminError(f"{what} is not valid UTF-8 text")
 
 
 def parse_authorized_keys(text: str) -> list[KeyEntry]:
@@ -112,12 +161,14 @@ def parse_authorized_keys(text: str) -> list[KeyEntry]:
     care about them should diff rendered output against the original.
     """
     entries: list[KeyEntry] = []
-    for line_no, raw in enumerate(text.splitlines(), start=1):
-        line = raw.strip()
+    for line_no, raw in enumerate(_split_lines(text), start=1):
+        # A CR before the newline is dropped for parsing only; rewrites use
+        # the original line text, so CRLF lines stay byte-identical.
+        line = (raw[:-1] if raw.endswith("\r") else raw).strip(" \t")
         if not line or line.startswith("#"):
             continue
 
-        first = line.split(None, 1)[0]
+        first = _FIELD_SEP.split(line, 1)[0]
         if _KEYTYPE_RE.match(first):
             options: str | None = None
             rest = line
@@ -126,7 +177,7 @@ def parse_authorized_keys(text: str) -> list[KeyEntry]:
             if not rest:
                 continue
 
-        fields = rest.split(None, 2)
+        fields = _FIELD_SEP.split(rest, 2)
         if len(fields) < 2 or not _KEYTYPE_RE.match(fields[0]):
             continue
         keytype, blob = fields[0], fields[1]
@@ -142,7 +193,7 @@ def parse_public_key(pubkey: str) -> tuple[str, str, str]:
     authorized_keys line (any existing options are dropped — pinning
     replaces them). Raises HubAdminError if no key is recognizable.
     """
-    parsed = parse_authorized_keys(pubkey.strip())
+    parsed = parse_authorized_keys(_check_key_text(pubkey, "the public key"))
     if len(parsed) != 1:
         raise HubAdminError(
             "could not parse a public key from the input — expected one "
@@ -204,7 +255,7 @@ def key_add(
     keytype, blob, comment = parse_public_key(pubkey)
     new_entry = KeyEntry(pinned_options(identity, repo), keytype, blob, comment, 0)
 
-    lines = text.splitlines()
+    lines = _split_lines(text)
     matches = [e for e in parse_authorized_keys(text) if e.blob == blob]
     if matches:
         # Replace the first line carrying this blob and drop any duplicates —
@@ -237,7 +288,7 @@ def key_remove(text: str, identity: str) -> tuple[str, int]:
         return text, 0
     lines = [
         line
-        for line_no, line in enumerate(text.splitlines(), start=1)
+        for line_no, line in enumerate(_split_lines(text), start=1)
         if line_no not in doomed
     ]
     return _join(lines), len(doomed)
@@ -280,12 +331,14 @@ def _locked(path: Path):
 
 def _read_authorized_keys(path: Path) -> str:
     try:
-        return path.read_text(encoding="utf-8")
+        # Bytes, not read_text(): text mode translates a lone CR to LF, which
+        # would turn one line for sshd into two on the next rewrite.
+        return path.read_bytes().decode("utf-8")
     except FileNotFoundError:
         return ""
     except UnicodeDecodeError:
-        raise HubAdminError(
-            f"cannot read {path}: not UTF-8 text; re-save it as UTF-8 first")
+        # Rewriting a file read lossily would corrupt the keys it holds.
+        raise HubAdminError(f"cannot read {path}: not UTF-8 text")
     except OSError as e:
         raise HubAdminError(f"cannot read {path}: {e}")
 
@@ -298,7 +351,7 @@ def _write_authorized_keys(path: Path, text: str) -> None:
     try:
         fd, tmp = tempfile.mkstemp(dir=parent, prefix=".authorized_keys.schist-")
         try:
-            with os.fdopen(fd, "w", encoding="utf-8") as f:
+            with os.fdopen(fd, "w", encoding="utf-8", newline="") as f:
                 f.write(text)
             os.chmod(tmp, 0o600)
             os.replace(tmp, path)
@@ -339,13 +392,13 @@ def cmd_key_add(args) -> None:
 
     if getattr(args, "key_file", None):
         try:
-            pubkey = Path(args.key_file).read_text(encoding="utf-8")
+            pubkey = Path(args.key_file).read_bytes().decode("utf-8")
         except UnicodeDecodeError:
-            raise HubAdminError(f"key file {args.key_file} is not UTF-8 text")
+            raise HubAdminError(f"cannot read key file {args.key_file}: not UTF-8 text")
         except OSError as e:
             raise HubAdminError(f"cannot read key file {args.key_file}: {e}")
     elif getattr(args, "key", None):
-        pubkey = args.key
+        pubkey = _argv_text(args.key, "--key")
     else:
         raise HubAdminError("pass the public key via --key-file <path> or --key '<line>'")
 
