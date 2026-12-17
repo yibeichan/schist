@@ -1,4 +1,7 @@
-# SPDX-License-Identifier: AGPL-3.0-or-later
+# SPDX-FileCopyrightText: 2026 Yibei Chen
+#
+# SPDX-License-Identifier: Apache-2.0
+
 """The hub's rejection log: one writer for every refusal type.
 
 Both the pre-receive hook and the rate limiter append to

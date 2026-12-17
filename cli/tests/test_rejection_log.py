@@ -1,3 +1,7 @@
+# SPDX-FileCopyrightText: 2026 Yibei Chen
+#
+# SPDX-License-Identifier: Apache-2.0
+
 """All rejection log entries go through one writer that keeps each entry on one
 line with escaped field values (#963)."""
 
