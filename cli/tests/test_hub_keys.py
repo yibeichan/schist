@@ -397,7 +397,7 @@ class TestAuthorizedKeysEncoding:
 class TestLinesAreNewlineDelimited:
     """authorized_keys lines are split on newlines only, as sshd reads them."""
 
-    ODD = ["\u0085", "\u2028", "\u2029", "\x0b", "\x0c", "\x1c", "\x1d", "\x1e"]
+    ODD = ["\r", "\u0085", "\u2028", "\u2029", "\x0b", "\x0c", "\x1c", "\x1d", "\x1e"]
 
     @pytest.mark.parametrize("sep", ODD)
     def test_one_sshd_line_stays_one_line_through_remove_and_add(self, sep):
@@ -414,9 +414,59 @@ class TestLinesAreNewlineDelimited:
         added, action = key_add(text, "alice", f"ssh-ed25519 {base64.b64encode(b'c').decode()}")
         assert action == "added" and added.split("\n")[0] == odd
 
-    def test_crlf_lines_are_still_read(self):
-        entries = parse_authorized_keys(f"{KEY_A}\r\n{KEY_B}\r\n")
-        assert [e.comment for e in entries] == ["alice@laptop", "bob@hpc"]
+    PINNED_B = f'restrict,command="schist-shell bob" ssh-rsa {BLOB_B} bob@hpc'
+
+    def test_crlf_file_round_trips_byte_identical(self):
+        text = f"{KEY_A}\r\n# note\r\n{self.PINNED_B}\r\n"
+        new, n = key_remove(text, "bob")
+        assert (new, n) == (f"{KEY_A}\r\n# note\r\n", 1)
+        keep = f'restrict,command="schist-shell carol" ssh-ed25519 {BLOB_A} c\r\n'
+        added, _ = key_add(keep, "alice", f"ssh-ed25519 {base64.b64encode(b'c').decode()}")
+        assert added.startswith(keep)
+
+    def test_lone_cr_stays_inside_its_line_on_disk(self, tmp_path):
+        # read_text() would translate the CR to LF and split the line.
+        from schist.hub_keys import _read_authorized_keys, _write_authorized_keys
+        ak = tmp_path / "authorized_keys"
+        raw = f"ssh-ed25519 {BLOB_A} c\rssh-ed25519 {BLOB_B} x\r\n{self.PINNED_B}\n"
+        ak.write_bytes(raw.encode("utf-8"))
+        text = _read_authorized_keys(ak)
+        assert text == raw
+        new, n = key_remove(text, "bob")
+        _write_authorized_keys(ak, new)
+        assert (n, ak.read_bytes()) == (
+            1, f"ssh-ed25519 {BLOB_A} c\rssh-ed25519 {BLOB_B} x\r\n".encode("utf-8"))
+        assert len(parse_authorized_keys(new)) == 1
+
+    @pytest.mark.parametrize("bad", [
+        "\r", "\x00", "\x0b", "\x0c", "\x1b", "\x1c", "\x7f", "\u0080", "\u0085", "\u009f",
+        "\u2028", "\u2029",
+    ])
+    def test_key_with_a_control_character_is_refused(self, bad):
+        for key in (f"ssh-ed25519 {BLOB_A} c{bad}ssh-ed25519 {BLOB_B} evil",
+                    f"ssh-ed25519 {BLOB_A}{bad}evil"):
+            with pytest.raises(HubAdminError, match="control character"):
+                key_add("", "alice", key)
+
+    def test_key_with_an_inner_newline_is_refused(self):
+        with pytest.raises(HubAdminError, match="could not parse"):
+            key_add("", "alice", f"ssh-ed25519 {BLOB_A} c\nfoo")
+
+    def test_key_file_style_trailing_newline_is_accepted(self):
+        new, action = key_add("", "alice", KEY_A + "\r\n")
+        assert action == "added" and new.count("\n") == 1
+
+    def test_blob_followed_by_vertical_tab_is_not_a_valid_key(self):
+        entries = parse_authorized_keys(f"ssh-ed25519 {BLOB_A}\x0bevil\n")
+        assert [e.blob for e in entries] != [BLOB_A]
+        with pytest.raises(HubAdminError):
+            parse_public_key(f"ssh-ed25519 {BLOB_A}\x0bevil")
+
+    def test_fields_split_on_space_and_tab_only(self):
+        entries = parse_authorized_keys(f"ssh-ed25519\t{BLOB_A}\t  c d\n")
+        assert (entries[0].blob, entries[0].comment) == (BLOB_A, "c d")
+        nb = "\u00a0"
+        assert parse_authorized_keys(f"ssh-ed25519{nb}{BLOB_A} c\n") == []
 
 
 class TestNonUtf8Refusal:
