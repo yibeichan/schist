@@ -192,11 +192,14 @@ def _fail_open(
         "rate limiting DISABLED for this push",
         file=sys.stderr,
     )
-    write_entries(log_path, [format_entry("RATE_LIMIT_BYPASSED", [
-        ("identity", identity),
-        ("src", source),
-        ("err", repr(err)),
-    ])])
+    # No log path and no GIT_DIR (not running as the hub's hook): write
+    # nothing rather than a hooks/ directory in the current directory.
+    if log_path is not None or os.environ.get("GIT_DIR"):
+        write_entries(log_path, [format_entry("RATE_LIMIT_BYPASSED", [
+            ("identity", identity),
+            ("src", source),
+            ("err", repr(err)),
+        ])])
     return RateLimitResult(allowed=True, reason="db_unavailable")
 
 

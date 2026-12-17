@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: 2026 Yibei Chen
 #
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: AGPL-3.0-or-later
 
 """The hub's rejection log: one writer for every refusal type.
 
@@ -20,6 +20,12 @@ characters, other whitespace, line separators and undecodable bytes are
 written as ``\\xNN`` or ``\\uNNNN`` escapes, so a value never holds a
 character that ends a line or splits a field. A list value is written
 ``[item, item]`` with each item formatted like a scalar value.
+
+A reader splits each field on its first ``=``. The ``files`` list is the last
+field of its entry, so it runs to the final ``]``. The ``... and N more``
+marker that ends a long file list is the one bare value with spaces; it is
+written by the code and cannot collide with a client value, because a client
+value containing a space is always quoted.
 """
 
 from __future__ import annotations
@@ -31,6 +37,7 @@ import re
 from pathlib import Path
 from typing import Sequence, Union
 
+# Named for the module that first wrote the log; tests and operators filter on it.
 logger = logging.getLogger("schist.pre_receive")
 
 Value = Union[str, int, float, Sequence[str]]
@@ -60,6 +67,9 @@ def _escape_char(c: str) -> str:
     o = ord(c)
     if 0xDC80 <= o <= 0xDCFF:
         return "\\x%02x" % (o - 0xDC00)
+    if 0xD800 <= o <= 0xDFFF:
+        # A lone surrogate cannot be encoded as UTF-8 either.
+        return "\\u%04x" % o
     if o < 0x20 or o == 0x7F:
         return "\\x%02x" % o
     # C1 controls (U+0085 NEXT LINE among them) and the Unicode line and
@@ -142,7 +152,7 @@ def append_log(log_path: Path, entries: list[str]) -> None:
         log_path.parent.mkdir(parents=True, exist_ok=True)
         with open(log_path, "a", encoding="utf-8") as f:
             f.writelines(entries)
-    except OSError as e:
+    except (OSError, UnicodeError, ValueError) as e:
         logger.warning("Failed to write rejection log: %s", e)
 
 
