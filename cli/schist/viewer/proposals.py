@@ -411,7 +411,8 @@ class ProposalStore:
             raise ProposalError(commands.TITLE_DATE_PREFIX_ERROR)   # refused by `schist add` too
         directory = str(directory or 'notes').strip().strip('/')
         allowed = [d for d in configured_directories(self.vault)
-                   if d != 'concepts' and self._writable_dir(d)]
+                   if os.path.normpath(d).split(os.sep)[0].casefold() != 'concepts'
+                   and self._writable_dir(d)]
         if directory not in allowed:
             raise ProposalError(f'directory must be one of: {", ".join(allowed) or "(none this spoke can write)"}')
         tags = _clean_list(tags, 'tag')

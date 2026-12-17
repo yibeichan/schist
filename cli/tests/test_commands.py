@@ -1371,3 +1371,160 @@ class TestAddConceptCapitalizedDirectory:
             )
         assert "concept creation is disabled" in capsys.readouterr().err
         assert list(tmp_path.iterdir()) == [tmp_path / "schist.yaml"]
+
+
+class TestAddConceptExistence:
+    """`schist add --concepts` refuses a slug the vault does not know (#969),
+    as MCP create_note does (#940): a misspelling would otherwise be committed
+    and minted as a stub concept node by the next ingest."""
+
+    @staticmethod
+    def _index(vault: Path, slugs, *, with_table=True) -> str:
+        import sqlite3
+        db_path = vault / ".schist" / "schist.db"
+        db_path.parent.mkdir(parents=True, exist_ok=True)
+        conn = sqlite3.connect(db_path)
+        if with_table:
+            conn.execute("CREATE TABLE concepts (slug TEXT PRIMARY KEY, title TEXT)")
+            conn.executemany("INSERT INTO concepts (slug, title) VALUES (?, ?)",
+                             [(s, s) for s in slugs])
+        conn.commit()
+        conn.close()
+        return str(db_path)
+
+    def _add(self, vault, db_path, concepts):
+        with patch("schist.commands.git_ops.commit", return_value=(True, "")):
+            commands.add(_add_args("Note", concepts=concepts), str(vault), db_path)
+
+    def test_unknown_slug_is_refused_and_nothing_is_written(self, tmp_path, capsys):
+        db = self._index(tmp_path, ["machine-learning"])
+        with pytest.raises(SystemExit) as exc:
+            self._add(tmp_path, db, "Machine Learning, Machne Learning")
+        assert exc.value.code == 1
+        err = capsys.readouterr().err
+        assert '"machne-learning"' in err
+        assert '"machine-learning"' not in err
+        assert not (tmp_path / "notes").exists()
+
+    def test_known_slugs_pass_in_any_spelling(self, tmp_path, capsys):
+        db = self._index(tmp_path, ["foo-bar"])
+        self._add(tmp_path, db, "Foo Bar, foo-bar")
+        capsys.readouterr()
+        assert _written_frontmatter(tmp_path)["concepts"] == ["foo-bar", "foo-bar"]
+
+    def test_concept_file_the_index_has_not_seen_counts(self, tmp_path, capsys):
+        db = self._index(tmp_path, [])
+        (tmp_path / "concepts").mkdir()
+        (tmp_path / "concepts" / "Fresh-Idea.md").write_text("---\nconcept: fresh-idea\n---\n")
+        self._add(tmp_path, db, "Fresh Idea")
+        capsys.readouterr()
+        assert _written_frontmatter(tmp_path)["concepts"] == ["fresh-idea"]
+
+    @pytest.mark.parametrize("db_exists", [False, True])
+    def test_check_skipped_before_first_ingest(self, tmp_path, capsys, db_exists):
+        # db_exists=False: no database file at all; True: a database that has
+        # no concepts table yet.
+        db = str(tmp_path / ".schist" / "schist.db")
+        if db_exists:
+            self._index(tmp_path, [], with_table=False)
+        self._add(tmp_path, db, "anything-goes")
+        capsys.readouterr()
+        assert _written_frontmatter(tmp_path)["concepts"] == ["anything-goes"]
+
+    def test_corrupt_index_skips_the_check_with_a_notice(self, tmp_path, capsys):
+        db = tmp_path / ".schist" / "schist.db"
+        db.parent.mkdir()
+        db.write_bytes(b"this is not a sqlite database" * 50)
+        self._add(tmp_path, str(db), "anything-goes")
+        assert "concept existence check skipped" in capsys.readouterr().err
+        assert _written_frontmatter(tmp_path)["concepts"] == ["anything-goes"]
+
+    def test_dangling_index_link_is_reported_not_silent(self, tmp_path, capsys):
+        # lstat finds the link, so it is not the quiet "no index yet" case.
+        db = tmp_path / ".schist" / "schist.db"
+        db.parent.mkdir()
+        db.symlink_to(tmp_path / "gone.db")
+        self._add(tmp_path, str(db), "anything-goes")
+        assert "concept existence check skipped" in capsys.readouterr().err
+
+    def test_vault_path_with_uri_metacharacters(self, tmp_path, capsys):
+        vault = tmp_path / "my vault #1 ?%41"
+        vault.mkdir()
+        db = self._index(vault, ["known"])
+        with pytest.raises(SystemExit) as exc:
+            self._add(vault, db, "known, typo")
+        assert exc.value.code == 1
+        assert '"typo"' in capsys.readouterr().err
+        assert not (vault / "notes").exists()
+
+    @pytest.mark.parametrize("rel", ["concepts/sub/deep-idea.md", "Concepts/deep-idea.md"])
+    def test_concept_file_nested_or_capitalized_dir_counts(self, tmp_path, capsys, rel):
+        db = self._index(tmp_path, [])
+        f = tmp_path / rel
+        f.parent.mkdir(parents=True)
+        f.write_text("---\nconcept: deep-idea\n---\n")
+        self._add(tmp_path, db, "Deep Idea")
+        capsys.readouterr()
+        assert _written_frontmatter(tmp_path)["concepts"] == ["deep-idea"]
+
+    def test_readme_in_concepts_dir_is_not_a_concept(self, tmp_path, capsys):
+        db = self._index(tmp_path, [])
+        (tmp_path / "concepts").mkdir()
+        (tmp_path / "concepts" / "README.md").write_text("# about\n")
+        with pytest.raises(SystemExit):
+            self._add(tmp_path, db, "readme")
+        assert '"readme"' in capsys.readouterr().err
+
+    def test_error_points_at_cli_commands(self, tmp_path, capsys):
+        db = self._index(tmp_path, [])
+        with pytest.raises(SystemExit):
+            self._add(tmp_path, db, "typo")
+        err = capsys.readouterr().err
+        assert "schist query" in err and "schist add-concept" in err
+        assert "list_concepts" not in err
+
+
+class TestConnectionWriteErrorIsACleanRefusal:
+    """A write refused with ConnectionWriteError (the note would be indexed with
+    other connections than the writer meant) ends the command with exit 1 and the
+    message on stderr, and nothing is committed or reported as written."""
+
+    MESSAGE = "adding the connection refused: the rule indexes nothing. Nothing was written."
+
+    def _assert_refused(self, exc, capsys, commit):
+        assert exc.value.code == 1
+        captured = capsys.readouterr()
+        assert f"Error: {self.MESSAGE}" in captured.err
+        assert captured.out == ""
+        commit.assert_not_called()
+
+    def test_add(self, tmp_path, capsys):
+        with patch("schist.commands.git_ops.commit", return_value=(True, "")) as commit, \
+             patch("schist.commands.markdown_io.write_note",
+                   side_effect=markdown_io.ConnectionWriteError(self.MESSAGE)), \
+             pytest.raises(SystemExit) as exc:
+            commands.add(_add_args("Note"),
+                         str(tmp_path), str(tmp_path / ".schist" / "schist.db"))
+        self._assert_refused(exc, capsys, commit)
+        assert list(tmp_path.glob("notes/*.md")) == []
+
+    def test_add_concept(self, tmp_path, capsys):
+        with patch("schist.commands.git_ops.commit", return_value=(True, "")) as commit, \
+             patch("schist.commands.markdown_io.write_note",
+                   side_effect=markdown_io.ConnectionWriteError(self.MESSAGE)), \
+             pytest.raises(SystemExit) as exc:
+            commands.add_concept(_add_concept_args(),
+                                 str(tmp_path), str(tmp_path / ".schist" / "schist.db"))
+        self._assert_refused(exc, capsys, commit)
+        assert list(tmp_path.glob("concepts/*.md")) == []
+
+    def test_link(self, tmp_path, capsys):
+        _vault_with_types(tmp_path)
+        with patch("schist.commands.git_ops.commit", return_value=(True, "")) as commit, \
+             patch("schist.commands.markdown_io.append_connection",
+                   side_effect=markdown_io.ConnectionWriteError(self.MESSAGE)), \
+             pytest.raises(SystemExit) as exc:
+            commands.link(_link_args("notes/src.md", "notes/dst.md", "extends"),
+                          str(tmp_path), str(tmp_path / ".schist" / "schist.db"))
+        self._assert_refused(exc, capsys, commit)
+        assert "dst.md" not in (tmp_path / "notes" / "src.md").read_text(encoding="utf-8")

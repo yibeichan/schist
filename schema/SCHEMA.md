@@ -158,6 +158,11 @@ paper integrity queries straightforward. The `verification_sources` column
 stores `verification.verified_against` as a JSON array so multi-source
 verification records remain queryable after ingest.
 
+Ingest reads citation fields from frontmatter. `schist doctor` warns when a
+note under the indexed `papers/` directory supplies a DOI or BibTeX key only
+in a fenced YAML block in its body. The check also lists papers without any
+paper-specific frontmatter fields.
+
 ```sql
 -- Unverified papers
 SELECT d.title, pm.doi

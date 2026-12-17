@@ -1316,6 +1316,44 @@ def test_exact_concept_axis_outranks_earlier_sorting_claimant(
     assert rows == [("ml", "AUTHORITATIVE")]
 
 
+def test_exact_axis_outranks_casefold_axis(tmp_path: Path) -> None:
+    """On a case-sensitive filesystem `concepts/` (exact axis) beats
+    `Concepts/` (casefold axis) even though `Concepts/` sorts first.
+
+    The two directories can only coexist where the filesystem tells them
+    apart, which is the hub's, so the test skips on a case-insensitive one.
+    """
+    from schist.ingest import ingest
+
+    vault = tmp_path / "vault"
+    vault.mkdir()
+    # "Concepts" < "concepts" in ASCII, so the casefold copy is processed first.
+    (vault / "Concepts").mkdir()
+    # exist_ok: on a case-insensitive filesystem this names the directory above.
+    (vault / "concepts").mkdir(exist_ok=True)
+    if len([p for p in vault.iterdir() if p.name.lower() == "concepts"]) < 2:
+        pytest.skip("case-insensitive filesystem: concepts/ and Concepts/ are one directory")
+    (vault / "Concepts" / "ml.md").write_text(
+        "---\nconcept: ml\ntitle: CASEFOLD AXIS\n---\n\nCasefold copy.\n",
+        encoding="utf-8",
+    )
+    (vault / "concepts" / "ml.md").write_text(
+        "---\nconcept: ml\ntitle: AUTHORITATIVE\n---\n\nReal definition.\n",
+        encoding="utf-8",
+    )
+    db = vault / ".schist" / "schist.db"
+    db.parent.mkdir(parents=True, exist_ok=True)
+
+    ingest(str(vault), str(db))
+
+    conn = sqlite3.connect(db)
+    try:
+        rows = conn.execute("SELECT slug, title FROM concepts").fetchall()
+    finally:
+        conn.close()
+    assert rows == [("ml", "AUTHORITATIVE")]
+
+
 def test_casefold_axis_outranks_off_axis_claimant(tmp_path: Path) -> None:
     """`Concepts/` outranks an off-axis claimant that sorted earlier.
 
