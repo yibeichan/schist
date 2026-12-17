@@ -7,6 +7,7 @@
 """schist ingestion — parse markdown vault into SQLite."""
 
 import argparse
+import contextlib
 import json
 import os
 import re
@@ -1028,7 +1029,50 @@ def ingested_head_path(db_path: str) -> Path:
     return Path(db_path).with_name(Path(db_path).name + '.ingested-head')
 
 
+def reindex_lock_path(db_path: str) -> Path:
+    """The lock file that serializes rebuilds of one index (#928)."""
+    return Path(db_path).with_name(Path(db_path).name + '.lock')
+
+
+@contextlib.contextmanager
+def reindex_lock(db_path: str):
+    """Hold an exclusive advisory lock on `<db>.lock` for the whole rebuild.
+
+    The schema script is not one transaction (executescript commits after
+    each statement), so two rebuilds of one file interleave their DROP and
+    CREATE statements and fail with "index ... already exists" or "no such
+    table". A second rebuilder blocks here until the first finishes; the
+    kernel drops the lock when the holder dies, so a killed ingest cannot
+    leave it held. The lock file is separate from the database because the
+    rebuild may delete and recreate the database file.
+
+    Best effort where flock is unavailable (Windows) or refused (some
+    network filesystems, the SCHIST_NO_WAL deployments): the rebuild then
+    runs unserialized, as it did before.
+    """
+    fd = None
+    try:
+        import fcntl
+        fd = os.open(reindex_lock_path(db_path), os.O_RDWR | os.O_CREAT, 0o644)
+        fcntl.flock(fd, fcntl.LOCK_EX)
+    except (ImportError, OSError):
+        if fd is not None:
+            os.close(fd)
+            fd = None
+    try:
+        yield
+    finally:
+        if fd is not None:
+            os.close(fd)  # closing the descriptor releases the lock
+
+
 def ingest(vault_path: str, db_path: str):
+    # One rebuild of this index at a time (#928).
+    with reindex_lock(db_path):
+        _ingest_locked(vault_path, db_path)
+
+
+def _ingest_locked(vault_path: str, db_path: str):
     vault = Path(vault_path).resolve()
     schema_path = Path(__file__).parent / 'schema.sql'
     # Read before the scan: a commit that lands mid-ingest then leaves the

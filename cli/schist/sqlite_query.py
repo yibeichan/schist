@@ -24,54 +24,15 @@ def get_db(vault_path: str, db_path: str | None = None) -> sqlite3.Connection:
         db_path = os.path.join(vault_path, '.schist', 'schist.db')
 
     os.makedirs(os.path.dirname(db_path), exist_ok=True)
-    needs_ingest = not os.path.exists(db_path) or os.path.getsize(db_path) == 0
-
-    # Note on WAL (#310): when an open reader blocks the writer's close-time
-    # checkpoint, the whole index legitimately lives in the -wal sibling and
-    # the main file stays a header-only page. That state passes the size
-    # check above (the journal_mode=WAL transition materializes the 4 KB
-    # header immediately, so the main file is never 0 bytes with a populated
-    # WAL), and the connection below replays the WAL, so the table check sees
-    # the real schema. Pinned by a regression test.
-    if not needs_ingest:
-        conn = sqlite3.connect(db_path)
-        try:
-            table_names = {
-                row[0]
-                for row in conn.execute(
-                    "SELECT name FROM sqlite_master WHERE type='table'"
-                ).fetchall()
-            }
-            if not REQUIRED_TABLES.issubset(table_names):
-                needs_ingest = True
-            else:
-                version = conn.execute('PRAGMA user_version').fetchone()[0]
-                if version == 0:
-                    if not conn.execute(
-                        'SELECT EXISTS(SELECT 1 FROM docs)'
-                    ).fetchone()[0]:
-                        # SIGKILL during ingest commits the schema
-                        # (executescript auto-commits) but rolls back the data
-                        # transaction, leaving valid empty tables that the
-                        # check above accepts. Ingest stamps
-                        # INDEX_SCHEMA_VERSION atomically with the data, so
-                        # version 0 plus an empty docs table means the ingest
-                        # never completed (#244). Pre-marker DBs with rows
-                        # keep version 0 and are left alone — for them the
-                        # required-tables check above is the only gate.
-                        needs_ingest = True
-                elif version != INDEX_SCHEMA_VERSION:
-                    # The DB was completed by a different schema.sql
-                    # generation (#130 D3). The index is disposable, so
-                    # rebuild IS the migration path — no ALTER migrations.
-                    # Skew-free by construction: _run_ingest imports
-                    # schist.ingest in-process, so the version this reader
-                    # expects is the version that ingest will stamp.
-                    needs_ingest = True
-        except sqlite3.DatabaseError:
-            needs_ingest = True
-        finally:
-            conn.close()
+    needs_ingest = _index_needs_ingest(db_path)
+    if needs_ingest:
+        # An unfinished index is also what a running rebuild leaves behind
+        # (#928). Wait for it, then look again: a finished index needs no
+        # second ingest racing the first on the same file.
+        from .ingest import reindex_lock
+        with reindex_lock(db_path):
+            pass
+        needs_ingest = _index_needs_ingest(db_path)
 
     if needs_ingest:
         try:
@@ -124,6 +85,60 @@ def get_db(vault_path: str, db_path: str | None = None) -> sqlite3.Connection:
     conn = sqlite3.connect(db_path)
     conn.row_factory = sqlite3.Row
     return conn
+
+
+def _index_needs_ingest(db_path: str) -> bool:
+    """True when the index file is missing, unfinished or from another schema
+    generation, so it has to be rebuilt."""
+    needs_ingest = not os.path.exists(db_path) or os.path.getsize(db_path) == 0
+
+    # Note on WAL (#310): when an open reader blocks the writer's close-time
+    # checkpoint, the whole index legitimately lives in the -wal sibling and
+    # the main file stays a header-only page. That state passes the size
+    # check above (the journal_mode=WAL transition materializes the 4 KB
+    # header immediately, so the main file is never 0 bytes with a populated
+    # WAL), and the connection below replays the WAL, so the table check sees
+    # the real schema. Pinned by a regression test.
+    if not needs_ingest:
+        conn = sqlite3.connect(db_path)
+        try:
+            table_names = {
+                row[0]
+                for row in conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table'"
+                ).fetchall()
+            }
+            if not REQUIRED_TABLES.issubset(table_names):
+                needs_ingest = True
+            else:
+                version = conn.execute('PRAGMA user_version').fetchone()[0]
+                if version == 0:
+                    if not conn.execute(
+                        'SELECT EXISTS(SELECT 1 FROM docs)'
+                    ).fetchone()[0]:
+                        # SIGKILL during ingest commits the schema
+                        # (executescript auto-commits) but rolls back the data
+                        # transaction, leaving valid empty tables that the
+                        # check above accepts. Ingest stamps
+                        # INDEX_SCHEMA_VERSION atomically with the data, so
+                        # version 0 plus an empty docs table means the ingest
+                        # never completed (#244). Pre-marker DBs with rows
+                        # keep version 0 and are left alone — for them the
+                        # required-tables check above is the only gate.
+                        needs_ingest = True
+                elif version != INDEX_SCHEMA_VERSION:
+                    # The DB was completed by a different schema.sql
+                    # generation (#130 D3). The index is disposable, so
+                    # rebuild IS the migration path — no ALTER migrations.
+                    # Skew-free by construction: _run_ingest imports
+                    # schist.ingest in-process, so the version this reader
+                    # expects is the version that ingest will stamp.
+                    needs_ingest = True
+        except sqlite3.DatabaseError:
+            needs_ingest = True
+        finally:
+            conn.close()
+    return needs_ingest
 
 
 def _locked_fallthrough_db_usable(db_path: str) -> bool:
