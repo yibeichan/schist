@@ -7,7 +7,7 @@ import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
 import { fileURLToPath } from "url";
-import { withVaultLock, VaultLockTimeout, VaultLockFailed, _resetVaultLockWarningForTests } from "../src/vault-lock.js";
+import { withVaultLock, helperWaitedOnLock, VaultLockTimeout, VaultLockFailed, _resetVaultLockWarningForTests } from "../src/vault-lock.js";
 import { localSchistWrapperScript, spawnHolder, tryLock } from "./local-schist-bin.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -114,6 +114,16 @@ test("acquire backstop: a helper that printed nothing is a retryable timeout tha
   expect(err.message).not.toMatch(/held by/);
   expect(ms).toBeLessThan(15000);
 }, 30000);
+
+test("helperWaitedOnLock: busy only when STARTED came at least half the timeout before the backstop (#964)", () => {
+  expect(helperWaitedOnLock(null, 7000, 2000)).toBe(false); // no STARTED
+  expect(helperWaitedOnLock(6500, 7000, 2000)).toBe(false); // waited 500 of 2000
+  expect(helperWaitedOnLock(6001, 7000, 2000)).toBe(false); // just under half
+  expect(helperWaitedOnLock(6000, 7000, 2000)).toBe(true); // exactly half
+  expect(helperWaitedOnLock(0, 7000, 2000)).toBe(true);
+  expect(helperWaitedOnLock(5, 5, 0)).toBe(true); // timeoutMs 0: any STARTED counts
+  expect(helperWaitedOnLock(null, 5, 0)).toBe(false);
+});
 
 test("acquire backstop: STARTED printed just before the backstop is not reported as a busy lock (#964)", async () => {
   // The helper starts late (cold uv cache, slow mount) and prints STARTED a
