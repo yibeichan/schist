@@ -31,6 +31,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from schist.acl import DEFAULT_RATE_LIMITS, RateLimits, VaultACL
+from schist.rejection_log import format_entry, write_entries
 
 logger = logging.getLogger("schist.rate_limit")
 
@@ -191,17 +192,14 @@ def _fail_open(
         "rate limiting DISABLED for this push",
         file=sys.stderr,
     )
-    if log_path is not None:
-        try:
-            log_path.parent.mkdir(parents=True, exist_ok=True)
-            timestamp = datetime.datetime.now(tz=datetime.timezone.utc).isoformat()
-            with open(log_path, "a", encoding="utf-8") as f:
-                f.write(
-                    f"[{timestamp}] RATE_LIMIT_BYPASSED identity={identity} "
-                    f"src={source} err={err!r}\n"
-                )
-        except OSError as log_err:
-            logger.warning("Failed to write RATE_LIMIT_BYPASSED log: %s", log_err)
+    # No log path and no GIT_DIR (not running as the hub's hook): write
+    # nothing rather than a hooks/ directory in the current directory.
+    if log_path is not None or os.environ.get("GIT_DIR"):
+        write_entries(log_path, [format_entry("RATE_LIMIT_BYPASSED", [
+            ("identity", identity),
+            ("src", source),
+            ("err", repr(err)),
+        ])])
     return RateLimitResult(allowed=True, reason="db_unavailable")
 
 
