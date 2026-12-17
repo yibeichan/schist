@@ -2611,6 +2611,22 @@ def test_ingest_reads_connections_from_the_unstripped_body(
 
     ingest(str(vault), str(db))
 
+    if case.get("ingest_with_toml_parser") == "skipped":
+        # An unparsable `+++` block skips the note, as invalid YAML does,
+        # whenever python-frontmatter has its TOML handler. Without the
+        # `toml` package the block is never parsed and the note is indexed.
+        try:
+            import toml  # noqa: F401
+        except ImportError:
+            pass
+        else:
+            conn = sqlite3.connect(db)
+            try:
+                assert conn.execute("SELECT count(*) FROM docs").fetchone() == (0,)
+            finally:
+                conn.close()
+            return
+
     conn = sqlite3.connect(db)
     try:
         rows = conn.execute(

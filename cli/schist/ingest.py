@@ -20,7 +20,8 @@ import yaml
 
 try:
     # python-frontmatter reads `+++` blocks only when the optional `toml`
-    # package is installed; its decode error is what an invalid block raises.
+    # package is installed; an invalid block raises its decode error, which
+    # skips the note like invalid YAML does.
     from toml import TomlDecodeError
 except ImportError:  # pragma: no cover — without toml, `+++` blocks are never parsed.
     class TomlDecodeError(Exception):  # type: ignore[no-redef]
@@ -1198,19 +1199,8 @@ def _ingest_into(conn: sqlite3.Connection, vault: Path, schema_path: Path) -> in
         try:
             raw_text = md_file.read_text(encoding='utf-8')
             patched_text = patch_frontmatter_flow_hashtags(raw_text)
-            try:
-                meta = frontmatter.loads(patched_text).metadata
-            except TomlDecodeError as toml_err:
-                # An invalid `+++` block is not metadata: index the note with
-                # empty metadata and the text after the block as its body,
-                # the outcome when `toml` is not installed (parity fixture
-                # R3-21). A bad YAML block still skips the note.
-                print(
-                    f'  WARN: {rel} — invalid TOML frontmatter, indexing the '
-                    f'body without metadata: {toml_err}',
-                    file=sys.stderr,
-                )
-                meta = {}
+            post = frontmatter.loads(patched_text)
+            meta = post.metadata
             # docs.body and the connections come from one text,
             # connection_body, not python-frontmatter's post.content: its
             # strip() would turn an indented first line (a code block) into
@@ -1457,6 +1447,15 @@ def _ingest_into(conn: sqlite3.Connection, vault: Path, schema_path: Path) -> in
                 raise e
             if isinstance(e, UnicodeDecodeError):
                 print(f'  WARN: skipping {rel} — invalid UTF-8: {e}', file=sys.stderr)
+            elif isinstance(e, TomlDecodeError):
+                # Fail closed, as invalid YAML does: indexing the body with
+                # empty metadata would drop a `scope` the author declared and
+                # file the note under its directory's wider default.
+                print(
+                    f'  WARN: skipping {rel} — the TOML frontmatter could not '
+                    f'be parsed, so the note was not indexed: {e}',
+                    file=sys.stderr,
+                )
             else:
                 print(f'  WARN: skipping {rel} — {type(e).__name__}: {e}', file=sys.stderr)
             skipped_count += 1
