@@ -333,6 +333,19 @@ class TestProposals:
         with pytest.raises(proposals_mod.ProposalError, match='one line'):
             store.propose_note(ro, title='a\nb', body='b', rationale='r')
 
+    @pytest.mark.parametrize('spelling', ['Concepts', 'CONCEPTS', './Concepts', 'Concepts/sub'])
+    def test_note_refuses_a_concept_directory_in_any_case(self, vault, ro, spelling):
+        # The concept axis takes slug-only reference nodes; a vault that
+        # spells its directory `Concepts` must not offer it for dated notes.
+        (vault / 'schist.yaml').write_text(
+            'connection_types: [related, supports]\n'
+            f'directories: [notes, {spelling}]\n', encoding='utf-8')
+        store = proposals_mod.ProposalStore(vault)
+        with pytest.raises(proposals_mod.ProposalError) as exc:
+            store.propose_note(ro, title='T', body='b', rationale='r', directory=spelling)
+        assert 'concepts' not in str(exc.value).split('one of:')[1].lower()
+        assert store.propose_note(ro, title='T', body='b', rationale='r')['status']
+
     def test_link_validation(self, vault, ro):
         store = proposals_mod.ProposalStore(vault)
         with pytest.raises(proposals_mod.ProposalError, match='source'):
@@ -907,6 +920,92 @@ class TestServer:
             code, body = _req(base + f'/api/proposals/{p["id"]}/approve', 'POST', {'X-Schist-Agent': '1'})
         out = json.loads(body)
         assert code == 200 and out['status'] == 'approved' and out['rebuilding'] is False
+
+    @staticmethod
+    def _post_raw(base, path, data, headers=None):
+        """POST raw bytes with the viewer's token and agent header."""
+        h = {'X-Schist-Token': TOKEN, 'X-Schist-Agent': '1', **(headers or {})}
+        req = urllib.request.Request(base + path, data=data, method='POST', headers=h)
+        try:
+            with urllib.request.urlopen(req, timeout=30) as r:
+                return r.status, json.loads(r.read())
+        except urllib.error.HTTPError as e:
+            return e.code, json.loads(e.read())
+
+    @pytest.mark.parametrize('data, ctype', [
+        (b'approve', 'text/plain'),            # curl -d approve (#911)
+        (b'[1]', 'application/json'),
+        (b'null', 'application/json'),
+        (b'{"reason":', 'application/json'),
+        (b'{"reason": 5}', 'application/json'),
+    ])
+    def test_approve_does_not_read_the_body(self, server, ro, data, ctype):
+        """Approve takes no body, so one that is not a JSON object does not
+        stop it (#911); only reject reads the body."""
+        srv, base = server
+        p = srv.store.propose_note(ro, title='Body ignored', body='b', rationale='r')
+        code, out = self._post_raw(base, f'/api/proposals/{p["id"]}/approve', data,
+                                   {'Content-Type': ctype})
+        assert code == 200 and out['status'] == 'approved'
+
+    @pytest.mark.parametrize('data, ctype', [
+        (b'approve', 'text/plain'),
+        (b'[1]', 'application/json'),
+        (b'null', 'application/json'),
+        (b'{"reason":', 'application/json'),
+    ])
+    def test_reject_still_refuses_a_body_that_is_not_a_json_object(self, server, ro, data, ctype):
+        srv, base = server
+        p = srv.store.propose_note(ro, title='Reject body', body='b', rationale='r')
+        code, out = self._post_raw(base, f'/api/proposals/{p["id"]}/reject', data,
+                                   {'Content-Type': ctype})
+        assert code == 400 and out['reason'] == 'body is not a JSON object'
+        assert srv.store.get(p['id'])['status'] == proposals_mod.PENDING
+
+    def test_approve_body_is_never_parsed_as_a_second_request(self, server, ro, monkeypatch):
+        """An approve whose body is a whole second request gets one response
+        and the second proposal stays pending, even on a persistent
+        connection (HTTP/1.1)."""
+        monkeypatch.setattr(serve_mod.Handler, 'protocol_version', 'HTTP/1.1')
+        srv, base = server
+        first = srv.store.propose_note(ro, title='First', body='b', rationale='r')
+        second = srv.store.propose_note(ro, title='Second', body='b', rationale='r')
+        inner = (f'POST /api/proposals/{second["id"]}/approve HTTP/1.1\r\n'
+                 f'Host: {base.split("//")[1]}\r\nX-Schist-Token: {TOKEN}\r\n'
+                 'X-Schist-Agent: 1\r\nContent-Length: 0\r\n\r\n').encode()
+        outer = (f'POST /api/proposals/{first["id"]}/approve HTTP/1.1\r\n'
+                 f'Host: {base.split("//")[1]}\r\nX-Schist-Token: {TOKEN}\r\n'
+                 f'X-Schist-Agent: 1\r\nConnection: keep-alive\r\n'
+                 f'Content-Length: {len(inner)}\r\n\r\n').encode() + inner
+        with socket.create_connection(('127.0.0.1', int(base.rsplit(':', 1)[1])), timeout=10) as s:
+            s.sendall(outer)
+            data = b''
+            try:
+                while chunk := s.recv(65536):
+                    data += chunk
+            except socket.timeout:
+                pass
+        assert data.count(b'HTTP/1.') == 1 and b' 200 ' in data.split(b'\r\n')[0]
+        assert srv.store.get(first['id'])['status'] == proposals_mod.APPROVED
+        assert srv.store.get(second['id'])['status'] == proposals_mod.PENDING
+
+    def test_approve_ignores_an_odd_but_parsable_content_length(self, server, ro):
+        srv, base = server
+        p = srv.store.propose_note(ro, title='Odd length', body='b', rationale='r')
+        code, out = self._post_raw(base, f'/api/proposals/{p["id"]}/approve', b'12345',
+                                   {'Content-Length': '+5'})
+        assert code == 200 and out['status'] == 'approved'
+
+    @pytest.mark.parametrize('action', ['approve', 'reject'])
+    def test_decide_keeps_the_body_size_and_length_checks(self, server, ro, action):
+        srv, base = server
+        p = srv.store.propose_note(ro, title='Size checks', body='b', rationale='r')
+        path = f'/api/proposals/{p["id"]}/{action}'
+        big = b'{"reason":"' + b'a' * serve_mod.MAX_BODY_BYTES + b'"}'
+        assert self._post_raw(base, path, big)[0] == 413
+        assert self._post_raw(base, path, b'', {'Content-Length': 'abc'})[0] == 400
+        assert self._post_raw(base, path, b'', {'Content-Length': '-5'})[0] == 400
+        assert srv.store.get(p['id'])['status'] == proposals_mod.PENDING
 
 
 class TestStudy:

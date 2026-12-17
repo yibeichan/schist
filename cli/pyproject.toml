@@ -24,6 +24,11 @@ classifiers = [
 ]
 dependencies = ["python-frontmatter>=1.1.0", "pyyaml>=6.0.3"]
 
+[project.optional-dependencies]
+# python-frontmatter parses `+++` TOML frontmatter only when `toml` is
+# installed; the tests for a note with invalid TOML frontmatter need it.
+test = ["toml>=0.10.2"]
+
 [project.urls]
 Homepage = "https://github.com/yibeichan/schist"
 Repository = "https://github.com/yibeichan/schist"

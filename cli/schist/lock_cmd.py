@@ -19,6 +19,9 @@ EXIT_EXPIRED = 76
 
 
 def hold(vault_path: str, timeout: float, max_hold: float) -> int:
+    # Before the flock wait, so the caller can tell a helper that is waiting on
+    # a busy lock from one that has not started (an older helper prints none).
+    print("STARTED", flush=True)
     try:
         with git_ops.vault_write_lock(vault_path, timeout=timeout):
             print("LOCKED", flush=True)

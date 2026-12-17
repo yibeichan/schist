@@ -119,3 +119,33 @@ def _isolate_git_config(monkeypatch, tmp_path_factory):
     monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(empty))
     monkeypatch.setenv("GIT_CONFIG_SYSTEM", str(empty))
     monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+
+
+@pytest.fixture
+def run_in_ascii_locale():
+    """Run a snippet in a child interpreter whose locale encoding is ASCII.
+
+    A bare open(), read_text() or write_text() in the child uses the locale
+    codec, so a call that omits encoding="utf-8" fails there on non-ASCII
+    content however the test runner itself is configured. Keep the snippet
+    ASCII: build non-ASCII text with chr().
+    """
+    import subprocess
+    import sys
+
+    def run(code: str, *argv: str) -> subprocess.CompletedProcess:
+        env = {
+            "PATH": os.environ["PATH"],
+            "LC_ALL": "C",
+            "LANG": "C",
+            "PYTHONCOERCECLOCALE": "0",
+            "PYTHONUTF8": "0",
+            "PYTHONPATH": str(Path(__file__).resolve().parents[1]),
+            "PYTHONDONTWRITEBYTECODE": "1",
+        }
+        return subprocess.run(
+            [sys.executable, "-c", code, *argv],
+            env=env, capture_output=True, text=True, encoding="utf-8",
+        )
+
+    return run
