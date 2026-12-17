@@ -16,6 +16,41 @@ def _schema_args(validate: bool = False) -> Namespace:
     return Namespace(validate=validate)
 
 
+class TestSchemaEncoding:
+    """#888: schist.yaml is UTF-8 whatever the locale codec is."""
+
+    def _vault(self, tmp_path):
+        (tmp_path / "schist.yaml").write_bytes(
+            "name: Vault\nparticipants:\n  - François\n  - 神谷\ndirectories:\n  - notes\n".encode("utf-8")
+        )
+        return tmp_path
+
+    def test_schema_prints_a_utf8_schist_yaml_under_an_ascii_locale(
+        self, tmp_path, run_in_ascii_locale
+    ):
+        vault = self._vault(tmp_path)
+        out = run_in_ascii_locale(
+            "import sys; from argparse import Namespace; from schist import commands; "
+            "commands.schema(Namespace(validate=False), sys.argv[1], sys.argv[1] + '/db')",
+            str(vault),
+        )
+        assert out.returncode == 0, out.stderr
+        assert yaml.safe_load(out.stdout)["participants"] == ["François", "神谷"]
+
+    def test_link_vocabulary_loader_reads_a_utf8_schist_yaml_under_an_ascii_locale(
+        self, tmp_path, run_in_ascii_locale
+    ):
+        vault = self._vault(tmp_path)
+        out = run_in_ascii_locale(
+            "import sys; from schist import commands; "
+            "cfg, packaged = commands._resolve_schema_config(sys.argv[1]); "
+            "print(len(cfg['participants']), packaged)",
+            str(vault),
+        )
+        assert out.returncode == 0, out.stderr
+        assert out.stdout.strip() == "2 False"
+
+
 class TestSchemaCommand:
     def test_prints_vault_schema_when_present(self, tmp_path, capsys):
         (tmp_path / "schist.yaml").write_text(
@@ -801,3 +836,24 @@ class TestDirectoriesConfigResolution:
         assert isinstance(cfg, dict) and cfg["statuses"] == ["draft"]
         assert commands._resolve_schema_config(str(tmp_path))[1] is False
         assert commands._resolve_schema_config(str(tmp_path.parent / "nope"))[1] is True
+
+
+class TestSchemaOnAFileThatIsNotUtf8:
+    """A schist.yaml that cannot be decoded is a one-line refusal naming the
+    file, as it is for `schema --validate`."""
+
+    @pytest.mark.parametrize("raw", [
+        "name: François\n".encode("latin-1"),
+        "name: V\n".encode("utf-16"),
+    ], ids=["latin1", "utf16"])
+    def test_schema_refuses_cleanly(self, tmp_path, capsys, raw):
+        from argparse import Namespace
+
+        from schist import commands
+        (tmp_path / "schist.yaml").write_bytes(raw)
+        with pytest.raises(SystemExit) as exc:
+            commands.schema(Namespace(validate=False), str(tmp_path), str(tmp_path / "db"))
+        assert exc.value.code == 1
+        err = capsys.readouterr().err
+        assert "schist.yaml" in err and "not UTF-8" in err
+        assert "Traceback" not in err and len(err.strip().splitlines()) == 1

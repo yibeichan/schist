@@ -71,14 +71,43 @@ def _ingest_read_fields() -> set[str]:
     return {d["field"] for d in _contract() if "ingest" in d["readBy"]}
 
 
+_NESTED_SCOPES = (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef)
+
+
+def _own_scope_nodes(fn: ast.AST) -> tuple[list[ast.AST], list[ast.AST]]:
+    """The nodes of ``fn`` outside any nested function, lambda or class, and
+    those nested scopes themselves (their bodies are not entered)."""
+    own: list[ast.AST] = []
+    nested: list[ast.AST] = []
+    stack = list(ast.iter_child_nodes(fn))
+    while stack:
+        node = stack.pop()
+        if isinstance(node, _NESTED_SCOPES):
+            nested.append(node)
+            continue
+        own.append(node)
+        stack.extend(ast.iter_child_nodes(node))
+    return own, nested
+
+
 def _cli_written_fields(function_name: str) -> set[str]:
+    source = Path(commands_module.__file__).read_text(encoding="utf-8")
+    return _written_fields_in_source(source, function_name)
+
+
+def _written_fields_in_source(source: str, function_name: str) -> set[str]:
     """Return literal keys written to a CLI writer's ``fm`` frontmatter dict.
 
     Fail closed on mutation shapes this scanner does not understand. Otherwise
     a future ``fm.update(...)`` or dynamic subscript could add an on-disk field
     while the conformance test continued to report the old write set.
+
+    Only the writer's own scope is read. A nested function, lambda or class that
+    mentions ``fm`` is refused too: whether the writer calls it, and whether its
+    ``fm`` is the dict that reaches disk, cannot be proved here, and counting its
+    writes as the writer's would put a field in the write set that was never
+    written.
     """
-    source = Path(commands_module.__file__).read_text(encoding="utf-8")
     tree = ast.parse(source)
     add_fn = next(
         node for node in tree.body
@@ -88,7 +117,11 @@ def _cli_written_fields(function_name: str) -> set[str]:
     fields: set[str] = set()
     initializers = 0
     unsupported: list[str] = []
-    for node in ast.walk(add_fn):
+    own_nodes, nested_scopes = _own_scope_nodes(add_fn)
+    for scope in nested_scopes:
+        if any(isinstance(n, ast.Name) and n.id == "fm" for n in ast.walk(scope)):
+            unsupported.append(f"line {scope.lineno}: nested scope references fm")
+    for node in own_nodes:
         if isinstance(node, ast.Assign):
             for target in node.targets:
                 if isinstance(target, ast.Name) and target.id == "fm":
@@ -143,6 +176,36 @@ def _cli_written_fields(function_name: str) -> set[str]:
         + "; ".join(unsupported)
     )
     return fields
+
+
+_SCANNER_WRITER = """
+def writer(title):
+    {nested}
+    fm = {{'title': title}}
+    fm['status'] = 'draft'
+    return fm
+"""
+
+
+def test_scanner_counts_only_the_writers_own_scope() -> None:
+    nested = "def _slug(s):\n        return s.lower()"
+    source = _SCANNER_WRITER.format(nested=nested)
+    assert _written_fields_in_source(source, "writer") == {"title", "status"}
+
+
+@pytest.mark.parametrize("nested", [
+    "def _defaults(fm):\n        fm['scope'] = 'private'",
+    "async def _defaults(fm):\n        fm['scope'] = 'private'",
+    "def _outer():\n        def _defaults(fm):\n            fm['scope'] = 'private'",
+    "_defaults = lambda fm: fm.update(scope='private')",
+    "class _D:\n        def apply(self, fm):\n            fm['scope'] = 'private'",
+], ids=["def", "async-def", "doubly-nested", "lambda", "class"])
+def test_scanner_refuses_a_nested_scope_that_touches_fm(nested: str) -> None:
+    """A nested helper writing ``fm['scope']`` was counted as the writer's own
+    write by an unscoped walk, so the contract test stayed green."""
+    source = _SCANNER_WRITER.format(nested=nested)
+    with pytest.raises(AssertionError, match="nested scope references fm"):
+        _written_fields_in_source(source, "writer")
 
 
 def _docs_enum_fields() -> list[dict]:

@@ -333,6 +333,19 @@ class TestProposals:
         with pytest.raises(proposals_mod.ProposalError, match='one line'):
             store.propose_note(ro, title='a\nb', body='b', rationale='r')
 
+    @pytest.mark.parametrize('spelling', ['Concepts', 'CONCEPTS', './Concepts', 'Concepts/sub'])
+    def test_note_refuses_a_concept_directory_in_any_case(self, vault, ro, spelling):
+        # The concept axis takes slug-only reference nodes; a vault that
+        # spells its directory `Concepts` must not offer it for dated notes.
+        (vault / 'schist.yaml').write_text(
+            'connection_types: [related, supports]\n'
+            f'directories: [notes, {spelling}]\n', encoding='utf-8')
+        store = proposals_mod.ProposalStore(vault)
+        with pytest.raises(proposals_mod.ProposalError) as exc:
+            store.propose_note(ro, title='T', body='b', rationale='r', directory=spelling)
+        assert 'concepts' not in str(exc.value).split('one of:')[1].lower()
+        assert store.propose_note(ro, title='T', body='b', rationale='r')['status']
+
     def test_link_validation(self, vault, ro):
         store = proposals_mod.ProposalStore(vault)
         with pytest.raises(proposals_mod.ProposalError, match='source'):
