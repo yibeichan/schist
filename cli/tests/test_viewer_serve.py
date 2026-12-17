@@ -908,6 +908,58 @@ class TestServer:
         out = json.loads(body)
         assert code == 200 and out['status'] == 'approved' and out['rebuilding'] is False
 
+    @staticmethod
+    def _post_raw(base, path, data, headers=None):
+        """POST raw bytes with the viewer's token and agent header."""
+        h = {'X-Schist-Token': TOKEN, 'X-Schist-Agent': '1', **(headers or {})}
+        req = urllib.request.Request(base + path, data=data, method='POST', headers=h)
+        try:
+            with urllib.request.urlopen(req, timeout=30) as r:
+                return r.status, json.loads(r.read())
+        except urllib.error.HTTPError as e:
+            return e.code, json.loads(e.read())
+
+    @pytest.mark.parametrize('data, ctype', [
+        (b'approve', 'text/plain'),            # curl -d approve (#911)
+        (b'[1]', 'application/json'),
+        (b'null', 'application/json'),
+        (b'{"reason":', 'application/json'),
+        (b'{"reason": 5}', 'application/json'),
+    ])
+    def test_approve_does_not_read_the_body(self, server, ro, data, ctype):
+        """Approve takes no body, so one that is not a JSON object does not
+        stop it (#911); only reject reads the body."""
+        srv, base = server
+        p = srv.store.propose_note(ro, title='Body ignored', body='b', rationale='r')
+        code, out = self._post_raw(base, f'/api/proposals/{p["id"]}/approve', data,
+                                   {'Content-Type': ctype})
+        assert code == 200 and out['status'] == 'approved'
+
+    @pytest.mark.parametrize('data, ctype', [
+        (b'approve', 'text/plain'),
+        (b'[1]', 'application/json'),
+        (b'null', 'application/json'),
+        (b'{"reason":', 'application/json'),
+    ])
+    def test_reject_still_refuses_a_body_that_is_not_a_json_object(self, server, ro, data, ctype):
+        srv, base = server
+        p = srv.store.propose_note(ro, title='Reject body', body='b', rationale='r')
+        code, out = self._post_raw(base, f'/api/proposals/{p["id"]}/reject', data,
+                                   {'Content-Type': ctype})
+        assert code == 400 and out['reason'] == 'body is not a JSON object'
+        assert srv.store.get(p['id'])['status'] == proposals_mod.PENDING
+
+    @pytest.mark.parametrize('action', ['approve', 'reject'])
+    def test_decide_keeps_the_body_size_and_length_checks(self, server, ro, action):
+        srv, base = server
+        p = srv.store.propose_note(ro, title='Size checks', body='b', rationale='r')
+        path = f'/api/proposals/{p["id"]}/{action}'
+        big = b'{"reason":"' + b'a' * serve_mod.MAX_BODY_BYTES + b'"}'
+        assert self._post_raw(base, path, big)[0] == 413
+        assert self._post_raw(base, path, b'', {'Content-Length': 'abc'})[0] == 400
+        assert self._post_raw(base, path, b'', {'Content-Length': '-5'})[0] == 400
+        assert srv.store.get(p['id'])['status'] == proposals_mod.PENDING
+
 
 class TestStudy:
     """GET /api/study/cards and POST /api/study/grade, end to end."""
