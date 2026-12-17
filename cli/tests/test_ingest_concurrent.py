@@ -302,3 +302,17 @@ def test_rebuild_index_holds_the_lock_for_the_whole_rebuild(tmp_path: Path) -> N
         _rebuild_index(str(vault), str(db))
     assert seen == [True, True]
     _assert_complete(db, 12)
+
+
+def test_reindex_lock_state_is_shared_across_symlinked_spellings(tmp_path: Path) -> None:
+    """A symlinked path must not take the flock through a second state, which
+    would block against this process's own hold."""
+    from schist.ingest import reindex_lock
+
+    real = tmp_path / "real"
+    real.mkdir()
+    link = tmp_path / "link"
+    link.symlink_to(real)
+    with reindex_lock(str(real / "x.db")):
+        with reindex_lock(str(link / "x.db"), timeout=1):
+            pass

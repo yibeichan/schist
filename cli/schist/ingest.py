@@ -1117,7 +1117,7 @@ def reindex_lock(db_path: str, timeout: 'float | None' = None):
     filesystems) the rebuild runs unserialized, with a one-time warning.
     """
     import time
-    key = os.path.abspath(db_path)
+    key = os.path.realpath(db_path)  # two spellings of one file share a state
     with _lock_states_guard:
         state = _lock_states.setdefault(key, _LockState())
     start = time.monotonic()
