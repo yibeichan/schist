@@ -351,6 +351,60 @@ def test_setup_sparse_checkout_calls_all_carry_timeouts():
     assert by_op["checkout"] == 120
 
 
+class TestSetupSparseCheckoutGlobal:
+    """#786 — `global` is a logical scope, not a directory: the cone must be
+    the content directories, or a `--scope global` spoke checks out nothing."""
+
+    @staticmethod
+    def _run_recording(committed_yaml):
+        calls = []
+
+        def run(argv, **kwargs):
+            calls.append(list(argv))
+            if argv[:2] == ["git", "show"]:
+                if committed_yaml is None:
+                    return subprocess.CompletedProcess(argv, 128, stdout=b"", stderr=b"missing")
+                return subprocess.CompletedProcess(argv, 0, stdout=committed_yaml, stderr=b"")
+            return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+
+        return calls, run
+
+    @staticmethod
+    def _cone(calls):
+        sets = [c for c in calls if c[:3] == ["git", "sparse-checkout", "set"]]
+        assert len(sets) == 1, calls
+        return sets[0][3:]
+
+    def test_cone_is_the_packaged_directories_not_the_word_global(self):
+        calls, run = self._run_recording(None)
+        with patch("schist.git_ops.subprocess.run", side_effect=run):
+            ok, _ = git_ops.setup_sparse_checkout("/tmp/vault", "global")
+
+        assert ok is True
+        cone = self._cone(calls)
+        assert "global" not in cone
+        assert cone == git_ops._global_scope_dirs()
+        assert len(cone) > 1
+
+    def test_cone_is_the_committed_schist_yaml_directories(self):
+        """The clone has no checkout yet, so HEAD's schist.yaml decides (#734)."""
+        calls, run = self._run_recording(b"directories:\n  - lab\n  - notes/\n")
+        with patch("schist.git_ops.subprocess.run", side_effect=run):
+            ok, _ = git_ops.setup_sparse_checkout("/tmp/vault", "global")
+
+        assert ok is True
+        assert self._cone(calls) == ["lab", "notes"]
+        assert ["git", "show", "HEAD:schist.yaml"] in calls
+
+    def test_a_named_scope_stays_a_single_directory(self):
+        calls, run = self._run_recording(None)
+        with patch("schist.git_ops.subprocess.run", side_effect=run):
+            git_ops.setup_sparse_checkout("/tmp/vault", "research")
+
+        assert self._cone(calls) == ["research"]
+        assert not any(c[:2] == ["git", "show"] for c in calls)
+
+
 def test_setup_sparse_checkout_returns_false_on_timeout():
     """A stalled first call surfaces as (False, message), never an exception."""
     with patch("schist.git_ops.subprocess.run",
