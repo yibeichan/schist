@@ -1892,7 +1892,7 @@ def _build_standalone_in_staging(
     for d in ("notes", "concepts", "papers"):
         sub = staging / d
         sub.mkdir()
-        (sub / ".gitkeep").write_text("")
+        (sub / ".gitkeep").write_text("", encoding="utf-8")
 
     # Runtime SQLite state lives under .schist/ and must never be committed.
     (staging / ".gitignore").write_text(".schist/\n", encoding="utf-8")
