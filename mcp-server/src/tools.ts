@@ -3449,9 +3449,11 @@ export function tomlLineMayClaimConcept(line: string): boolean {
  * The `concept:` key of a regular file inside the vault, from its first
  * CLAIMANT_HEAD_BYTES bytes. Throws when the file cannot be read as a regular
  * file, or when it is longer than the head and the head does not hold a whole
- * frontmatter block.
+ * frontmatter block. A `concept:` that is not a string falls back to the stem
+ * of `stemPath` (ingest uses the stem of the indexed path, which for a symlink
+ * is the link's, not the target's).
  */
-async function readConceptKey(vaultRoot: string, rel: string): Promise<string | null> {
+async function readConceptKey(vaultRoot: string, rel: string, stemPath: string = rel): Promise<string | null> {
   if (!(await resolvesInsideVault(vaultRoot, rel))) throw new Error("outside the vault");
   const handle = await fs.open(
     path.join(vaultRoot, rel),
@@ -3495,7 +3497,7 @@ async function readConceptKey(vaultRoot: string, rel: string): Promise<string | 
     else throw new Error("unrecognized frontmatter");
     if (!metadata || typeof metadata !== "object" || !("concept" in metadata)) return null;
     return typeof metadata.concept === "string" ? normalizeConceptSlug(metadata.concept)
-      : normalizeConceptSlug(path.posix.basename(rel, ".md"));
+      : normalizeConceptSlug(path.posix.basename(stemPath, ".md"));
   } finally {
     await handle.close();
   }
@@ -3579,19 +3581,25 @@ async function soleConceptClaimant(vaultRoot: string, id: string, slug: string, 
         realRoot ??= await fs.realpath(vaultRoot);
         const target = await fs.realpath(path.join(vaultRoot, rel));
         const inside = path.relative(realRoot, target);
-        if (inside === "" || inside.startsWith("..") || path.isAbsolute(inside)) continue;
+        // `..arch` is a directory name, not a step out of the vault.
+        if (inside === "" || inside === ".." || inside.startsWith(".." + path.sep) || path.isAbsolute(inside)) continue;
         const parts = inside.split(path.sep);
         if (parts.includes(".git") || parts.includes(".schist")) continue;
         keyPath = parts.join("/");
         // A link to the note being deleted only aliases it.
         if (keyPath === id) continue;
-      } catch {
-        continue;
+        // ingest cannot read a directory and skips it.
+        if ((await fs.stat(path.join(realRoot, keyPath))).isDirectory()) continue;
+      } catch (e) {
+        // Only what ingest skips (dangling, loop, a file in the path): anything
+        // else (EACCES, EIO, ESTALE, EMFILE) keeps the conservative answer.
+        if (["ENOENT", "ELOOP", "ENOTDIR"].includes((e as NodeJS.ErrnoException).code ?? "")) continue;
+        return false;
       }
     }
     let declared: string | null;
     try {
-      declared = await readConceptKey(vaultRoot, keyPath);
+      declared = await readConceptKey(vaultRoot, keyPath, rel);
     } catch {
       return false;
     }

@@ -5579,6 +5579,58 @@ describe("delete_note", () => {
       expect((await cascadeX(vault, config)).repaired).toEqual([linkerId]);
     }, 30000);
 
+    it("a link into an in-vault directory whose name starts with two dots is inside the vault", async () => {
+      const { vault, config, linkerId, linkerText } = await claimantVault(async (v) => {
+        await fs.mkdir(path.join(v, "..arch"), { recursive: true });
+        await fs.writeFile(path.join(v, "..arch", "real.md"), "---\ntitle: R\nconcept: x\n---\nb\n");
+        await fs.symlink("../..arch/real.md", path.join(v, "notes", "a.md"));
+      });
+      expect((await cascadeX(vault, config)).repaired).toEqual([]);
+      expect(await fs.readFile(path.join(vault, linkerId), "utf-8")).toBe(linkerText);
+    }, 30000);
+
+    it.each([["42"], ["null"], ["[a, b]"]])(
+      "a link whose target has a non-string concept key (%s) claims the link's own stem",
+      async (value) => {
+        const { vault, config, linkerId, linkerText } = await claimantVault(async (v) => {
+          await fs.mkdir(path.join(v, "arch"), { recursive: true });
+          await fs.writeFile(path.join(v, "arch", "foo.md"), `---\ntitle: F\nconcept: ${value}\n---\nb\n`);
+          await fs.symlink("../arch/foo.md", path.join(v, "notes", "x.md"));
+        });
+        expect((await cascadeX(vault, config)).repaired).toEqual([]);
+        expect(await fs.readFile(path.join(vault, linkerId), "utf-8")).toBe(linkerText);
+      },
+      30000,
+    );
+
+    it("a link to a directory claims nothing", async () => {
+      const { vault, config, linkerId } = await claimantVault(async (v) => {
+        await fs.mkdir(path.join(v, "arch"), { recursive: true });
+        await fs.symlink("../arch", path.join(v, "notes", "dir.md"));
+      });
+      expect((await cascadeX(vault, config)).repaired).toEqual([linkerId]);
+    }, 30000);
+
+    // Only a link ingest skips (dangling, loop, ENOTDIR) may be ignored; a path
+    // that cannot be inspected keeps the conservative answer.
+    const itNotRoot = process.getuid?.() === 0 ? it.skip : it;
+    itNotRoot("a link whose path cannot be inspected (EACCES) still blocks stripping", async () => {
+      let locked = "";
+      try {
+        const { vault, config, linkerId, linkerText } = await claimantVault(async (v) => {
+          locked = path.join(v, "locked");
+          await fs.mkdir(locked, { recursive: true });
+          await fs.writeFile(path.join(locked, "real.md"), "---\ntitle: R\n---\nb\n");
+          await fs.symlink("../locked/real.md", path.join(v, "notes", "a.md"));
+        });
+        await fs.chmod(locked, 0o000);
+        expect((await cascadeX(vault, config)).repaired).toEqual([]);
+        expect(await fs.readFile(path.join(vault, linkerId), "utf-8")).toBe(linkerText);
+      } finally {
+        if (locked) await fs.chmod(locked, 0o755);
+      }
+    }, 30000);
+
     it("a symlink to another file inside the vault claims by that file's concept key", async () => {
       // archive/ is outside the configured directories, so only the link
       // (notes/alias.md, which ingest indexes with the target's content) can
