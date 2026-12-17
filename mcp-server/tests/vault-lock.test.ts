@@ -37,6 +37,19 @@ afterAll(() => {
   fs.rmSync(tmp, { recursive: true, force: true });
 });
 
+// A process that was killed but not yet reaped still answers kill(pid, 0). In
+// a container whose PID 1 does not reap orphans, a group-killed background
+// child stays a zombie for good, so liveness reads the state from /proc (#741).
+// /proc is Linux-specific: elsewhere the read fails and this reports "running".
+function isRunning(pid: number): boolean {
+  // Only ESRCH means no such process; EPERM means it exists.
+  try { process.kill(pid, 0); } catch (e) { if ((e as NodeJS.ErrnoException).code === "ESRCH") return false; }
+  try {
+    const stat = fs.readFileSync(`/proc/${pid}/stat`, "utf-8");
+    return stat.slice(stat.lastIndexOf(")") + 2, stat.lastIndexOf(")") + 3) !== "Z";
+  } catch { return true; }
+}
+
 const probe = () => tryLock(wrapper, vault, 0.2);
 
 test("holds the flock for the span of fn and releases after", async () => {
@@ -66,17 +79,65 @@ test("timeout names the holder", async () => {
   }
 }, 30000);
 
-test("acquire backstop: a helper that never prints or exits is killed and rejected", async () => {
-  const wedged = writeScript("wedged", "#!/bin/sh\nexec sleep 60\n");
+// The backstop (#742) fires when the helper neither takes the lock nor exits.
+// What it reports depends on what the helper said, not on how long it took.
+async function backstop(script: string): Promise<{ err: any; ms: number }> {
   const prev = process.env.SCHIST_LOCK_BIN;
-  process.env.SCHIST_LOCK_BIN = wedged;
+  process.env.SCHIST_LOCK_BIN = script;
   try {
     const t0 = Date.now();
     const err = await withVaultLock(vault, 100, async () => {}).catch((e) => e);
-    expect(err).toBeInstanceOf(VaultLockTimeout);
-    expect(err.holder).toBe("unknown");
-    expect(Date.now() - t0).toBeLessThan(15000);
+    return { err, ms: Date.now() - t0 };
   } finally { process.env.SCHIST_LOCK_BIN = prev; }
+}
+
+test("acquire backstop: a helper that printed STARTED is waiting on a busy lock, holder unknown", async () => {
+  const waiting = writeScript("waiting", "#!/bin/sh\necho STARTED\nexec sleep 60\n");
+  const { err, ms } = await backstop(waiting);
+  expect(err).toBeInstanceOf(VaultLockTimeout);
+  expect(err.holder).toBe("unknown");
+  expect(err.reported).toBe(true);
+  expect(err.message).toBe("vault write lock busy (held by unknown)");
+  expect(ms).toBeLessThan(15000);
+}, 30000);
+
+test("acquire backstop: a helper that printed nothing is a retryable timeout that names no holder", async () => {
+  // A slow start, or an older CLI whose helper never prints STARTED: the
+  // cause is not known, so it must not read as a held lock or a dead helper.
+  const wedged = writeScript("wedged", "#!/bin/sh\nexec sleep 60\n");
+  const { err, ms } = await backstop(wedged);
+  expect(err).toBeInstanceOf(VaultLockTimeout);
+  expect(err).not.toBeInstanceOf(VaultLockFailed);
+  expect(err.reported).toBe(false);
+  expect(err.message).toMatch(/did not report in time/);
+  expect(err.message).toMatch(/may be busy, or the helper slow to start/);
+  expect(err.message).not.toMatch(/held by/);
+  expect(ms).toBeLessThan(15000);
+}, 30000);
+
+test("acquire backstop: an old-style helper that prints only LOCKED still takes the lock", async () => {
+  const old = writeScript("old-style", "#!/bin/sh\necho LOCKED\nexec cat >/dev/null\n");
+  const prev = process.env.SCHIST_LOCK_BIN;
+  process.env.SCHIST_LOCK_BIN = old;
+  try {
+    await withVaultLock(vault, 1000, async (h) => { expect(h.crossProcess).toBe(true); });
+  } finally { process.env.SCHIST_LOCK_BIN = prev; }
+}, 30000);
+
+test("acquire: STARTED and LOCKED arriving in one chunk still take the lock", async () => {
+  const both = writeScript("both", "#!/bin/sh\nprintf 'STARTED\\nLOCKED\\n'\nexec cat >/dev/null\n");
+  const prev = process.env.SCHIST_LOCK_BIN;
+  process.env.SCHIST_LOCK_BIN = both;
+  try {
+    await withVaultLock(vault, 1000, async (h) => { expect(h.crossProcess).toBe(true); });
+  } finally { process.env.SCHIST_LOCK_BIN = prev; }
+}, 30000);
+
+test("a helper that printed STARTED and then exited without the lock is a failed helper", async () => {
+  const dies = writeScript("dies", "#!/bin/sh\necho STARTED\necho 'OSError: [Errno 37] No locks available' >&2\nexit 1\n");
+  const { err } = await backstop(dies);
+  expect(err).toBeInstanceOf(VaultLockFailed);
+  expect(err.message).toContain("No locks available");
 }, 30000);
 
 test("lost lock: assertStillHeld throws after the helper dies", async () => {
@@ -194,6 +255,6 @@ test("the acquire backstop kills a wrapper's whole process group", async () => {
     expect(e).toBeInstanceOf(VaultLockTimeout);
     const pid = Number(fs.readFileSync(pidFile, "utf-8").trim());
     await new Promise((r) => setTimeout(r, 300));
-    expect(() => process.kill(pid, 0)).toThrow();
+    expect(isRunning(pid)).toBe(false);
   } finally { process.env.SCHIST_LOCK_BIN = prev; }
 }, 30000);

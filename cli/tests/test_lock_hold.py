@@ -9,9 +9,25 @@ def _helper(vault, *extra, stdin=subprocess.PIPE):
     return subprocess.Popen([sys.executable, "-m", "schist", "--vault", vault, "lock", "hold", *extra],
                             stdin=stdin, stdout=subprocess.PIPE, text=True)
 
+def _next(p):
+    """The helper's next status line, past the STARTED line it prints first."""
+    line = p.stdout.readline().strip()
+    return p.stdout.readline().strip() if line == "STARTED" else line
+
+def test_started_is_the_first_line_and_precedes_the_flock_wait(tmp_path):
+    a = _helper(str(tmp_path)); assert _next(a) == "LOCKED"
+    b = _helper(str(tmp_path), "--timeout", "0.5")
+    try:
+        # STARTED arrives while the lock is still held by `a`: before the wait.
+        assert b.stdout.readline().strip() == "STARTED"
+        assert b.stdout.readline().strip().startswith("TIMEOUT holder=")
+        assert b.wait(5) == 75
+    finally:
+        a.stdin.close(); a.wait(5)
+
 def test_locked_then_release_on_eof(tmp_path):
     p = _helper(str(tmp_path))
-    assert p.stdout.readline().strip() == "LOCKED"
+    assert _next(p) == "LOCKED"
     try:
         with git_ops.vault_write_lock(str(tmp_path), timeout=0.3):
             raise AssertionError("lock should be held by helper")
@@ -24,21 +40,21 @@ def test_locked_then_release_on_eof(tmp_path):
 
 def test_devnull_stdin_releases_immediately(tmp_path):
     p = _helper(str(tmp_path), stdin=subprocess.DEVNULL)
-    assert p.stdout.readline().strip() == "LOCKED"
+    assert _next(p) == "LOCKED"
     assert p.wait(5) == 0
 
 def test_timeout_exit_75_names_holder(tmp_path):
-    a = _helper(str(tmp_path)); assert a.stdout.readline().strip() == "LOCKED"
+    a = _helper(str(tmp_path)); assert _next(a) == "LOCKED"
     b = _helper(str(tmp_path), "--timeout", "0.5")
-    out = b.stdout.readline().strip()
+    out = _next(b)
     assert b.wait(5) == 75
     assert out.startswith("TIMEOUT holder=") and out.endswith(f":{a.pid}")
     a.stdin.close(); a.wait(5)
 
 def test_max_hold_exit_76(tmp_path):
     p = _helper(str(tmp_path), "--max-hold", "0.5")
-    assert p.stdout.readline().strip() == "LOCKED"
-    assert p.stdout.readline().strip() == "EXPIRED"
+    assert _next(p) == "LOCKED"
+    assert _next(p) == "EXPIRED"
     assert p.wait(5) == 76
     with git_ops.vault_write_lock(str(tmp_path), timeout=1):
         pass
@@ -81,7 +97,7 @@ def test_lock_usage_errors_still_come_from_the_full_parser(tmp_path):
     helped = run("lock", "hold", "--help")
     assert helped.returncode == 0 and "--max-hold" in helped.stdout
     eq = run("lock", "hold", "--timeout=1", "--max-hold=5")
-    assert eq.returncode == 0 and eq.stdout.strip() == "LOCKED"
+    assert eq.returncode == 0 and eq.stdout.split() == ["STARTED", "LOCKED"]
 
 
 def test_lock_hold_without_a_vault_reports_it(tmp_path):

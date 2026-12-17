@@ -54,6 +54,9 @@
     "preset": "ts-jest/presets/default-esm",
     "testEnvironment": "node",
     "globalSetup": "<rootDir>/tests/global-setup.cjs",
+    "setupFiles": [
+      "<rootDir>/tests/setup-ingest-stub.cjs"
+    ],
     "extensionsToTreatAsEsm": [
       ".ts"
     ],
