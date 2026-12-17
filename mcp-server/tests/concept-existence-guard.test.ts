@@ -175,6 +175,65 @@ describe("create_note refuses unknown concept slugs (#940)", () => {
   }, 30000);
 });
 
+// #975: the filesystem fallback covers the window between create_concept writing a
+// concept file and the next ingest. The cases above use an empty index; these use an
+// index that is populated but does not hold the new slug, which is the real window.
+describe("a concept file the index does not hold yet is accepted (#975)", () => {
+  it("create_note accepts an uncommitted concept file next to a populated index", async () => {
+    const { vault, config } = await makeVault();
+    await seedIndex(vault, ["machine-learning"]);
+    await fs.mkdir(path.join(vault, "concepts"), { recursive: true });
+    await fs.writeFile(path.join(vault, "concepts", "neural-net.md"), "---\ntitle: Neural Net\n---\nb\n");
+    const res = await create_note(
+      vault, { owner: TEST_AGENT, title: "T", body: "b", concepts: ["neural-net"] }, config,
+    ) as Res;
+    expect(res.error).toBeUndefined();
+    const written = parseNote(await fs.readFile(path.join(vault, res.id!), "utf-8"));
+    expect(written.metadata.concepts).toEqual(["neural-net"]);
+  }, 30000);
+
+  it("matches the file by its normalized stem", async () => {
+    const { vault, config } = await makeVault();
+    await seedIndex(vault, ["machine-learning"]);
+    await fs.mkdir(path.join(vault, "concepts"), { recursive: true });
+    await fs.writeFile(path.join(vault, "concepts", "Neural Net.md"), "---\ntitle: Neural Net\n---\nb\n");
+    const res = await create_note(
+      vault, { owner: TEST_AGENT, title: "T", body: "b", concepts: ["neural-net"] }, config,
+    ) as Res;
+    expect(res.error).toBeUndefined();
+  }, 30000);
+
+  it("still refuses a slug that has neither an index row nor a concept file", async () => {
+    const { vault, config } = await makeVault();
+    await seedIndex(vault, ["machine-learning"]);
+    await fs.mkdir(path.join(vault, "concepts"), { recursive: true });
+    await fs.writeFile(path.join(vault, "concepts", "neural-net.md"), "---\ntitle: Neural Net\n---\nb\n");
+    const res = await create_note(
+      vault, { owner: TEST_AGENT, title: "T", body: "b", concepts: ["neural-net", "other-thing"] }, config,
+    ) as Res;
+    expect(res.error).toBe("VALIDATION_ERROR");
+    expect(res.message).toContain('"other-thing"');
+    expect(res.message).not.toContain('"neural-net"');
+  }, 30000);
+
+  it("update_note accepts a patched slug that only a concept file holds", async () => {
+    const { vault, config } = await makeVault();
+    await fs.mkdir(path.join(vault, "notes"), { recursive: true });
+    const id = "notes/plain.md";
+    await fs.writeFile(path.join(vault, id), "---\ntitle: Plain\ndate: 2026-01-01\nstatus: draft\n---\nbody\n");
+    await execFile("git", ["add", id], { cwd: vault });
+    await execFile("git", ["commit", "-m", "plain"], { cwd: vault });
+    await seedIndex(vault, ["machine-learning"]);
+    await fs.mkdir(path.join(vault, "concepts"), { recursive: true });
+    await fs.writeFile(path.join(vault, "concepts", "neural-net.md"), "---\ntitle: Neural Net\n---\nb\n");
+    const res = await update_note(
+      vault, { owner: TEST_AGENT, id, frontmatter_patch: { concepts: ["neural-net"] } }, config,
+    ) as Res;
+    expect(res.error).toBeUndefined();
+    expect(parseNote(await fs.readFile(path.join(vault, id), "utf-8")).metadata.concepts).toEqual(["neural-net"]);
+  }, 30000);
+});
+
 describe("update_note refuses unknown concept slugs in frontmatter_patch (#940)", () => {
   let vault: string;
   let config: Config;
