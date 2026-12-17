@@ -5,6 +5,7 @@
 """schist CLI commands."""
 
 import bisect
+import errno
 import json
 import os
 import re
@@ -288,10 +289,21 @@ def _unknown_concept_slugs(vault_path: str, db_path: str, slugs: list) -> list:
     candidates = list(dict.fromkeys(slugs))
     if not candidates:
         return []
-    if not os.path.lexists(db_path):
+    try:
+        os.lstat(db_path)
+    except FileNotFoundError:
+        return []
+    except OSError as e:
+        print(
+            f'[schist] concept existence check skipped, the index could not be read: '
+            f'{errno.errorcode.get(e.errno, "error")} on the index path',
+            file=sys.stderr,
+        )
         return []
     try:
-        conn = sqlite3.connect(f'file:{db_path}?mode=ro', uri=True, timeout=5)
+        # as_uri() percent-encodes `#`, `?` and `%` in the path.
+        uri = Path(db_path).resolve().as_uri() + '?mode=ro'
+        conn = sqlite3.connect(uri, uri=True, timeout=5)
         try:
             known = {
                 slug for slug in candidates
@@ -310,14 +322,17 @@ def _unknown_concept_slugs(vault_path: str, db_path: str, slugs: list) -> list:
     if not unknown:
         return []
     try:
+        # As MCP conceptFiles: a top-level `concepts` directory in any case,
+        # whether or not schist.yaml lists it, minus README.md.
         stems = set()
-        for d in _directories(vault_path):
-            if d.casefold() != 'concepts':
+        for entry in os.scandir(vault_path):
+            if entry.name.casefold() != 'concepts' or not entry.is_dir():
                 continue
-            for f in Path(vault_path, d).rglob('*.md'):
-                stems.add(_normalize_concept_slug(f.stem))
+            for f in Path(entry.path).rglob('*.md'):
+                if f.name.casefold() != 'readme.md':
+                    stems.add(_normalize_concept_slug(f.stem))
         unknown = [slug for slug in unknown if slug not in stems]
-    except (OSError, SchemaConfigError):
+    except OSError:
         # A tree that cannot be listed leaves the index's answer as it is.
         pass
     return unknown
@@ -430,7 +445,7 @@ def add(args, vault_path: str, db_path: str):
             print(
                 'Error: unknown concept slugs: '
                 + ', '.join(json.dumps(slug) for slug in unknown)
-                + '. Find an existing slug with list_concepts, '
+                + '. Find an existing slug with `schist query "select slug from concepts"`, '
                 'or create the concept with `schist add-concept` first.',
                 file=sys.stderr,
             )
