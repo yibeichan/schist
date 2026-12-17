@@ -19,6 +19,14 @@ import frontmatter
 import yaml
 
 try:
+    # python-frontmatter reads `+++` blocks only when the optional `toml`
+    # package is installed; its decode error is what an invalid block raises.
+    from toml import TomlDecodeError
+except ImportError:  # pragma: no cover — without toml, `+++` blocks are never parsed.
+    class TomlDecodeError(Exception):  # type: ignore[no-redef]
+        pass
+
+try:
     from .env_utils import env_flag
 except ImportError:  # pragma: no cover — bare-script mode, same as below.
     try:
@@ -1190,8 +1198,19 @@ def _ingest_into(conn: sqlite3.Connection, vault: Path, schema_path: Path) -> in
         try:
             raw_text = md_file.read_text(encoding='utf-8')
             patched_text = patch_frontmatter_flow_hashtags(raw_text)
-            post = frontmatter.loads(patched_text)
-            meta = post.metadata
+            try:
+                meta = frontmatter.loads(patched_text).metadata
+            except TomlDecodeError as toml_err:
+                # An invalid `+++` block is not metadata: index the note with
+                # empty metadata and the text after the block as its body,
+                # the outcome when `toml` is not installed (parity fixture
+                # R3-21). A bad YAML block still skips the note.
+                print(
+                    f'  WARN: {rel} — invalid TOML frontmatter, indexing the '
+                    f'body without metadata: {toml_err}',
+                    file=sys.stderr,
+                )
+                meta = {}
             # docs.body and the connections come from one text,
             # connection_body, not python-frontmatter's post.content: its
             # strip() would turn an indented first line (a code block) into
