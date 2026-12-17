@@ -521,7 +521,12 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         # is not read, so a client that sends text or nothing still approves.
         # Reject reads an optional JSON object {reason, save_standard}.
         if action == 'approve':
-            body = {} if self._content_length() is not None else None
+            n = self._content_length()
+            if n:
+                # The body stays unread; closing keeps it from being parsed as
+                # the next request on a persistent connection.
+                self.close_connection = True
+            body = {} if n is not None else None
         else:
             body = self._body()
         if body is None:
