@@ -374,7 +374,8 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
-    def _body(self) -> dict | None:
+    def _content_length(self) -> int | None:
+        """The declared body size, or None after answering 400 or 413."""
         try:
             n = int(self.headers.get('Content-Length') or 0)
         except ValueError:
@@ -384,6 +385,12 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             return None
         if n > MAX_BODY_BYTES:
             self._json(413, {'ok': False, 'reason': 'request too large'})
+            return None
+        return n
+
+    def _body(self) -> dict | None:
+        n = self._content_length()
+        if n is None:
             return None
         try:
             body = json.loads(self.rfile.read(n) or b'{}')
@@ -510,7 +517,18 @@ class Handler(http.server.SimpleHTTPRequestHandler):
 
     def _decide(self, pid: str, action: str):
         srv = self.server
-        body = self._body()
+        # Approve takes no body: its size is still checked, but what it holds
+        # is not read, so a client that sends text or nothing still approves.
+        # Reject reads an optional JSON object {reason, save_standard}.
+        if action == 'approve':
+            n = self._content_length()
+            if n:
+                # The body stays unread; closing keeps it from being parsed as
+                # the next request on a persistent connection.
+                self.close_connection = True
+            body = {} if n is not None else None
+        else:
+            body = self._body()
         if body is None:
             return
         try:

@@ -2605,7 +2605,7 @@ class TestRefRejectionLog:
         pattern = (r"^\[\d{4}-\d\d-\d\dT[\d:.]+\+00:00\] REF_REJECTED identity=cluster-mario "
                    r"src=203\.0\.113\.9 reason=(.*)$")
         reasons = [re.match(pattern, line).group(1) for line in lines]
-        assert reasons == ["refs/tags/v1: a tag", "refs/heads/old: deleted"]
+        assert reasons == ['"refs/tags/v1: a tag"', '"refs/heads/old: deleted"']
 
     def test_appends_and_creates_parent_dirs(self, tmp_path):
         from schist.pre_receive import log_ref_rejection
@@ -2689,15 +2689,17 @@ class TestRateLimitRejectionLog:
     def test_default_path_follows_the_shared_helper(self, tmp_path, monkeypatch):
         """All the rejection logs resolve their default through one helper."""
         import schist.pre_receive as pr
+        from schist import rejection_log
         target = tmp_path / "elsewhere.log"
-        monkeypatch.setattr(pr, "_rejection_log_path", lambda log_path: target)
+        monkeypatch.setattr(rejection_log, "rejection_log_path", lambda log_path: target)
         pr.log_rate_limit_rejection("admin", self._result())
         assert "RATE_LIMIT_REJECTED" in target.read_text(encoding="utf-8")
 
     def test_pinning_log_default_path_follows_the_shared_helper(self, tmp_path, monkeypatch):
         import schist.pre_receive as pr
+        from schist import rejection_log
         target = tmp_path / "elsewhere.log"
-        monkeypatch.setattr(pr, "_rejection_log_path", lambda log_path: target)
+        monkeypatch.setattr(rejection_log, "rejection_log_path", lambda log_path: target)
         pr.log_pinning_rejection("mallory")
         assert "PINNING_REJECTED identity=mallory" in target.read_text(encoding="utf-8")
 

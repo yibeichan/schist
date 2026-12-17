@@ -21,6 +21,15 @@ import frontmatter
 import yaml
 
 try:
+    # python-frontmatter reads `+++` blocks only when the optional `toml`
+    # package is installed; an invalid block raises its decode error, which
+    # skips the note like invalid YAML does.
+    from toml import TomlDecodeError
+except ImportError:  # pragma: no cover — without toml, `+++` blocks are never parsed.
+    class TomlDecodeError(Exception):  # type: ignore[no-redef]
+        pass
+
+try:
     from .env_utils import env_flag
 except ImportError:  # pragma: no cover — bare-script mode, same as below.
     try:
@@ -1556,6 +1565,15 @@ def _ingest_into(conn: sqlite3.Connection, vault: Path, schema_path: Path) -> in
                 raise e
             if isinstance(e, UnicodeDecodeError):
                 print(f'  WARN: skipping {rel} — invalid UTF-8: {e}', file=sys.stderr)
+            elif isinstance(e, TomlDecodeError):
+                # Fail closed, as invalid YAML does: indexing the body with
+                # empty metadata would drop a `scope` the author declared and
+                # file the note under its directory's wider default.
+                print(
+                    f'  WARN: skipping {rel} — the TOML frontmatter could not '
+                    f'be parsed, so the note was not indexed: {e}',
+                    file=sys.stderr,
+                )
             else:
                 print(f'  WARN: skipping {rel} — {type(e).__name__}: {e}', file=sys.stderr)
             skipped_count += 1

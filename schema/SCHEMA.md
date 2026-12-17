@@ -257,6 +257,9 @@ lines of three or more `+`; ingest reads no keys from it unless
 python-frontmatter has its TOML handler (the `toml` package is installed).
 Without it, ingest still drops the block from the stored body, so the viewer
 does not show it, while python-frontmatter alone would keep it as body.
+With `toml` installed, a block that is not valid TOML skips the note, as invalid
+YAML does: ingest does not index it under the default scope of its directory,
+which may be wider than the `scope` the block declared.
 `schema/frontmatter-boundary-parity.json` pins this rule in the CLI and the MCP
 server.
 

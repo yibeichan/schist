@@ -97,7 +97,12 @@ function parseArgs(argv: string[]): { command: string; subcommand?: string; args
 }
 
 function formatEntry(e: Record<string, unknown>): void {
-  const tags = e.tags ? `\n  tags:       ${e.tags}` : "";
+  // A tags array prints as JSON so a comma inside one tag stays distinguishable
+  // from two tags; an empty array prints no line.
+  const tags =
+    Array.isArray(e.tags) && e.tags.length > 0
+      ? `\n  tags:       ${JSON.stringify(e.tags)}`
+      : "";
   const ref = e.source_ref ? `\n  ref:        ${e.source_ref}` : "";
   const conf = e.confidence ? `\n  confidence: ${e.confidence}` : "";
   console.log(
