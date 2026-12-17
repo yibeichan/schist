@@ -3546,8 +3546,11 @@ async function unknownConceptsError(
  * claimant is any file under a concepts directory (any case, any depth) whose
  * filename stem, or whose `concept:` frontmatter key (the key ingest reads),
  * normalizes to the slug. The claimant check reads only regular files inside
- * the vault; a symlink or other non-regular entry counts as a claimant without
- * being read, as does a file whose frontmatter cannot be read. False when the
+ * the vault. A symlink is never opened: one that dangles or resolves outside
+ * the vault (ingest skips those) claims nothing, one that resolves to a file
+ * inside the vault claims through that file's `concept:` key, and one under a
+ * concepts directory named for the slug counts as a claimant wherever it
+ * points. A file whose frontmatter cannot be read counts as a claimant. False when the
  * tree cannot be listed or `id` itself declares a different slug. This
  * deliberately does not reproduce ingest's ranking of claimants: when in doubt
  * the answer is false, because leaving a stale reference is acceptable and
@@ -3561,11 +3564,32 @@ async function soleConceptClaimant(vaultRoot: string, id: string, slug: string, 
   } catch {
     return false;
   }
+  let realRoot: string | null = null;
   for (const { rel, regular } of files) {
-    if (!regular) return false;
+    let keyPath = rel;
+    if (!regular) {
+      // A link under a concepts directory whose name is the slug may be what
+      // ingest resolves the slug to, wherever it points: a claimant.
+      if (isConceptStemClaim(rel, slug)) return false;
+      // Otherwise follow ingest: it skips a link that dangles, loops, or
+      // resolves outside the vault or into .git/.schist, and indexes one that
+      // resolves inside with its target's content. Only the resolved path of
+      // an in-vault target is ever opened, never the link.
+      try {
+        realRoot ??= await fs.realpath(vaultRoot);
+        const target = await fs.realpath(path.join(vaultRoot, rel));
+        const inside = path.relative(realRoot, target);
+        if (inside === "" || inside.startsWith("..") || path.isAbsolute(inside)) continue;
+        const parts = inside.split(path.sep);
+        if (parts.includes(".git") || parts.includes(".schist")) continue;
+        keyPath = parts.join("/");
+      } catch {
+        continue;
+      }
+    }
     let declared: string | null;
     try {
-      declared = await readConceptKey(vaultRoot, rel);
+      declared = await readConceptKey(vaultRoot, keyPath);
     } catch {
       return false;
     }
@@ -3575,9 +3599,14 @@ async function soleConceptClaimant(vaultRoot: string, id: string, slug: string, 
       if (declared !== null && declared !== slug) return false;
       continue;
     }
-    if ((rel.split("/")[0].toLowerCase() === "concepts" && normalizeConceptSlug(path.posix.basename(rel, ".md")) === slug) || declared === slug) return false;
+    if (isConceptStemClaim(rel, slug) || declared === slug) return false;
   }
   return true;
+}
+
+/** Whether `rel` sits under a concepts directory and its filename stem normalizes to `slug`. */
+function isConceptStemClaim(rel: string, slug: string): boolean {
+  return rel.split("/")[0].toLowerCase() === "concepts" && normalizeConceptSlug(path.posix.basename(rel, ".md")) === slug;
 }
 
 // Explicit whitespace set shared verbatim with cli/schist/ingest.py's

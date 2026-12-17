@@ -5529,38 +5529,86 @@ describe("delete_note", () => {
       return { vault, config, linkerId, linkerText };
     }
 
-    it("a symlinked concept file blocks stripping and is never read", async () => {
-      // The target is a regular file outside the vault that claims another
-      // slug: were the link followed and read, x would count as sole claimant
-      // and the linker would be stripped.
+    // Ingest skips a .md symlink whose target is outside the vault or missing, and
+    // indexes one that resolves inside the vault under its own path with its
+    // target's content. The claimant check follows the same rule and never opens
+    // a link; it reads only the resolved path of an in-vault target (#917).
+    type CascadeRes = { deleted: boolean; repaired: string[] };
+    const cascadeX = (vault: string, config: Awaited<ReturnType<typeof loadVaultConfig>>) =>
+      delete_note(vault, { owner: TEST_AGENT, id: "concepts/x.md", cascade: true }, config) as Promise<CascadeRes>;
+
+    it("a symlink to a file outside the vault is skipped, as ingest skips it, and never read", async () => {
+      // The target declares `concept: x`: were the link followed and read, it
+      // would claim x and block stripping.
       const outside = await fs.mkdtemp(path.join(os.tmpdir(), "schist-claimant-"));
       try {
         const target = path.join(outside, "target.md");
-        await fs.writeFile(target, "---\ntitle: T\nconcept: other\n---\nb\n");
-        const { vault, config, linkerId, linkerText } = await claimantVault(async (v) => {
-          await fs.symlink(target, path.join(v, "concepts", "z.md"));
+        const targetText = "---\ntitle: T\nconcept: x\n---\nb\n";
+        await fs.writeFile(target, targetText);
+        const { vault, config, linkerId } = await claimantVault(async (v) => {
+          await fs.symlink(target, path.join(v, "notes", "elsewhere.md"));
         });
-        const res = await delete_note(vault, { owner: TEST_AGENT, id: "concepts/x.md", cascade: true }, config) as {
-          deleted: boolean; repaired: string[];
-        };
+        const res = await cascadeX(vault, config);
         expect(res.deleted).toBe(true);
-        expect(res.repaired).toEqual([]);
-        expect(await fs.readFile(path.join(vault, linkerId), "utf-8")).toBe(linkerText);
+        expect(res.repaired).toEqual([linkerId]);
+        expect(await fs.readFile(target, "utf-8")).toBe(targetText);
       } finally {
         await fs.rm(outside, { recursive: true, force: true });
       }
     }, 30000);
 
-    it("a symlink to a file inside the vault also blocks stripping", async () => {
-      const { vault, config, linkerId, linkerText } = await claimantVault(async (v) => {
-        await fs.writeFile(path.join(v, "concepts", "real.md"), "---\ntitle: R\n---\nb\n");
-        await fs.symlink("real.md", path.join(v, "concepts", "inside.md"));
+    it("a dangling symlink is skipped", async () => {
+      const { vault, config, linkerId } = await claimantVault(async (v) => {
+        await fs.symlink("missing.md", path.join(v, "notes", "gone.md"));
       });
-      const res = await delete_note(vault, { owner: TEST_AGENT, id: "concepts/x.md", cascade: true }, config) as {
-        repaired: string[];
-      };
-      expect(res.repaired).toEqual([]);
+      expect((await cascadeX(vault, config)).repaired).toEqual([linkerId]);
+    }, 30000);
+
+    it("a symlink to the note being deleted does not claim its slug (#917)", async () => {
+      const { vault, config, linkerId } = await claimantVault(async (v) => {
+        await fs.symlink("../concepts/x.md", path.join(v, "notes", "x-alias.md"));
+      });
+      expect((await cascadeX(vault, config)).repaired).toEqual([linkerId]);
+    }, 30000);
+
+    it("a symlink to another file inside the vault claims by that file's concept key", async () => {
+      // archive/ is outside the configured directories, so only the link
+      // (notes/alias.md, which ingest indexes with the target's content) can
+      // reach the key.
+      const { vault, config, linkerId, linkerText } = await claimantVault(async (v) => {
+        await fs.mkdir(path.join(v, "archive"), { recursive: true });
+        await fs.writeFile(path.join(v, "archive", "real.md"), "---\ntitle: R\nconcept: x\n---\nb\n");
+        await fs.symlink("../archive/real.md", path.join(v, "notes", "alias.md"));
+      });
+      expect((await cascadeX(vault, config)).repaired).toEqual([]);
       expect(await fs.readFile(path.join(vault, linkerId), "utf-8")).toBe(linkerText);
+    }, 30000);
+
+    it("a symlink to an in-vault file with another concept key does not block", async () => {
+      const { vault, config, linkerId } = await claimantVault(async (v) => {
+        await fs.mkdir(path.join(v, "archive"), { recursive: true });
+        await fs.writeFile(path.join(v, "archive", "real.md"), "---\ntitle: R\nconcept: other\n---\nb\n");
+        await fs.symlink("../archive/real.md", path.join(v, "notes", "alias.md"));
+      });
+      expect((await cascadeX(vault, config)).repaired).toEqual([linkerId]);
+    }, 30000);
+
+    it("a concepts-axis symlink whose name is the slug still blocks, without being read", async () => {
+      // Stale references are the safe direction: a link under concepts/ named
+      // for the slug may be what ingest resolves the slug to, wherever it points.
+      const outside = await fs.mkdtemp(path.join(os.tmpdir(), "schist-claimant-"));
+      try {
+        const target = path.join(outside, "target.md");
+        await fs.writeFile(target, "---\ntitle: T\n---\nb\n");
+        const { vault, config, linkerId, linkerText } = await claimantVault(async (v) => {
+          await fs.mkdir(path.join(v, "concepts", "sub"), { recursive: true });
+          await fs.symlink(target, path.join(v, "concepts", "sub", "x.md"));
+        });
+        expect((await cascadeX(vault, config)).repaired).toEqual([]);
+        expect(await fs.readFile(path.join(vault, linkerId), "utf-8")).toBe(linkerText);
+      } finally {
+        await fs.rm(outside, { recursive: true, force: true });
+      }
     }, 30000);
 
     it("a symlinked image cannot claim a concept slug", async () => {
