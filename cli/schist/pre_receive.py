@@ -285,22 +285,12 @@ def pinning_rejection(
 
 def log_pinning_rejection(identity: str, log_path: Path | None = None) -> None:
     """Append an unpinned-identity rejection to the audit log."""
-    if log_path is None:
-        git_dir = os.environ.get("GIT_DIR", ".")
-        log_path = Path(git_dir) / "hooks" / "rejected-pushes.log"
-
     timestamp = datetime.datetime.now(tz=datetime.timezone.utc).isoformat()
     entry = (
         f"[{timestamp}] PINNING_REJECTED identity={_sanitize_log_field(identity)} "
         f"src={_push_source()} reason=identity-not-key-pinned\n"
     )
-
-    try:
-        log_path.parent.mkdir(parents=True, exist_ok=True)
-        with open(log_path, "a", encoding="utf-8") as f:
-            f.write(entry)
-    except OSError as e:
-        logger.warning("Failed to write pinning rejection log: %s", e)
+    _append_log(_rejection_log_path(log_path), [entry])
 
 
 def derive_scope(filepath: str) -> str:
@@ -815,10 +805,6 @@ def log_rate_limit_rejection(
     log_path: Path | None = None,
 ) -> None:
     """Append a rate-limit rejection to the audit log."""
-    if log_path is None:
-        git_dir = os.environ.get("GIT_DIR", ".")
-        log_path = Path(git_dir) / "hooks" / "rejected-pushes.log"
-
     timestamp = datetime.datetime.now(tz=datetime.timezone.utc).isoformat()
     entry = (
         f"[{timestamp}] RATE_LIMIT_REJECTED identity={_sanitize_log_field(identity)} "
@@ -826,13 +812,7 @@ def log_rate_limit_rejection(
         f"reason={result.reason} limit={result.limit} observed={result.observed} "
         f"retry_after={result.retry_after}\n"
     )
-
-    try:
-        log_path.parent.mkdir(parents=True, exist_ok=True)
-        with open(log_path, "a", encoding="utf-8") as f:
-            f.write(entry)
-    except OSError as e:
-        logger.warning("Failed to write rate-limit rejection log: %s", e)
+    _append_log(_rejection_log_path(log_path), [entry])
 
 
 def find_vault_yaml() -> Path | None:
