@@ -7,12 +7,14 @@
 """schist ingestion — parse markdown vault into SQLite."""
 
 import argparse
+import contextlib
 import json
 import os
 import re
 import sqlite3
 import sys
 import tempfile
+import threading
 from pathlib import Path
 
 import frontmatter
@@ -1028,7 +1030,123 @@ def ingested_head_path(db_path: str) -> Path:
     return Path(db_path).with_name(Path(db_path).name + '.ingested-head')
 
 
-def ingest(vault_path: str, db_path: str):
+def reindex_lock_path(db_path: str) -> Path:
+    """The lock file that serializes rebuilds of one index (#928)."""
+    return Path(db_path).with_name(Path(db_path).name + '.lock')
+
+
+class ReindexLockTimeout(Exception):
+    """The reindex lock stayed with another holder for the whole wait."""
+
+
+class _LockState:
+    """One per index path: the in-process lock, the nesting depth, the flock fd."""
+
+    def __init__(self) -> None:
+        self.rlock = threading.RLock()
+        self.depth = 0
+        self.fd: int | None = None
+
+
+_lock_states: dict[str, _LockState] = {}
+_lock_states_guard = threading.Lock()
+_unserialized_warned = False
+
+
+def _warn_unserialized(reason: str) -> None:
+    global _unserialized_warned
+    if not _unserialized_warned:
+        _unserialized_warned = True
+        print(
+            f'Warning: cannot take the index rebuild lock ({reason}); rebuilds of '
+            f'this index are not serialized, so two at once can fail.',
+            file=sys.stderr,
+        )
+
+
+def _take_flock(db_path: str, timeout: 'float | None') -> 'int | None':
+    """Open `<db>.lock` and take an exclusive flock, polling up to `timeout`
+    seconds (forever when None). Returns the descriptor, or None when the
+    platform or filesystem cannot lock (warned once)."""
+    import time
+    try:
+        import fcntl
+    except ImportError:
+        _warn_unserialized('no fcntl on this platform')
+        return None
+    fd = None
+    try:
+        fd = os.open(reindex_lock_path(db_path), os.O_RDWR | os.O_CREAT, 0o644)
+        deadline = None if timeout is None else time.monotonic() + timeout
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return fd
+            except BlockingIOError:
+                if deadline is not None and time.monotonic() >= deadline:
+                    os.close(fd)
+                    fd = None
+                    raise ReindexLockTimeout(str(reindex_lock_path(db_path)))
+                time.sleep(0.05)
+    except OSError as e:
+        _warn_unserialized(str(e))
+        if fd is not None:
+            os.close(fd)
+        return None
+
+
+@contextlib.contextmanager
+def reindex_lock(db_path: str, timeout: 'float | None' = None):
+    """Hold an exclusive advisory lock on `<db>.lock` for a whole rebuild.
+
+    The schema script is not one transaction (executescript commits after
+    each statement), so two rebuilds of one file interleave their DROP and
+    CREATE statements and fail with "index ... already exists" or "no such
+    table". A second rebuilder blocks here until the first finishes; the
+    kernel drops the lock when the holder dies, so a killed ingest cannot
+    leave it held. The lock file is separate from the database because the
+    rebuild may delete and recreate the database file.
+
+    Re-entrant within a process (a per-path depth count behind an RLock, so
+    threads exclude each other too): flock on a second descriptor of one
+    file would otherwise deadlock against the caller's own hold.
+
+    `timeout` seconds bounds the wait (ReindexLockTimeout); None waits
+    forever. Where flock is unavailable (Windows) or refused (read-only
+    `.schist`, a group-shared vault without write access, some network
+    filesystems) the rebuild runs unserialized, with a one-time warning.
+    """
+    import time
+    key = os.path.realpath(db_path)  # two spellings of one file share a state
+    with _lock_states_guard:
+        state = _lock_states.setdefault(key, _LockState())
+    start = time.monotonic()
+    if not state.rlock.acquire(timeout=-1 if timeout is None else timeout):
+        raise ReindexLockTimeout(key)
+    try:
+        if state.depth == 0:
+            left = None if timeout is None else max(0.0, timeout - (time.monotonic() - start))
+            state.fd = _take_flock(db_path, left)
+        state.depth += 1
+        try:
+            yield
+        finally:
+            state.depth -= 1
+            if state.depth == 0 and state.fd is not None:
+                os.close(state.fd)  # closing the descriptor releases the lock
+                state.fd = None
+    finally:
+        state.rlock.release()
+
+
+def ingest(vault_path: str, db_path: str, serialize: bool = True):
+    # One rebuild of this index at a time (#928). serialize=False is the
+    # caller's fallback after a bounded wait on a stuck holder timed out.
+    with reindex_lock(db_path) if serialize else contextlib.nullcontext():
+        _ingest_locked(vault_path, db_path)
+
+
+def _ingest_locked(vault_path: str, db_path: str):
     vault = Path(vault_path).resolve()
     schema_path = Path(__file__).parent / 'schema.sql'
     # Read before the scan: a commit that lands mid-ingest then leaves the

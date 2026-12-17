@@ -819,6 +819,209 @@ process.stdout.write(JSON.stringify({
         assert "const p = projectOfTag(t);" in self.PAGE and 'toggle("project", p)' in self.PAGE
         assert "hashFilter(facet, v)" in self.PAGE
 
+    _RESIZER_HARNESS = """
+const L = {}, store = {}, props = {}; let container = 1000, frames = [], captured = false;
+let attrWrites = 0;
+const handleClasses = new Set(), bodyClasses = new Set();
+const cls = s => ({ add: c => s.add(c), remove: c => s.delete(c) });
+const handle = { parentElement: { get clientWidth() { return container; } }, classList: cls(handleClasses),
+  addEventListener(t, f) { L[t] = f; }, setAttribute() { attrWrites++; },
+  setPointerCapture() { if (store.__throwCapture) throw new Error("no such pointer"); captured = true; }, releasePointerCapture() { captured = false; },
+  hasPointerCapture() { return captured; } };
+const window = { innerWidth: 1000, addEventListener(t, f) { L["win:" + t] = f; } };
+const document = { getElementById: () => handle, body: { classList: cls(bodyClasses) },
+  documentElement: { style: { setProperty(k, v) { props[k] = v; } } } };
+const localStorage = { getItem(k) { if (store.__throw) throw new Error("blocked"); return k in store ? store[k] : null; },
+  setItem(k, v) { if (store.__throw) throw new Error("blocked"); store[k] = v; } };
+const requestAnimationFrame = f => { frames.push(f); return frames.length; };
+const cancelAnimationFrame = () => { frames = []; };
+const flush = () => { const f = frames; frames = []; f.forEach(x => x()); };
+const ev = (x, y) => ({ pointerId: 1, button: 0, clientX: x, preventDefault() {}, ...y });
+const width = () => props["--detail-w"];
+"""
+
+    def _run_resizer(self, steps: str, store: dict | None = None) -> dict:
+        node = shutil.which("node")
+        if node is None:
+            pytest.skip("node not installed")
+        m = re.search(r"\(function \(\) \{\n    const handle = document\.getElementById\(\"detail-resize\"\).*?\n  \}\)\(\);\n",
+                      self.PAGE, re.S)
+        assert m, "the panel resize block not found"
+        seed = "".join(f"store[{k!r}] = {json.dumps(v)};" for k, v in (store or {}).items())
+        script = (self._RESIZER_HARNESS
+                  + seed + "\n" + m.group(0)
+                  + "\nconst out = {};\n" + steps + "\nprocess.stdout.write(JSON.stringify(out));\n")
+        res = subprocess.run([node, "-e", script], capture_output=True, text=True, timeout=30)
+        assert res.returncode == 0, res.stderr
+        return json.loads(res.stdout)
+
+    def test_a_cancelled_panel_drag_restores_the_width_and_saves_nothing(self):
+        """pointercancel means the gesture never happened: the panel goes back
+        to its width at pointerdown and nothing is written to localStorage."""
+        out = self._run_resizer("""
+L.pointerdown(ev(500));
+L.pointermove(ev(400)); flush();
+out.mid = width();
+L.pointercancel(ev(400));
+out.after = width(); out.saved = store["schist-viewer-detail-width"] ?? null;
+L.pointerdown(ev(500));
+L.pointermove(ev(300)); flush();
+L.pointerup(ev(300));
+out.up = width(); out.upSaved = store["schist-viewer-detail-width"];
+""")
+        assert out["mid"] == "420px"
+        assert out["after"] == "320px" and out["saved"] is None
+        # A normal release still keeps the dragged width.
+        assert out["up"] == "520px" and out["upSaved"] == "520"
+
+    def test_panel_regains_its_preferred_width_when_the_window_widens(self):
+        """Narrowing the window clamps the panel; widening it again brings
+        back the width the user chose, not the clamped one."""
+        out = self._run_resizer("""
+L.pointerdown(ev(500)); L.pointermove(ev(320)); flush(); L.pointerup(ev(320));
+out.chosen = width();
+container = 500; L["win:resize"](); out.narrow = width();
+container = 1000; L["win:resize"](); out.wide = width();
+out.saved = store["schist-viewer-detail-width"];
+container = 500; L["win:resize"](); L.pointerdown(ev(500)); L.pointercancel(ev(500));
+container = 1000; L["win:resize"](); out.afterCancel = width();
+""")
+        assert out["chosen"] == "500px"
+        assert out["narrow"] == "400px"
+        assert out["wide"] == "500px"
+        # The saved width is the chosen one, so a reload also gets it back.
+        assert out["saved"] == "500"
+        assert out["afterCancel"] == "500px"
+
+    def test_a_key_press_that_changes_nothing_keeps_the_chosen_width(self):
+        """In a narrowed window ArrowLeft at the widest width changes nothing,
+        so it must not store the clamped width as the user's choice."""
+        out = self._run_resizer("""
+L.pointerdown(ev(500)); L.pointermove(ev(320)); flush(); L.pointerup(ev(320));
+container = 500; L["win:resize"](); out.narrow = width();
+L.keydown({ key: "ArrowLeft", preventDefault() {} });
+out.afterKey = width(); out.saved = store["schist-viewer-detail-width"];
+container = 1000; L["win:resize"](); out.wide = width();
+L.keydown({ key: "ArrowRight", preventDefault() {} });
+out.narrower = width(); out.narrowerSaved = store["schist-viewer-detail-width"];
+""")
+        assert out["narrow"] == "400px" and out["afterKey"] == "400px"
+        assert out["saved"] == "500" and out["wide"] == "500px"
+        # A key press that does change the width is still a choice.
+        assert out["narrower"] == "480px" and out["narrowerSaved"] == "480"
+
+    def test_dragging_back_to_the_start_width_is_not_a_choice(self):
+        out = self._run_resizer("""
+L.pointerdown(ev(500)); L.pointermove(ev(320)); flush(); L.pointerup(ev(320));
+container = 500; L["win:resize"]();
+L.pointerdown(ev(500)); L.pointermove(ev(450)); flush(); L.pointermove(ev(500)); flush(); L.pointerup(ev(500));
+out.after = width(); out.saved = store["schist-viewer-detail-width"];
+container = 1000; L["win:resize"](); out.wide = width();
+""")
+        assert out["after"] == "400px" and out["saved"] == "500" and out["wide"] == "500px"
+
+    def test_cancelling_a_drag_after_the_window_widened_shows_the_chosen_width(self):
+        out = self._run_resizer("""
+L.pointerdown(ev(500)); L.pointermove(ev(320)); flush(); L.pointerup(ev(320));
+container = 500; L["win:resize"](); out.narrow = width();
+L.pointerdown(ev(500)); L.pointermove(ev(450)); flush();
+container = 1000; L["win:resize"]();
+L.pointercancel(ev(450));
+out.after = width(); out.saved = store["schist-viewer-detail-width"];
+""")
+        assert out["narrow"] == "400px"
+        assert out["after"] == "500px" and out["saved"] == "500"
+
+    def test_panel_starts_from_the_saved_width_clamped_to_the_window(self):
+        out = self._run_resizer("out.w = width();", store={"schist-viewer-detail-width": "900"})
+        assert out["w"] == "800px"
+
+    def test_clicking_the_panel_handle_keeps_the_chosen_width(self):
+        """A click that never moves must not store the clamped on-screen width
+        as the user's choice."""
+        out = self._run_resizer("""
+L.pointerdown(ev(500)); L.pointermove(ev(320)); flush(); L.pointerup(ev(320));
+container = 500; L["win:resize"]();
+L.pointerdown(ev(500)); L.pointerup(ev(500));
+out.clicked = width(); out.saved = store["schist-viewer-detail-width"];
+container = 1000; L["win:resize"](); out.wide = width();
+""")
+        assert out["clicked"] == "400px"
+        assert out["saved"] == "500" and out["wide"] == "500px"
+
+    def test_losing_pointer_capture_ends_the_panel_drag_like_a_cancel(self):
+        """When the browser drops capture before pointerup or pointercancel
+        arrives, the drag must still end: width restored, nothing stored,
+        and the handle no longer in its dragging state."""
+        out = self._run_resizer("""
+L.pointerdown(ev(500)); L.pointermove(ev(400)); flush();
+captured = false;
+L.lostpointercapture(ev(400));
+out.width = width(); out.saved = store["schist-viewer-detail-width"] ?? null;
+out.dragging = handleClasses.has("dragging"); out.bodyLocked = bodyClasses.has("resizing-detail");
+// A normal release is followed by lostpointercapture, which must change nothing.
+L.pointerdown(ev(500)); L.pointermove(ev(300)); flush(); L.pointerup(ev(300)); captured = false;
+L.lostpointercapture(ev(300));
+out.up = width(); out.upSaved = store["schist-viewer-detail-width"];
+""")
+        assert out["width"] == "320px" and out["saved"] is None
+        assert out["dragging"] is False and out["bodyLocked"] is False
+        assert out["up"] == "520px" and out["upSaved"] == "520"
+
+    def test_a_window_resize_during_a_panel_drag_does_not_break_the_drag(self):
+        out = self._run_resizer("""
+L.pointerdown(ev(500)); L.pointermove(ev(300)); flush();
+container = 600; L["win:resize"]();
+L.pointerup(ev(300));
+out.width = width(); out.saved = store["schist-viewer-detail-width"];
+""")
+        # The release applies the dragged width, clamped to the window as it is then.
+        assert out["width"] == "480px" and out["saved"] == "480"
+
+    def test_the_panel_works_when_local_storage_is_blocked(self):
+        out = self._run_resizer("""
+out.start = width();
+L.pointerdown(ev(500)); L.pointermove(ev(400)); flush(); L.pointerup(ev(400));
+out.dragged = width();
+L.dblclick(); out.reset = width();
+""", store={"__throw": True})
+        assert out == {"start": "320px", "dragged": "420px", "reset": "320px"}
+
+    @pytest.mark.parametrize("saved,expected", [
+        ("abc", "320px"), ("-5", "320px"), ("0", "320px"), ("", "320px"),
+        ("1e9", "280px"), ("99999999", "800px"),
+    ])
+    def test_a_bad_saved_panel_width_is_ignored_or_clamped(self, saved, expected):
+        out = self._run_resizer("out.w = width();", store={"schist-viewer-detail-width": saved})
+        assert out["w"] == expected
+
+    def test_a_failed_pointer_capture_does_not_start_a_panel_drag(self):
+        """setPointerCapture throws for a pointer that is already gone; the
+        handle must not be left in its dragging state, and a later release
+        must not store a width."""
+        out = self._run_resizer("""
+try { L.pointerdown(ev(500)); out.threw = false; } catch { out.threw = true; }
+out.dragging = handleClasses.has("dragging"); out.bodyLocked = bodyClasses.has("resizing-detail");
+const before = attrWrites;
+L.pointerup(ev(500)); L.lostpointercapture(ev(500));
+out.endRan = attrWrites !== before;
+out.saved = store["schist-viewer-detail-width"] ?? null; out.width = width();
+""", store={"__throwCapture": True})
+        # The release must not run the end-of-drag work for a drag that never started.
+        assert out == {"threw": True, "dragging": False, "bodyLocked": False, "endRan": False,
+                       "saved": None, "width": "320px"}
+
+    def test_other_pointers_leave_the_active_panel_drag_alone(self):
+        out = self._run_resizer("""
+L.pointerdown(ev(500)); L.pointermove(ev(450)); flush();
+const other = ev(700, {pointerId: 2});
+L.pointerdown(other); L.pointermove(other); L.pointerup(other); L.pointercancel(other);
+L.lostpointercapture(other);
+out.dragging = handleClasses.has("dragging");
+L.pointerup(ev(450)); out.saved = store["schist-viewer-detail-width"];
+""")
+        assert out == {"dragging": True, "saved": "370"}
+
     def test_filter_controls_are_accessible_and_restored_from_the_url(self):
         assert 'b.setAttribute("aria-pressed"' in self.PAGE
         assert 'role="group" aria-labelledby="type-label"' in self.PAGE

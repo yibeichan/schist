@@ -455,6 +455,24 @@ describe("git-writer under the vault write lock (#724)", () => {
     expect(await fs.readFile(path.join(vault, rel), "utf-8")).toContain("v2");
   }, 60000);
 
+  test("a silent lock helper is a WRITE_TIMEOUT that names no holder", async () => {
+    const vault = await makeTempVault();
+    const silent = path.join(binDir, "silent");
+    await fs.writeFile(silent, "#!/bin/sh\nexec sleep 60\n", { mode: 0o755 });
+    process.env.SCHIST_VAULT_LOCK_WAIT_MS = "300";
+    process.env.SCHIST_LOCK_BIN = silent;
+    try {
+      const err = await writeNote(vault, "notes/s.md", "---\ntitle: s\n---\n", "s", "t").catch((e) => e);
+      expect(err).toMatchObject({ error: "WRITE_TIMEOUT" });
+      expect(err.message).toContain("did not report in time");
+      expect(err.message).not.toMatch(/held by/);
+      await expect(fs.access(path.join(vault, "notes", "s.md"))).rejects.toThrow();
+    } finally {
+      delete process.env.SCHIST_VAULT_LOCK_WAIT_MS;
+      process.env.SCHIST_LOCK_BIN = wrapper;
+    }
+  }, 60000);
+
   test("lock wait timeout surfaces as WRITE_TIMEOUT naming the holder", async () => {
     const vault = await makeTempVault();
     process.env.SCHIST_VAULT_LOCK_WAIT_MS = "500";

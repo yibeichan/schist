@@ -254,6 +254,7 @@ defaults to `--timeout 10` and `--max-hold 120`.
 
 | Helper output | Exit code | Meaning |
 |---|---|---|
+| `STARTED` | (none) | Printed first, before the wait on the flock: the helper is running. Older CLIs do not print it |
 | `LOCKED` | 0 once stdin reaches EOF | Lock acquired; held until EOF |
 | `TIMEOUT holder=<host:pid>` | 75 | Not acquired within `--timeout`; the holder note runs to the end of the line |
 | `EXPIRED` | 76 | Held past `--max-hold`; the helper released it |
@@ -297,6 +298,15 @@ Timing to expect:
   `SCHIST_VAULT_LOCK_WAIT_MS` plus about 5 s. Writes queued behind it in the
   same server fail fast at the 10 s `writeMutex` timeout (`WRITE_TIMEOUT`);
   retry them.
+- A helper that is still running `SCHIST_VAULT_LOCK_WAIT_MS` plus 5 s after
+  it was spawned is killed and the write returns `WRITE_TIMEOUT`; retry it.
+  If the helper had printed `STARTED`, the lock is busy and the message says
+  the holder is unknown. If it had printed nothing (a cold `uv run` cache, a
+  stalled mount, or a CLI too old to print `STARTED`), the message says the
+  helper did not report in time and the lock may be busy or the helper slow
+  to start; if it recurs, warm the helper or point `SCHIST_LOCK_BIN` at an
+  installed `schist`. A helper that exits without the lock is the `IO_ERROR`
+  case above.
 - `sync_retry` holds the in-process write mutex around its CLI children for up
   to about 60 s, so concurrent MCP writes may return `WRITE_TIMEOUT` meanwhile
   and should be retried.
