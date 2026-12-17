@@ -5571,6 +5571,14 @@ describe("delete_note", () => {
       expect((await cascadeX(vault, config)).repaired).toEqual([linkerId]);
     }, 30000);
 
+    it("a symlink to the note being deleted does not claim the slug even when that note names it", async () => {
+      const { vault, config, linkerId } = await claimantVault(async (v) => {
+        await fs.writeFile(path.join(v, "concepts", "x.md"), "---\ntitle: X\nconcept: x\n---\nb\n");
+        await fs.symlink("../concepts/x.md", path.join(v, "notes", "x-alias.md"));
+      });
+      expect((await cascadeX(vault, config)).repaired).toEqual([linkerId]);
+    }, 30000);
+
     it("a symlink to another file inside the vault claims by that file's concept key", async () => {
       // archive/ is outside the configured directories, so only the link
       // (notes/alias.md, which ingest indexes with the target's content) can

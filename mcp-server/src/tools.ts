@@ -3583,6 +3583,8 @@ async function soleConceptClaimant(vaultRoot: string, id: string, slug: string, 
         const parts = inside.split(path.sep);
         if (parts.includes(".git") || parts.includes(".schist")) continue;
         keyPath = parts.join("/");
+        // A link to the note being deleted only aliases it.
+        if (keyPath === id) continue;
       } catch {
         continue;
       }
