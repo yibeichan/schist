@@ -2758,7 +2758,7 @@ export async function create_note(
     if (args.concepts !== undefined) {
       const arrayError = validateNonEmptyStringArray(args.concepts, "concepts");
       if (arrayError !== null) return arrayError;
-      const unknownError = await unknownConceptsError(vaultRoot, config, args.concepts.map(normalizeConceptSlug));
+      const unknownError = await unknownConceptsError(vaultRoot, config, normalizeConceptSlugs(args.concepts));
       if (unknownError !== null) return unknownError;
     }
     // #276: the JSON-Schema enum in tool-registry is a client-side hint only;
@@ -2985,7 +2985,7 @@ export async function create_note(
       // #302: mirror the tags normalization — ingest stores the normalized
       // slug in the index, so writing the raw value to disk makes the file
       // and the DB disagree on the concept identifier.
-      concepts: args.concepts !== undefined ? args.concepts.map(normalizeConceptSlug) : [],
+      concepts: args.concepts !== undefined ? normalizeConceptSlugs(args.concepts) : [],
       status,
       source_agent: owner,
     };
@@ -3643,6 +3643,15 @@ function trimSlugWs(value: string): string {
   return start === 0 && end === value.length ? value : value.slice(start, end);
 }
 
+/**
+ * Normalize every concept slug and drop repeats, keeping first-occurrence
+ * order. Two spellings of one concept ("ML", "ml") must be written once:
+ * ingest adds one `references` edge per list entry.
+ */
+function normalizeConceptSlugs(values: string[]): string[] {
+  return [...new Set(values.map(normalizeConceptSlug))];
+}
+
 /** @internal — exported for the schema/concept-slug-parity.json fixture test. */
 export function normalizeConceptSlug(value: string): string {
   return trimSlugWs(value).toLowerCase().replace(SLUG_WS_RUN, "-");
@@ -4129,7 +4138,7 @@ export async function update_note(
         // Unreadable frontmatter grandfathers nothing; the write itself refuses it.
       }
       const unknownError = await unknownConceptsError(
-        vaultRoot, config, (patchedConcepts as string[]).map(normalizeConceptSlug), present,
+        vaultRoot, config, normalizeConceptSlugs(patchedConcepts as string[]), present,
       );
       if (unknownError !== null) return unknownError;
     }
@@ -4193,7 +4202,7 @@ export async function update_note(
           if (value === null) delete mergedMeta[key];
           // #302: concepts normalize like tags do — see create_note.
           else if (key === "tags") mergedMeta[key] = normalizeTags(value as string[]);
-          else if (key === "concepts") mergedMeta[key] = (value as string[]).map(normalizeConceptSlug);
+          else if (key === "concepts") mergedMeta[key] = normalizeConceptSlugs(value as string[]);
           else mergedMeta[key] = value;
         }
       }
