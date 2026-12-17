@@ -1371,3 +1371,49 @@ class TestAddConceptCapitalizedDirectory:
             )
         assert "concept creation is disabled" in capsys.readouterr().err
         assert list(tmp_path.iterdir()) == [tmp_path / "schist.yaml"]
+
+
+class TestConnectionWriteErrorIsACleanRefusal:
+    """A write refused with ConnectionWriteError (the note would be indexed with
+    other connections than the writer meant) ends the command with exit 1 and the
+    message on stderr, and nothing is committed or reported as written."""
+
+    MESSAGE = "adding the connection refused: the rule indexes nothing. Nothing was written."
+
+    def _assert_refused(self, exc, capsys, commit):
+        assert exc.value.code == 1
+        captured = capsys.readouterr()
+        assert f"Error: {self.MESSAGE}" in captured.err
+        assert captured.out == ""
+        commit.assert_not_called()
+
+    def test_add(self, tmp_path, capsys):
+        with patch("schist.commands.git_ops.commit", return_value=(True, "")) as commit, \
+             patch("schist.commands.markdown_io.write_note",
+                   side_effect=markdown_io.ConnectionWriteError(self.MESSAGE)), \
+             pytest.raises(SystemExit) as exc:
+            commands.add(_add_args("Note"),
+                         str(tmp_path), str(tmp_path / ".schist" / "schist.db"))
+        self._assert_refused(exc, capsys, commit)
+        assert list(tmp_path.glob("notes/*.md")) == []
+
+    def test_add_concept(self, tmp_path, capsys):
+        with patch("schist.commands.git_ops.commit", return_value=(True, "")) as commit, \
+             patch("schist.commands.markdown_io.write_note",
+                   side_effect=markdown_io.ConnectionWriteError(self.MESSAGE)), \
+             pytest.raises(SystemExit) as exc:
+            commands.add_concept(_add_concept_args(),
+                                 str(tmp_path), str(tmp_path / ".schist" / "schist.db"))
+        self._assert_refused(exc, capsys, commit)
+        assert list(tmp_path.glob("concepts/*.md")) == []
+
+    def test_link(self, tmp_path, capsys):
+        _vault_with_types(tmp_path)
+        with patch("schist.commands.git_ops.commit", return_value=(True, "")) as commit, \
+             patch("schist.commands.markdown_io.append_connection",
+                   side_effect=markdown_io.ConnectionWriteError(self.MESSAGE)), \
+             pytest.raises(SystemExit) as exc:
+            commands.link(_link_args("notes/src.md", "notes/dst.md", "extends"),
+                          str(tmp_path), str(tmp_path / ".schist" / "schist.db"))
+        self._assert_refused(exc, capsys, commit)
+        assert "dst.md" not in (tmp_path / "notes" / "src.md").read_text(encoding="utf-8")
