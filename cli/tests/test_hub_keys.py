@@ -302,3 +302,93 @@ class TestRepoBinding:
                                     any_repo=True))
         e = parse_authorized_keys(ak.read_text())[0]
         assert e.options == pinned_options("alpha")
+
+
+def _run_in_ascii_locale(code: str, *argv: str):
+    """Run a snippet in a child interpreter whose locale codec is ASCII, so a
+    bare open() or read_text() fails on non-ASCII text whatever the test
+    runner's own locale is. Keep the snippet ASCII: build text with chr()."""
+    import os
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    env = {
+        "PATH": os.environ["PATH"],
+        "LC_ALL": "C",
+        "LANG": "C",
+        "PYTHONCOERCECLOCALE": "0",
+        "PYTHONUTF8": "0",
+        "PYTHONPATH": str(Path(__file__).resolve().parents[1]),
+        "PYTHONDONTWRITEBYTECODE": "1",
+    }
+    return subprocess.run(
+        [sys.executable, "-c", code, *argv],
+        env=env, capture_output=True, text=True, encoding="utf-8",
+    )
+
+
+class TestAuthorizedKeysEncoding:
+    """#937: authorized_keys and key files are UTF-8 whatever the locale codec is."""
+
+    COMMENT = "Bj\u00f6rn@laptop"
+
+    def test_read_and_write_non_ascii_under_an_ascii_locale(self, tmp_path):
+        ak = tmp_path / "authorized_keys"
+        ak.write_bytes(f"ssh-ed25519 {BLOB_A} {self.COMMENT}\n".encode("utf-8"))
+        out = _run_in_ascii_locale(
+            "import sys; from pathlib import Path; "
+            "from schist.hub_keys import _read_authorized_keys as r, "
+            "_write_authorized_keys as w; "
+            "p = Path(sys.argv[1]); t = r(p); w(p, t + 'ssh-rsa x ' + chr(0xe9) + chr(10)); "
+            "print(ascii(r(p)))",
+            str(ak),
+        )
+        assert out.returncode == 0, out.stderr
+        assert ak.read_bytes() == (
+            f"ssh-ed25519 {BLOB_A} {self.COMMENT}\nssh-rsa x \u00e9\n".encode("utf-8")
+        )
+
+    def test_write_keeps_mode_0600_under_an_ascii_locale(self, tmp_path):
+        ak = tmp_path / "authorized_keys"
+        ak.write_text("old\n", encoding="utf-8")
+        ak.chmod(0o644)
+        out = _run_in_ascii_locale(
+            "import sys; from pathlib import Path; "
+            "from schist.hub_keys import _write_authorized_keys as w; "
+            "w(Path(sys.argv[1]), 'k ' + chr(0xe9) + chr(10))",
+            str(ak),
+        )
+        assert out.returncode == 0, out.stderr
+        assert (ak.stat().st_mode & 0o777) == 0o600
+        assert sorted(p.name for p in tmp_path.iterdir()) == ["authorized_keys"]
+
+    def test_key_file_with_non_ascii_comment_under_an_ascii_locale(self, tmp_path):
+        from schist.sync import init_hub
+        kf = tmp_path / "id.pub"
+        kf.write_bytes(f"ssh-ed25519 {BLOB_A} {self.COMMENT}\n".encode("utf-8"))
+        hub = tmp_path / "hub.git"
+        ak = tmp_path / "authorized_keys"
+        # Built here: init_hub's own locale handling is not under test.
+        init_hub(SimpleNamespace(name="v", participant=["alpha"]), str(hub))
+        out = _run_in_ascii_locale(
+            "import sys; from types import SimpleNamespace as N; "
+            "from schist.hub_keys import cmd_key_add; "
+            "cmd_key_add(N(participant='alpha', key=None, key_file=sys.argv[2], "
+            "hub_path=sys.argv[1], authorized_keys=sys.argv[3]))",
+            str(hub), str(kf), str(ak),
+        )
+        assert out.returncode == 0, out.stderr
+        assert self.COMMENT in ak.read_text(encoding="utf-8")
+
+    @pytest.mark.parametrize("raw", [
+        f"ssh-ed25519 {BLOB_A} Bj\u00f6rn\n".encode("latin-1"),
+        f"ssh-ed25519 {BLOB_A} x\n".encode("utf-16"),
+    ])
+    def test_a_non_utf8_authorized_keys_is_refused_and_left_alone(self, tmp_path, raw):
+        from schist.hub_keys import _read_authorized_keys
+        ak = tmp_path / "authorized_keys"
+        ak.write_bytes(raw)
+        with pytest.raises(HubAdminError, match="authorized_keys.*not UTF-8"):
+            _read_authorized_keys(ak)
+        assert ak.read_bytes() == raw
