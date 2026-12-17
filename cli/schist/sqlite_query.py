@@ -17,6 +17,9 @@ from .index_contract import INDEX_SCHEMA_VERSION, REQUIRED_TABLES, TABLES
 # consumes — so the two languages can no longer drift apart (#339, #130 D3).
 ALLOWED_TABLES = TABLES
 
+# How long get_db waits for a running rebuild before ingesting anyway (#928).
+REINDEX_WAIT_SECONDS = 60.0
+
 
 def get_db(vault_path: str, db_path: str | None = None) -> sqlite3.Connection:
     """Open SQLite connection, running ingest if DB missing or empty."""
@@ -24,58 +27,33 @@ def get_db(vault_path: str, db_path: str | None = None) -> sqlite3.Connection:
         db_path = os.path.join(vault_path, '.schist', 'schist.db')
 
     os.makedirs(os.path.dirname(db_path), exist_ok=True)
-    needs_ingest = not os.path.exists(db_path) or os.path.getsize(db_path) == 0
-
-    # Note on WAL (#310): when an open reader blocks the writer's close-time
-    # checkpoint, the whole index legitimately lives in the -wal sibling and
-    # the main file stays a header-only page. That state passes the size
-    # check above (the journal_mode=WAL transition materializes the 4 KB
-    # header immediately, so the main file is never 0 bytes with a populated
-    # WAL), and the connection below replays the WAL, so the table check sees
-    # the real schema. Pinned by a regression test.
-    if not needs_ingest:
-        conn = sqlite3.connect(db_path)
+    serialize = True
+    needs_ingest = _index_needs_ingest(db_path)
+    if needs_ingest:
+        # An unfinished index is also what a running rebuild leaves behind
+        # (#928). Wait for it, then look again: a finished index needs no
+        # second ingest racing the first on the same file.
+        from .ingest import ReindexLockTimeout, reindex_lock
         try:
-            table_names = {
-                row[0]
-                for row in conn.execute(
-                    "SELECT name FROM sqlite_master WHERE type='table'"
-                ).fetchall()
-            }
-            if not REQUIRED_TABLES.issubset(table_names):
-                needs_ingest = True
-            else:
-                version = conn.execute('PRAGMA user_version').fetchone()[0]
-                if version == 0:
-                    if not conn.execute(
-                        'SELECT EXISTS(SELECT 1 FROM docs)'
-                    ).fetchone()[0]:
-                        # SIGKILL during ingest commits the schema
-                        # (executescript auto-commits) but rolls back the data
-                        # transaction, leaving valid empty tables that the
-                        # check above accepts. Ingest stamps
-                        # INDEX_SCHEMA_VERSION atomically with the data, so
-                        # version 0 plus an empty docs table means the ingest
-                        # never completed (#244). Pre-marker DBs with rows
-                        # keep version 0 and are left alone — for them the
-                        # required-tables check above is the only gate.
-                        needs_ingest = True
-                elif version != INDEX_SCHEMA_VERSION:
-                    # The DB was completed by a different schema.sql
-                    # generation (#130 D3). The index is disposable, so
-                    # rebuild IS the migration path — no ALTER migrations.
-                    # Skew-free by construction: _run_ingest imports
-                    # schist.ingest in-process, so the version this reader
-                    # expects is the version that ingest will stamp.
-                    needs_ingest = True
-        except sqlite3.DatabaseError:
-            needs_ingest = True
-        finally:
-            conn.close()
+            with reindex_lock(db_path, timeout=REINDEX_WAIT_SECONDS):
+                pass
+            needs_ingest = _index_needs_ingest(db_path)
+        except ReindexLockTimeout:
+            # A stuck holder (stopped, or hung on a dead network mount) must
+            # not hang every reader: ingest unserialized, as before #928.
+            serialize = False
+            print(
+                f"Warning: another process has held the index rebuild lock for "
+                f"{REINDEX_WAIT_SECONDS:g}s; rebuilding without it.",
+                file=sys.stderr,
+            )
 
     if needs_ingest:
         try:
-            _run_ingest(vault_path, db_path)
+            if serialize:
+                _run_ingest(vault_path, db_path)
+            else:
+                _run_ingest(vault_path, db_path, serialize=False)
         except sqlite3.OperationalError as e:
             # Concurrent-writer race (#330): mid-ingest, another process's DB
             # legitimately looks incomplete (user_version=0, empty docs), so
@@ -126,6 +104,60 @@ def get_db(vault_path: str, db_path: str | None = None) -> sqlite3.Connection:
     return conn
 
 
+def _index_needs_ingest(db_path: str) -> bool:
+    """True when the index file is missing, unfinished or from another schema
+    generation, so it has to be rebuilt."""
+    needs_ingest = not os.path.exists(db_path) or os.path.getsize(db_path) == 0
+
+    # Note on WAL (#310): when an open reader blocks the writer's close-time
+    # checkpoint, the whole index legitimately lives in the -wal sibling and
+    # the main file stays a header-only page. That state passes the size
+    # check above (the journal_mode=WAL transition materializes the 4 KB
+    # header immediately, so the main file is never 0 bytes with a populated
+    # WAL), and the connection below replays the WAL, so the table check sees
+    # the real schema. Pinned by a regression test.
+    if not needs_ingest:
+        conn = sqlite3.connect(db_path)
+        try:
+            table_names = {
+                row[0]
+                for row in conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table'"
+                ).fetchall()
+            }
+            if not REQUIRED_TABLES.issubset(table_names):
+                needs_ingest = True
+            else:
+                version = conn.execute('PRAGMA user_version').fetchone()[0]
+                if version == 0:
+                    if not conn.execute(
+                        'SELECT EXISTS(SELECT 1 FROM docs)'
+                    ).fetchone()[0]:
+                        # SIGKILL during ingest commits the schema
+                        # (executescript auto-commits) but rolls back the data
+                        # transaction, leaving valid empty tables that the
+                        # check above accepts. Ingest stamps
+                        # INDEX_SCHEMA_VERSION atomically with the data, so
+                        # version 0 plus an empty docs table means the ingest
+                        # never completed (#244). Pre-marker DBs with rows
+                        # keep version 0 and are left alone — for them the
+                        # required-tables check above is the only gate.
+                        needs_ingest = True
+                elif version != INDEX_SCHEMA_VERSION:
+                    # The DB was completed by a different schema.sql
+                    # generation (#130 D3). The index is disposable, so
+                    # rebuild IS the migration path — no ALTER migrations.
+                    # Skew-free by construction: _run_ingest imports
+                    # schist.ingest in-process, so the version this reader
+                    # expects is the version that ingest will stamp.
+                    needs_ingest = True
+        except sqlite3.DatabaseError:
+            needs_ingest = True
+        finally:
+            conn.close()
+    return needs_ingest
+
+
 def _locked_fallthrough_db_usable(db_path: str) -> bool:
     """Probe whether the existing DB is safe to hand to a caller while a
     concurrent writer holds the lock (#360).
@@ -169,7 +201,7 @@ def _is_db_locked_error(exc: BaseException) -> bool:
     return isinstance(exc, sqlite3.OperationalError) and "locked" in str(exc).lower()
 
 
-def _run_ingest(vault_path: str, db_path: str):
+def _run_ingest(vault_path: str, db_path: str, serialize: bool = True):
     """Run ingestion in-process via schist.ingest.
 
     Deletes the partial DB file on failure so a subsequent get_db() call
@@ -179,9 +211,23 @@ def _run_ingest(vault_path: str, db_path: str):
     present-but-empty, causing get_db() to silently return an empty DB
     on the next call.
     """
+    import contextlib
+
+    from .ingest import reindex_lock
+    # The failure cleanup below runs under the same lock as the ingest (the
+    # lock is re-entrant): released first, a waiting rebuilder could take it
+    # and start building, and this unlink would delete its live files (#928).
+    with reindex_lock(db_path) if serialize else contextlib.nullcontext():
+        _run_ingest_locked(vault_path, db_path, serialize)
+
+
+def _run_ingest_locked(vault_path: str, db_path: str, serialize: bool):
     from .ingest import ingest
     try:
-        ingest(vault_path, db_path)
+        if serialize:
+            ingest(vault_path, db_path)
+        else:
+            ingest(vault_path, db_path, serialize=False)
     except Exception as e:
         if _is_db_locked_error(e):
             # SQLITE_BUSY/SQLITE_LOCKED (#330): another writer — typically a
