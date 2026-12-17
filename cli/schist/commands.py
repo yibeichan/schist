@@ -5,6 +5,7 @@
 """schist CLI commands."""
 
 import bisect
+import errno
 import json
 import os
 import re
@@ -111,7 +112,7 @@ def _load_default_config() -> dict:
     default_schema = _default_schema_path()
     if not default_schema.exists():
         return {}
-    return yaml.safe_load(default_schema.read_text()) or {}
+    return yaml.safe_load(default_schema.read_text(encoding='utf-8')) or {}
 
 
 def _resolve_schema_config(vault_path: str) -> tuple[dict, bool]:
@@ -135,7 +136,7 @@ def _resolve_schema_config(vault_path: str) -> tuple[dict, bool]:
         # back to the packaged default here: a corrupt config silently
         # widening the vocabulary is worse than stopping.
         try:
-            parsed = yaml.safe_load(vault_schema.read_text())
+            parsed = yaml.safe_load(vault_schema.read_text(encoding='utf-8'))
         except (yaml.YAMLError, OSError, UnicodeDecodeError) as e:
             print(f'Error: could not read schist.yaml: {e}', file=sys.stderr)
             sys.exit(1)
@@ -275,6 +276,68 @@ def _directories(vault_path: str) -> list:
     return [str(value).rstrip('/') for value in directories if str(value).rstrip('/')]
 
 
+def _unknown_concept_slugs(vault_path: str, db_path: str, slugs: list) -> list:
+    """Slugs (already normalized) that neither the index nor a concept file knows.
+
+    Mirrors the MCP `unknownConceptsError` (#940): a slug the vault lacks would
+    be committed and minted as a stub concept node by the next ingest. The index
+    is opened read-only; a concept file under a configured `concepts` directory
+    (any case) covers a concept created since the last ingest. The check is
+    skipped (returns []) when the index cannot answer, so writes stay possible
+    before the first ingest.
+    """
+    candidates = list(dict.fromkeys(slugs))
+    if not candidates:
+        return []
+    try:
+        os.lstat(db_path)
+    except FileNotFoundError:
+        return []
+    except OSError as e:
+        print(
+            f'[schist] concept existence check skipped, the index could not be read: '
+            f'{errno.errorcode.get(e.errno, "error")} on the index path',
+            file=sys.stderr,
+        )
+        return []
+    try:
+        # as_uri() percent-encodes `#`, `?` and `%` in the path.
+        uri = Path(db_path).resolve().as_uri() + '?mode=ro'
+        conn = sqlite3.connect(uri, uri=True, timeout=5)
+        try:
+            known = {
+                slug for slug in candidates
+                if conn.execute('SELECT 1 FROM concepts WHERE slug = ?', (slug,)).fetchone()
+            }
+        finally:
+            conn.close()
+    except sqlite3.Error as e:
+        if 'no such table: concepts' not in str(e):
+            print(
+                f'[schist] concept existence check skipped, the index could not be read: {e}',
+                file=sys.stderr,
+            )
+        return []
+    unknown = [slug for slug in candidates if slug not in known]
+    if not unknown:
+        return []
+    try:
+        # As MCP conceptFiles: a top-level `concepts` directory in any case,
+        # whether or not schist.yaml lists it, minus README.md.
+        stems = set()
+        for entry in os.scandir(vault_path):
+            if entry.name.casefold() != 'concepts' or not entry.is_dir():
+                continue
+            for f in Path(entry.path).rglob('*.md'):
+                if f.name.casefold() != 'readme.md':
+                    stems.add(_normalize_concept_slug(f.stem))
+        unknown = [slug for slug in unknown if slug not in stems]
+    except OSError:
+        # A tree that cannot be listed leaves the index's answer as it is.
+        pass
+    return unknown
+
+
 def add(args, vault_path: str, db_path: str):
     """Create a new note in the vault."""
     # Validate the status against the configured vocabulary before writing
@@ -374,6 +437,16 @@ def add(args, vault_path: str, db_path: str):
             print(
                 'Error: --concepts produced no valid concepts after normalization '
                 '(every value was empty)',
+                file=sys.stderr,
+            )
+            sys.exit(1)
+        unknown = _unknown_concept_slugs(vault_path, db_path, concepts_list)
+        if unknown:
+            print(
+                'Error: unknown concept slugs: '
+                + ', '.join(json.dumps(slug) for slug in unknown)
+                + '. Find an existing slug with `schist query "select slug from concepts"`, '
+                'or create the concept with `schist add-concept` first.',
                 file=sys.stderr,
             )
             sys.exit(1)
@@ -936,8 +1009,13 @@ def schema(args, vault_path: str, db_path: str):
         # parsing the file here as well was a read whose result was
         # discarded — the third read of default.yaml per `schema --validate`
         # invocation that #583 counted.
-        with open(schema_path) as f:
-            cfg = yaml.safe_load(f)
+        try:
+            with open(schema_path, encoding='utf-8') as f:
+                cfg = yaml.safe_load(f)
+        except UnicodeDecodeError as e:
+            print(f'Error: could not read {schema_path}: not UTF-8 text ({e})',
+                  file=sys.stderr)
+            sys.exit(1)
         print(yaml.dump(cfg, default_flow_style=False).rstrip())
         return
 
