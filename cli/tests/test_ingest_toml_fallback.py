@@ -180,3 +180,53 @@ def test_notes_without_a_leading_toml_block_are_still_indexed(tmp_path, monkeypa
     finally:
         conn.close()
     assert scope == "notes"
+
+
+# Whitespace before the opening fence: python-frontmatter strips the text
+# before it parses, so the block is read and its scope applies.
+_LEADING_WS = {
+    "blank line": "\n",
+    "two blank lines": "\n\n",
+    "two spaces": "  ",
+    "tab": "\t",
+    "no-break space": "\u00a0",
+}
+_LED_TEXT = '+++\ntitle = "T"\nscope = "private-lab"\n+++\nbody\n'
+
+
+@pytest.mark.parametrize("lead", _LEADING_WS.values(), ids=_LEADING_WS.keys())
+def test_toml_block_led_by_whitespace_keeps_its_scope(tmp_path, lead):
+    conn = _ingest(tmp_path, {"notes/2026-06-08-case.md": lead + _LED_TEXT})
+    try:
+        rows = conn.execute("SELECT scope, title FROM docs").fetchall()
+    finally:
+        conn.close()
+    assert rows == [("private-lab", "T")]
+
+
+@pytest.mark.parametrize("lead", _LEADING_WS.values(), ids=_LEADING_WS.keys())
+def test_toml_block_led_by_whitespace_keeps_its_scope_without_toml_package(tmp_path, lead):
+    conn, err = _ingest_without_toml_package(
+        tmp_path, {"notes/2026-06-08-case.md": lead + _LED_TEXT},
+    )
+    try:
+        rows = conn.execute("SELECT scope, title FROM docs").fetchall()
+    finally:
+        conn.close()
+    assert rows == [("private-lab", "T")]
+    assert "skipping" not in err
+
+
+def test_whitespace_led_toml_block_is_skipped_when_no_handler_covers_it(tmp_path, monkeypatch, capsys):
+    import frontmatter
+
+    monkeypatch.setattr(frontmatter, "handlers", [
+        h for h in frontmatter.handlers
+        if not (h.START_DELIMITER or "").startswith("+")
+    ])
+    conn = _ingest(tmp_path, {"notes/2026-06-08-case.md": "\n" + _LED_TEXT})
+    try:
+        assert conn.execute("SELECT count(*) FROM docs").fetchone() == (0,)
+    finally:
+        conn.close()
+    assert "skipping" in capsys.readouterr().err

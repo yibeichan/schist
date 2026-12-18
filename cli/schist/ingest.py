@@ -4,7 +4,13 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-"""schist ingestion — parse markdown vault into SQLite."""
+"""schist ingestion — parse markdown vault into SQLite.
+
+Importing this module registers a tomllib handler for `+++` frontmatter in
+python-frontmatter's process-wide `frontmatter.handlers` list. That handler
+cannot write TOML (`export` raises). Nothing in schist is affected: every
+`frontmatter.dumps` call builds a fresh `Post`, which falls back to YAML.
+"""
 
 import argparse
 import contextlib
@@ -1353,14 +1359,20 @@ def _ingest_into(conn: sqlite3.Connection, vault: Path, schema_path: Path) -> in
             raw_text = md_file.read_text(encoding='utf-8')
             patched_text = patch_frontmatter_flow_hashtags(raw_text)
             post = frontmatter.loads(patched_text)
-            if post.handler is None and _TOML_FENCE_RE.match(patched_text.strip()):
-                # No handler read the leading `+++` block, so its `scope`
-                # (and every other key) would be dropped and the note filed
-                # under its directory's wider default. Fail closed, as for
-                # an invalid block.
+            if (
+                _TOML_FENCE_RE.match(patched_text.strip())
+                and frontmatter.detect_format(patched_text.strip(), frontmatter.handlers) is None
+            ):
+                # python-frontmatter parses the stripped text, so detect on
+                # that (post.handler is detected on the unstripped text and
+                # is None for a block led by whitespace that was read fine).
+                # No handler covers the leading `+++` block, so its `scope`
+                # (and every other key) was dropped and the note would be
+                # filed under its directory's wider default. Fail closed, as
+                # for an invalid block.
                 raise TomlDecodeError(
-                    'no TOML frontmatter handler is registered, so the '
-                    'leading +++ block was not read'
+                    'no frontmatter handler covers the leading +++ block, so '
+                    'its keys were not read'
                 )
             meta = post.metadata
             # docs.body and the connections come from one text,

@@ -257,8 +257,10 @@ lines of three or more `+`; ingest reads its keys with the standard library's
 `tomllib`, whether or not the optional `toml` package is installed. A block that
 is not valid TOML skips the note, as invalid YAML does: ingest does not index it
 under the default scope of its directory, which may be wider than the `scope`
-the block declared. A leading `+++` block that no frontmatter handler read also
-skips the note.
+the block declared. If no frontmatter handler covers a leading `+++` block, the note is
+skipped too. An unclosed `+++` or `---` block, or one preceded by a UTF-8 byte
+order mark, is still not read as frontmatter, and its note is filed under its
+directory's default scope.
 `schema/frontmatter-boundary-parity.json` pins this rule in the CLI and the MCP
 server.
 

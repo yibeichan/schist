@@ -3379,9 +3379,9 @@ const TOML_CONCEPT_WORD = /(?<![A-Za-z0-9_-])concept(?![A-Za-z0-9_-])/i;
 
 /**
  * Whether a line of a TOML frontmatter block could set the top-level `concept`
- * key, so the file may claim a concept slug. ingest reads the block with
- * python-frontmatter's `toml` handler, which is not a conforming TOML reader:
- * it stores a dotted key that ends in `concept` and has a multi-line value at
+ * key, so the file may claim a concept slug. Ingest now reads the block with
+ * tomllib; older ingest environments used python-frontmatter's `toml`
+ * handler, which is not a conforming TOML reader: it stored a dotted key that ends in `concept` and has a multi-line value at
  * the top level (`x.concept = """a` newline `b"""` gives `{"x": {}, "concept":
  * "a\nb"}`), and it accepts an empty first key part (`.concept = 1`,
  * `"".concept = 1`). A scanner that looks only at the first key part misses
@@ -3486,8 +3486,8 @@ async function readConceptKey(vaultRoot: string, rel: string, stemPath: string =
     if (/^-{3,}$/.test(lines[0].trim())) metadata = yamlLoad(lines.slice(1, -1).join("\n"));
     else if (lines[0].trim() === "{") metadata = JSON.parse(header);
     else if (/^\+{3,}$/.test(lines[0].trim())) {
-      // python-frontmatter reads a TOML block only when its `toml` package is
-      // installed in the ingest environment. A block with no line that could
+      // Ingest reads a TOML block with tomllib, and older ingest environments
+      // only when the `toml` package was installed. A block with no line that could
       // set the top-level `concept` key claims nothing either way; any line
       // that could (see tomlLineMayClaimConcept) keeps the throw so the file counts
       // as a claimant. The word in a value, a comment or a longer key does not.
