@@ -548,6 +548,9 @@ class TestKeyOutputEncoding:
         import sys
         from pathlib import Path
 
+        # LC_ALL=C alone does not reproduce: Python 3.7+ coerces a C locale to
+        # UTF-8, so coercion and UTF-8 mode are switched off and stdout is
+        # pinned to the requested encoding.
         env = {
             "PATH": os.environ["PATH"],
             "LC_ALL": "C",
@@ -600,4 +603,21 @@ class TestKeyOutputEncoding:
         res = self._run_cli("remove", "r\u00e9my", "--authorized-keys", str(ak))
         assert res.returncode == 0, res.stderr
         assert "No keys pinned to" in res.stdout.decode("ascii")
+        assert BLOB_A in ak.read_text(encoding="utf-8")
+
+    @needs_git
+    def test_add_message_escapes_unencodable_path(self, tmp_path):
+        from schist.sync import init_hub
+
+        hub = tmp_path / "hub.git"
+        init_hub(SimpleNamespace(name="test-vault", participant=["alpha"]), str(hub))
+        ak_dir = tmp_path / "caf\u00e9"
+        ak_dir.mkdir()
+        ak = ak_dir / "authorized_keys"
+        res = self._run_cli(
+            "add", "alpha", "--key", KEY_A,
+            "--hub-path", str(hub), "--authorized-keys", str(ak),
+        )
+        assert res.returncode == 0, res.stderr
+        assert "pinned to 'alpha'" in res.stdout.decode("ascii")
         assert BLOB_A in ak.read_text(encoding="utf-8")

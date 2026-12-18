@@ -1617,6 +1617,8 @@ def _ingest_into(conn: sqlite3.Connection, vault: Path, schema_path: Path) -> in
 
 
 def main() -> None:
+    from ._stdio import escape_unencodable_output
+    escape_unencodable_output()
     parser = argparse.ArgumentParser(description='Ingest markdown vault into SQLite')
     parser.add_argument('--vault', required=True, help='Path to vault root')
     parser.add_argument('--db', required=True, help='Path to SQLite database')

@@ -11,6 +11,8 @@ import math
 import os
 import sys
 
+from ._stdio import escape_unencodable_output
+
 
 def _seconds(value: str) -> float:
     """A finite, non-negative number of seconds. `nan` and `inf` parse as
@@ -93,22 +95,8 @@ def _accept_vault_options_after_subcommands(parser: argparse.ArgumentParser) -> 
             _accept_vault_options_after_subcommands(subparser)
 
 
-def _escape_unencodable_output() -> None:
-    """Show text the stream's codec cannot encode as backslash escapes.
-
-    Under an ASCII locale a print() of an identity, key comment or path with
-    non-ASCII characters otherwise aborts the command with UnicodeEncodeError
-    partway through its output. Text the codec can encode is unchanged, and
-    nothing read or parsed is affected: this only sets how output is written.
-    """
-    for stream in (sys.stdout, sys.stderr):
-        reconfigure = getattr(stream, 'reconfigure', None)
-        if reconfigure is not None:
-            reconfigure(errors='backslashreplace')
-
-
 def main():
-    _escape_unencodable_output()
+    escape_unencodable_output()
     fast = _lock_hold_args(sys.argv[1:])
     if fast is not None:
         from . import lock_cmd

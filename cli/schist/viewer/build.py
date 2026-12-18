@@ -288,6 +288,8 @@ def write_site(db_path: Path, out_dir: Path, *, check_source=None) -> dict:
 
 
 def main(argv: list[str] | None = None):
+    from schist._stdio import escape_unencodable_output
+    escape_unencodable_output()
     parser = argparse.ArgumentParser(
         description="Build schist static viewer assets from vault SQLite db"
     )

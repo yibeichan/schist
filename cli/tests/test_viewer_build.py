@@ -1263,3 +1263,47 @@ class TestSchistBuildCommand:
         self._run(str(REPO_ROOT / "viewer" / "build.py"), "--db", str(db), "--out", str(via_shim))
         for name in ("graph.json", "search-index.json", "index.html"):
             assert (via_shim / name).read_bytes() == (via_cli / name).read_bytes()
+
+
+class TestBuildOutputEncoding:
+    """#991: `python -m schist.viewer.build` must not abort when stdout cannot
+    encode a character in the --out path it reports."""
+
+    def test_module_entry_point_escapes_unencodable_out_path(self, tmp_path):
+        import os
+        import subprocess
+        import sys
+        from pathlib import Path
+
+        import schist
+
+        db = tmp_path / "schist.db"
+        schema = Path(schist.__file__).parent / "schema.sql"
+        conn = sqlite3.connect(db)
+        conn.executescript(schema.read_text(encoding="utf-8"))
+        conn.commit()
+        conn.close()
+
+        out_dir = tmp_path / "caf\u00e9"
+        # LC_ALL=C alone does not reproduce: Python 3.7+ coerces a C locale to
+        # UTF-8, so coercion and UTF-8 mode are switched off and stdout is
+        # pinned to ASCII.
+        env = {
+            "PATH": os.environ["PATH"],
+            "LC_ALL": "C",
+            "LANG": "C",
+            "PYTHONCOERCECLOCALE": "0",
+            "PYTHONUTF8": "0",
+            "PYTHONIOENCODING": "ascii",
+            "PYTHONPATH": str(Path(schist.__file__).resolve().parents[1]),
+            "PYTHONDONTWRITEBYTECODE": "1",
+        }
+        res = subprocess.run(
+            [sys.executable, "-m", "schist.viewer.build",
+             "--db", str(db), "--out", str(out_dir)],
+            env=env, capture_output=True,
+        )
+        assert res.returncode == 0, res.stderr
+        out = res.stdout.decode("ascii")
+        assert "index.html" in out and "caf\\" in out
+        assert (out_dir / "index.html").is_file()
