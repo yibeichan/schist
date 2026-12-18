@@ -20,14 +20,49 @@ from pathlib import Path
 import frontmatter
 import yaml
 
-try:
-    # python-frontmatter reads `+++` blocks only when the optional `toml`
-    # package is installed; an invalid block raises its decode error, which
-    # skips the note like invalid YAML does.
-    from toml import TomlDecodeError
-except ImportError:  # pragma: no cover — without toml, `+++` blocks are never parsed.
-    class TomlDecodeError(Exception):  # type: ignore[no-redef]
-        pass
+import tomllib
+from frontmatter.default_handlers import BaseHandler as _FrontmatterBaseHandler
+
+TomlDecodeError = tomllib.TOMLDecodeError
+
+
+class _TomlFrontmatterHandler(_FrontmatterBaseHandler):
+    """Reads a `+++` TOML block with the standard library's tomllib.
+
+    python-frontmatter ships a TOML handler only when the optional `toml`
+    package is importable, and schist does not depend on it. Without a
+    handler a `+++` block is never parsed: its `scope` is lost and the note
+    is filed under its directory's default, which can be wider. An invalid
+    block raises TomlDecodeError, which skips the note like invalid YAML.
+    Same boundary rule as python-frontmatter's own handler.
+    """
+
+    FM_BOUNDARY = re.compile(r"^\+{3,}\s*$", re.MULTILINE)
+    START_DELIMITER = END_DELIMITER = "+++"
+
+    def load(self, fm, **kwargs):
+        return tomllib.loads(fm, **kwargs)
+
+    def export(self, metadata, **kwargs):
+        raise NotImplementedError("schist does not write TOML frontmatter")
+
+
+def _register_toml_frontmatter_handler() -> None:
+    """Make `frontmatter.loads` parse `+++` blocks with tomllib, replacing
+    python-frontmatter's `toml`-based handler when that package is installed,
+    so a note reads the same on every install."""
+    kept = [
+        h for h in frontmatter.handlers
+        if h.__class__.__name__ != 'TOMLHandler'
+        and not isinstance(h, _TomlFrontmatterHandler)
+    ]
+    frontmatter.handlers[:] = kept + [_TomlFrontmatterHandler()]
+
+
+_register_toml_frontmatter_handler()
+
+# A note that opens with a `+++` line (python-frontmatter's TOML boundary).
+_TOML_FENCE_RE = _TomlFrontmatterHandler.FM_BOUNDARY
 
 try:
     from .env_utils import env_flag
@@ -1318,6 +1353,15 @@ def _ingest_into(conn: sqlite3.Connection, vault: Path, schema_path: Path) -> in
             raw_text = md_file.read_text(encoding='utf-8')
             patched_text = patch_frontmatter_flow_hashtags(raw_text)
             post = frontmatter.loads(patched_text)
+            if post.handler is None and _TOML_FENCE_RE.match(patched_text.strip()):
+                # No handler read the leading `+++` block, so its `scope`
+                # (and every other key) would be dropped and the note filed
+                # under its directory's wider default. Fail closed, as for
+                # an invalid block.
+                raise TomlDecodeError(
+                    'no TOML frontmatter handler is registered, so the '
+                    'leading +++ block was not read'
+                )
             meta = post.metadata
             # docs.body and the connections come from one text,
             # connection_body, not python-frontmatter's post.content: its
