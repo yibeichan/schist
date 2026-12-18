@@ -3876,4 +3876,113 @@ class TestRebuildIndexStampAndCorruptLive:
             conn.close()
         assert db.with_name(db.name + ".ingested-head").read_text().strip() == head
         assert [p.name for p in db.parent.iterdir() if ".new" in p.name] == []
-        assert "unreadable" in capsys.readouterr().err
+        assert "corrupt" in capsys.readouterr().err
+        # The unreadable file is kept, not destroyed.
+        kept = [p for p in db.parent.iterdir() if ".db.bak." in p.name]
+        assert len(kept) == 1
+        assert kept[0].read_bytes().startswith(b"this is not a sqlite")
+
+
+class TestRebuildIndexKeepsLiveIndexOnRecoverableErrors:
+    """The live index (and its concept aliases, which exist only there) must
+    survive every failure that does not prove the live file is corrupt."""
+
+    @staticmethod
+    def _seed(tmp_path):
+        import sqlite3
+        from schist.sync import _rebuild_index
+
+        vault, db, _ = _git_vault(tmp_path)
+        (vault / "concepts").mkdir()
+        for slug in ("backprop", "backpropagation"):
+            (vault / "concepts" / f"{slug}.md").write_text(
+                f"---\nconcept: {slug}\ntitle: {slug}\n---\n\nBody.\n"
+            )
+        _rebuild_index(str(vault), str(db))
+        conn = sqlite3.connect(db)
+        conn.execute(
+            "INSERT INTO concept_aliases (duplicate_slug, canonical_slug, reason, created_by) "
+            "VALUES ('backprop', 'backpropagation', 'short form', 'tester')"
+        )
+        conn.commit()
+        conn.close()
+        return vault, db
+
+    @staticmethod
+    def _aliases(db):
+        import sqlite3
+        conn = sqlite3.connect(db)
+        try:
+            return conn.execute("SELECT duplicate_slug FROM concept_aliases").fetchall()
+        finally:
+            conn.close()
+
+    @staticmethod
+    def _no_litter(db):
+        assert [p.name for p in db.parent.iterdir() if ".new" in p.name or ".bak" in p.name] == []
+
+    @pytest.mark.parametrize("msg", ["disk I/O error", "database or disk is full",
+                                     "no such column: reason", "unable to open database file",
+                                     "database is locked"])
+    def test_operational_errors_keep_the_live_index(self, tmp_path, monkeypatch, msg):
+        import sqlite3
+        from schist import sync as sync_mod
+
+        vault, db = self._seed(tmp_path)
+
+        def boom(*a, **k):
+            raise sqlite3.OperationalError(msg)
+
+        monkeypatch.setattr(sync_mod, "_preserve_side_tables", boom)
+        sync_mod._rebuild_index(str(vault), str(db))
+
+        assert self._aliases(db) == [("backprop",)]
+        self._no_litter(db)
+
+    def test_ingest_failure_cleans_every_staging_sidecar(self, tmp_path, monkeypatch):
+        from schist import sqlite_query as sq
+        from schist import sync as sync_mod
+
+        vault, db = self._seed(tmp_path)
+
+        def fail_after_litter(vault_path, dbp):
+            for suffix in ("", "-wal", "-shm", ".ingested-head", ".lock"):
+                Path(dbp + suffix).write_text("x")
+            raise RuntimeError("ingest blew up")
+
+        monkeypatch.setattr(sq, "_run_ingest", fail_after_litter)
+        sync_mod._rebuild_index(str(vault), str(db))
+
+        assert self._aliases(db) == [("backprop",)]
+        self._no_litter(db)
+
+    def test_backup_move_failure_keeps_the_live_index(self, tmp_path, monkeypatch):
+        from schist import sync as sync_mod
+
+        vault, db = self._seed(tmp_path)
+
+        def boom(src, dst):
+            raise OSError("nfs hiccup")
+
+        monkeypatch.setattr(sync_mod, "_move_db_with_wal", boom)
+        sync_mod._rebuild_index(str(vault), str(db))
+
+        assert self._aliases(db) == [("backprop",)]
+        self._no_litter(db)
+
+    def test_swap_failure_restores_the_previous_index(self, tmp_path, monkeypatch):
+        from schist import sync as sync_mod
+
+        vault, db = self._seed(tmp_path)
+        real = sync_mod._move_db_with_wal
+
+        def fail_staging_move(src, dst):
+            if src.name.endswith(".db.new"):
+                raise OSError("nfs hiccup")
+            real(src, dst)
+
+        monkeypatch.setattr(sync_mod, "_move_db_with_wal", fail_staging_move)
+        sync_mod._rebuild_index(str(vault), str(db))
+
+        assert self._aliases(db) == [("backprop",)]
+        self._no_litter(db)

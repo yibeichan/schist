@@ -2206,6 +2206,30 @@ def _adopt_staging_stamp(staging: Path, db: Path) -> None:
         pass
 
 
+def _live_index_is_corrupt(db: Path) -> bool:
+    """True only if `db` itself is corrupt or not a database.
+
+    Probes the live file on its own (read-only `PRAGMA quick_check`) instead
+    of trusting the exception that sent us here, which may have come from the
+    staging side. sqlite3 raises a plain DatabaseError for SQLITE_CORRUPT and
+    SQLITE_NOTADB and an OperationalError (a subclass) for I/O errors, a full
+    disk, a missing column, locks and open failures, so the class of the
+    probe's exception decides; no message matching.
+    """
+    import sqlite3
+    try:
+        conn = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=5)
+        try:
+            rows = conn.execute("PRAGMA quick_check").fetchall()
+        finally:
+            conn.close()
+    except sqlite3.OperationalError:
+        return False
+    except sqlite3.DatabaseError:
+        return True
+    return rows != [("ok",)]
+
+
 def _rebuild_index(vault_path: str, db_path: str) -> None:
     """Rebuild the index with `reindex_lock` held across the backup move, the
     ingest and the restore, so no other rebuilder sees the index missing or
@@ -2276,6 +2300,7 @@ def _rebuild_index_locked(vault_path: str, db_path: str) -> None:
             )
         return
 
+    keep_backup = False
     if db.exists():
         import sqlite3
         try:
@@ -2291,12 +2316,24 @@ def _rebuild_index_locked(vault_path: str, db_path: str) -> None:
                     file=sys.stderr,
                 )
                 return
-            # The previous index is unreadable (corrupt, or not a database).
-            # Replacing it is the point of a rebuild, so swap anyway. Its
-            # concept aliases cannot be recovered; the old file is kept at
-            # .bak until the swap succeeds, and is then removed below.
+            if not _live_index_is_corrupt(db):
+                # I/O error, full disk, a shape mismatch, a flaky mount: the
+                # live index is probably fine and its concept aliases exist
+                # nowhere else, so keep it and try again next time.
+                _discard_staging(staging)
+                print(
+                    f"Warning: index rebuild skipped — could not carry concept "
+                    f"aliases forward; previous index left in place: {e}",
+                    file=sys.stderr,
+                )
+                return
+            # The previous index is corrupt or not a database. Replacing it is
+            # the point of a rebuild, so swap anyway. Its aliases cannot be
+            # read; the old file is kept as .bak.<timestamp> (not removed
+            # below) in case the classification was wrong.
+            keep_backup = True
             print(
-                f"Warning: previous index unreadable ({e}); rebuilt without "
+                f"Warning: previous index is corrupt ({e}); rebuilt without "
                 f"its concept aliases.",
                 file=sys.stderr,
             )
@@ -2334,7 +2371,16 @@ def _rebuild_index_locked(vault_path: str, db_path: str) -> None:
     # freshness on an index that predates the stamped commit.
     _adopt_staging_stamp(staging, db)
     _discard_staging(staging)
-    _unlink_db_with_wal(backup)
+    if keep_backup:
+        import time
+        kept = backup.with_name(f"{backup.name}.{time.strftime('%Y%m%dT%H%M%S')}")
+        try:
+            _move_db_with_wal(backup, kept)
+            print(f"Previous index kept at {kept}", file=sys.stderr)
+        except OSError:
+            pass  # still at .bak; the next rebuild clears it
+    else:
+        _unlink_db_with_wal(backup)
 
 
 # Side tables that live in schist.db but are not populated by ingest.py.
