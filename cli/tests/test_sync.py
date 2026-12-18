@@ -1505,7 +1505,10 @@ class TestMoveDbWithWalAtomicity:
         sync._rebuild_index(vault, db_path)
         monkeypatch.undo()
 
-        assert "rebuild skipped (backup failed)" in capsys.readouterr().err
+        # The ingest itself now succeeds into staging; it is the swap that
+        # cannot proceed once the backup move fails, so the warning names the
+        # swap rather than the rebuild.
+        assert "index swap skipped (backup failed)" in capsys.readouterr().err
         conn = sqlite3.connect(db_path)
         try:
             after = conn.execute("SELECT id FROM docs ORDER BY id").fetchall()
@@ -1859,11 +1862,16 @@ class TestUtf8FileIoUnderAsciiLocale:
 
 
 def test_rebuild_index_leaves_live_db_on_lock_contention(tmp_path, monkeypatch):
-    """#354 review (MAJOR): after _rebuild_index moves the old index to
-    backup, a concurrent writer can create and own a fresh DB at db_path. If
-    our heal ingest then loses the lock race, the stale backup must NOT be
-    restored over the live DB — doing so lands the writer's commit in an
-    unlinked inode and vanishes its index (#330)."""
+    """#354 review (MAJOR): a concurrent writer that owns the live DB must
+    never be clobbered by our rebuild — doing so lands the writer's commit in
+    an unlinked inode and vanishes its index (#330).
+
+    The original form of this hazard is now unreachable: the rebuild builds
+    into a staging DB and no longer moves the live one aside, so there is no
+    window in which a writer can take over a vacated db_path and no stale
+    backup to restore over it. The guarantee still needs a test, so writer B
+    here owns db_path throughout and the assertion is that a lock-failed
+    rebuild leaves it exactly as B left it."""
     import sqlite3
 
     from schist import sqlite_query as sq
@@ -1877,13 +1885,14 @@ def test_rebuild_index_leaves_live_db_on_lock_contention(tmp_path, monkeypatch):
     stale.close()
 
     def _writer_b_then_lock(vault_path, dbp):
-        # Concurrent writer B lands a fresh DB at db_path...
-        b = sqlite3.connect(dbp)
+        # Concurrent writer B owns the live DB...
+        b = sqlite3.connect(db_path)
+        b.execute("DROP TABLE IF EXISTS docs")
         b.execute("CREATE TABLE docs (id TEXT PRIMARY KEY)")
         b.execute("INSERT INTO docs VALUES ('b-fresh')")
         b.commit()
         b.close()
-        # ...and our heal ingest loses the race with a lock.
+        # ...and our ingest loses the race with a lock.
         raise sqlite3.OperationalError("database is locked")
 
     monkeypatch.setattr(sq, "_run_ingest", _writer_b_then_lock)
@@ -3734,3 +3743,65 @@ def test_lock_seconds_reject_non_finite_and_negative(value):
     with pytest.raises(argparse.ArgumentTypeError):
         cli_main._seconds(value)
     assert cli_main._lock_hold_args(["--vault", "v", "lock", "hold", "--timeout", value]) is None
+
+
+def test_rebuild_keeps_live_index_readable_during_ingest(tmp_path, monkeypatch):
+    """The live index must stay queryable at db_path for the whole ingest.
+
+    Before the staging rebuild, `_rebuild_index` renamed db_path to .db.bak
+    and ingested into the live name, so for the length of the ingest every
+    reader that did not hold reindex_lock — notably the MCP server, which
+    opens the DB read-only on each call — opened either a missing file or a
+    schema-only DB and got an empty result set with no error. An empty
+    result is indistinguishable from "nothing matches", so a vault-wide
+    search silently returned nothing while the rebuild ran.
+    """
+    import sqlite3
+
+    from schist import sqlite_query as sq
+    from schist import sync as sync_mod
+
+    db_path = tmp_path / "schist.db"
+    live = sqlite3.connect(db_path)
+    live.execute("CREATE TABLE docs (id TEXT PRIMARY KEY)")
+    live.execute("INSERT INTO docs VALUES ('live')")
+    live.commit()
+    live.close()
+
+    seen: dict = {}
+
+    def _peek_then_build(vault_path, dbp):
+        # What a concurrent reader sees at the live path mid-ingest.
+        seen["live_exists"] = db_path.exists()
+        if db_path.exists():
+            reader = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+            try:
+                seen["live_rows"] = {r[0] for r in reader.execute("SELECT id FROM docs")}
+            except sqlite3.DatabaseError as e:
+                seen["live_rows"] = f"ERROR {e}"
+            finally:
+                reader.close()
+        # The rebuild must hand us a path that is not the live one.
+        seen["ingest_target_is_live"] = Path(dbp) == db_path
+        new = sqlite3.connect(dbp)
+        new.execute("CREATE TABLE docs (id TEXT PRIMARY KEY)")
+        new.execute("INSERT INTO docs VALUES ('rebuilt')")
+        new.commit()
+        new.close()
+
+    monkeypatch.setattr(sq, "_run_ingest", _peek_then_build)
+
+    sync_mod._rebuild_index(str(tmp_path / "vault"), str(db_path))
+
+    assert seen["ingest_target_is_live"] is False, "ingest still targets the live DB path"
+    assert seen["live_exists"] is True, "live index disappeared during the ingest"
+    assert seen["live_rows"] == {"live"}, f"reader saw {seen['live_rows']!r}, not the live index"
+
+    # And the new index is in place once the rebuild returns.
+    after = sqlite3.connect(db_path)
+    try:
+        assert {r[0] for r in after.execute("SELECT id FROM docs")} == {"rebuilt"}
+    finally:
+        after.close()
+    assert not (tmp_path / "schist.db.new").exists(), "staging file left behind"
+    assert not (tmp_path / "schist.db.bak").exists(), "backup left behind"

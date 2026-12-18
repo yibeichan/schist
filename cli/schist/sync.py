@@ -2185,74 +2185,96 @@ def _rebuild_index(vault_path: str, db_path: str) -> None:
 
 
 def _rebuild_index_locked(vault_path: str, db_path: str) -> None:
-    """Delete existing SQLite and re-ingest from markdown files.
+    """Re-ingest from markdown into a staging DB, then swap it into place.
 
-    Uses rename-on-success: old DB is only removed after ingest succeeds.
-    Before dropping the backup, the `concept_aliases` side table is copied
-    forward into the new DB — it lives alongside docs/concepts/edges in
-    schist.db but is not rebuilt from markdown, so on the commit-path
-    rebuild it survives naturally (ingest.py runs against the existing DB).
-    Here we rename the whole file, so the copy is the only thing keeping
-    its rows alive.
+    Build-then-swap, not swap-then-build. The ingest writes to
+    `schist.db.new` while the previous index stays queryable at `db_path`;
+    only the final swap takes the live name offline, and that is two group
+    renames with no I/O between them.
 
-    All file moves/removals go through the WAL-aware helpers above; with the
-    DB in WAL mode (#254) the -wal sibling can hold the entire index, and
-    handling only the main file silently loses or corrupts it.
+    This is what keeps readers honest. `reindex_lock` serializes rebuilders,
+    but ordinary readers do not take it — the MCP server opens the DB
+    read-only on every call — so while an in-place ingest ran they opened
+    either a missing file or a schema-only DB. A missing file raises, but a
+    schema-only DB answers every query with zero rows and no error, which is
+    indistinguishable from "nothing matches": a vault-wide search quietly
+    returned nothing for the length of the rebuild. Building off to one side
+    removes the window rather than documenting it.
+
+    A failed ingest now needs no restore: the live index was never moved, so
+    there is nothing to put back. We drop the staging file and leave the
+    previous index exactly where it was.
+
+    `concept_aliases` is copied forward because it lives in schist.db but is
+    not rebuilt from markdown. It is copied out of the live DB into staging
+    before the swap, so the index is already complete when it becomes visible.
+
+    All file moves and removals go through the WAL-aware helpers above; with
+    the DB in WAL mode (#254) the -wal sibling can hold the entire index, so
+    the three names must travel as a unit.
     """
     db = Path(db_path)
-    backup = None
-    if db.exists():
-        backup = db.with_suffix(".db.bak")
-        # Clear any stale backup first — a leftover .bak-wal from an earlier
-        # crashed rebuild would otherwise pair with the fresh backup and be
-        # replayed into it.
-        _unlink_db_with_wal(backup)
-        try:
-            _move_db_with_wal(db, backup)
-        except OSError as e:
-            # The backup move rolled itself back, so the existing index is
-            # still intact at db_path. Abort rather than proceed to an ingest
-            # that would overwrite it with no recoverable backup.
-            print(f"Warning: index rebuild skipped (backup failed): {e}", file=sys.stderr)
-            return
+    staging = db.with_suffix(".db.new")
+    backup = db.with_suffix(".db.bak")
+
+    # Clear leftovers from an earlier crashed rebuild at both names: a stray
+    # -wal is silently replayed into whatever main DB next appears beside it.
+    _unlink_db_with_wal(staging)
+    _unlink_db_with_wal(backup)
 
     from .sqlite_query import _is_db_locked_error, _run_ingest
 
     try:
-        _run_ingest(vault_path, db_path)
-        if backup and backup.exists():
-            _preserve_side_tables(backup, db)
-            _unlink_db_with_wal(backup)
+        # Keyed on the staging name, so this takes a second, uncontended
+        # reindex_lock. Serialization against the commit-path ingest is
+        # unaffected: the caller holds the db_path lock across the whole
+        # rebuild, and that is the one every other writer contends for.
+        _run_ingest(vault_path, str(staging))
     except Exception as e:
-        # A locked-DB failure means another writer created and now owns a
-        # fresh DB at db_path after we moved the old one aside. Clobbering it
-        # with the stale backup would land that writer's commit in an
-        # unlinked inode and silently vanish its completed index (#330) — the
-        # same hazard the _run_ingest unlink-skip guards. Leave the live DB
-        # (and the backup, cleared by the next rebuild) untouched.
-        if backup and backup.exists() and _is_db_locked_error(e):
+        _unlink_db_with_wal(staging)
+        if _is_db_locked_error(e):
+            # Another writer owns the DB. Nothing of ours is in its way.
             print(
-                f"Warning: index rebuild skipped — DB busy, another writer "
-                f"owns it; last-good backup left at {backup}: {e}",
+                f"Warning: index rebuild skipped — DB busy, another writer owns it: {e}",
                 file=sys.stderr,
             )
+        else:
+            print(
+                f"Warning: index rebuild failed; previous index left in place: {e}",
+                file=sys.stderr,
+            )
+        return
+
+    if db.exists():
+        _preserve_side_tables(db, staging)
+
+        try:
+            _move_db_with_wal(db, backup)
+        except OSError as e:
+            # The move rolled itself back, so the previous index is intact at
+            # db_path. Drop the staging build rather than leave it orphaned.
+            _unlink_db_with_wal(staging)
+            print(f"Warning: index swap skipped (backup failed): {e}", file=sys.stderr)
             return
-        # Restore backup so user keeps old (stale) index rather than none.
-        # Remove anything the failed ingest left at the live name first so
-        # its -wal can't be replayed into the restored backup.
-        if backup and backup.exists():
-            _unlink_db_with_wal(db)
+
+    try:
+        _move_db_with_wal(staging, db)
+    except OSError as e:
+        # The swap rolled itself back, so the new index is still at the
+        # staging name and db_path is empty. Put the previous one back.
+        if backup.exists():
             try:
                 _move_db_with_wal(backup, db)
             except OSError as restore_err:
-                # Restore itself failed but rolled back, so the good index is
-                # still at the backup path — tell the user where it is rather
-                # than dying with a traceback.
                 print(
                     f"Warning: index restore failed; last-good DB left at {backup}: {restore_err}",
                     file=sys.stderr,
                 )
-        print(f"Warning: index rebuild failed: {e}", file=sys.stderr)
+        _unlink_db_with_wal(staging)
+        print(f"Warning: index swap failed: {e}", file=sys.stderr)
+        return
+
+    _unlink_db_with_wal(backup)
 
 
 # Side tables that live in schist.db but are not populated by ingest.py.
