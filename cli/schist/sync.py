@@ -2218,7 +2218,9 @@ def _live_index_is_corrupt(db: Path) -> bool:
     """
     import sqlite3
     try:
-        conn = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=5)
+        conn = sqlite3.connect(
+            Path(db).resolve().as_uri() + "?mode=ro", uri=True, timeout=5
+        )
         try:
             rows = conn.execute("PRAGMA quick_check").fetchall()
         finally:

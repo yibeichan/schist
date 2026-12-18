@@ -3986,3 +3986,28 @@ class TestRebuildIndexKeepsLiveIndexOnRecoverableErrors:
 
         assert self._aliases(db) == [("backprop",)]
         self._no_litter(db)
+
+    @pytest.mark.parametrize("dirname", ["odd%20name", "odd?name#frag"])
+    def test_corrupt_index_is_replaced_under_a_path_with_uri_characters(
+        self, tmp_path, dirname
+    ):
+        """A path with `%`, `?` or `#` must not turn the corruption probe into
+        an OperationalError (which reads as "not corrupt" and skips forever)."""
+        import shutil
+        import sqlite3
+        from schist.sync import _rebuild_index
+
+        vault, db, _ = _git_vault(tmp_path)
+        odd = tmp_path / dirname
+        odd.mkdir()
+        odd_db = odd / "schist.db"
+        odd_db.write_bytes(b"this is not a sqlite database " * 50)
+        shutil.rmtree(vault / ".schist")
+
+        _rebuild_index(str(vault), str(odd_db))
+
+        conn = sqlite3.connect(odd_db)
+        try:
+            assert conn.execute("SELECT count(*) FROM docs").fetchone()[0] == 1
+        finally:
+            conn.close()
