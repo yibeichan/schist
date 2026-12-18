@@ -2175,6 +2175,37 @@ def _move_db_with_wal(src: Path, dst: Path) -> None:
         raise
 
 
+def _discard_staging(staging: Path) -> None:
+    """Remove a staging build and every sidecar ingest left beside it: the
+    -wal/-shm files, the ingested-head stamp and the reindex lock file."""
+    from .ingest import ingested_head_path, reindex_lock_path
+    _unlink_db_with_wal(staging)
+    for p in (ingested_head_path(str(staging)), reindex_lock_path(str(staging))):
+        p.unlink(missing_ok=True)
+
+
+def _adopt_staging_stamp(staging: Path, db: Path) -> None:
+    """Make the live index's ingested-head stamp describe the staging build.
+
+    ingest records the stamp beside the file it wrote, so it sits at
+    `<staging>.ingested-head`. No staging stamp means ingest had no HEAD to
+    record (no git, or an empty repo); the live stamp is then removed rather
+    than left describing the previous index, because a stale stamp reads as a
+    real commit and "no stamp" is the honest value. Best effort, like the
+    stamp itself.
+    """
+    from .ingest import ingested_head_path
+    src = ingested_head_path(str(staging))
+    dst = ingested_head_path(str(db))
+    try:
+        if src.exists():
+            os.replace(src, dst)
+        else:
+            dst.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
 def _rebuild_index(vault_path: str, db_path: str) -> None:
     """Rebuild the index with `reindex_lock` held across the backup move, the
     ingest and the restore, so no other rebuilder sees the index missing or
@@ -2219,7 +2250,7 @@ def _rebuild_index_locked(vault_path: str, db_path: str) -> None:
 
     # Clear leftovers from an earlier crashed rebuild at both names: a stray
     # -wal is silently replayed into whatever main DB next appears beside it.
-    _unlink_db_with_wal(staging)
+    _discard_staging(staging)
     _unlink_db_with_wal(backup)
 
     from .sqlite_query import _is_db_locked_error, _run_ingest
@@ -2231,7 +2262,7 @@ def _rebuild_index_locked(vault_path: str, db_path: str) -> None:
         # rebuild, and that is the one every other writer contends for.
         _run_ingest(vault_path, str(staging))
     except Exception as e:
-        _unlink_db_with_wal(staging)
+        _discard_staging(staging)
         if _is_db_locked_error(e):
             # Another writer owns the DB. Nothing of ours is in its way.
             print(
@@ -2246,14 +2277,36 @@ def _rebuild_index_locked(vault_path: str, db_path: str) -> None:
         return
 
     if db.exists():
-        _preserve_side_tables(db, staging)
+        import sqlite3
+        try:
+            _preserve_side_tables(db, staging)
+        except sqlite3.DatabaseError as e:
+            if _is_db_locked_error(e):
+                # A live reader or writer holds the old index; it may be
+                # perfectly good, so leave it alone and try again next time.
+                _discard_staging(staging)
+                print(
+                    f"Warning: index rebuild skipped — previous index busy, "
+                    f"could not carry concept aliases forward: {e}",
+                    file=sys.stderr,
+                )
+                return
+            # The previous index is unreadable (corrupt, or not a database).
+            # Replacing it is the point of a rebuild, so swap anyway. Its
+            # concept aliases cannot be recovered; the old file is kept at
+            # .bak until the swap succeeds, and is then removed below.
+            print(
+                f"Warning: previous index unreadable ({e}); rebuilt without "
+                f"its concept aliases.",
+                file=sys.stderr,
+            )
 
         try:
             _move_db_with_wal(db, backup)
         except OSError as e:
             # The move rolled itself back, so the previous index is intact at
             # db_path. Drop the staging build rather than leave it orphaned.
-            _unlink_db_with_wal(staging)
+            _discard_staging(staging)
             print(f"Warning: index swap skipped (backup failed): {e}", file=sys.stderr)
             return
 
@@ -2270,10 +2323,17 @@ def _rebuild_index_locked(vault_path: str, db_path: str) -> None:
                     f"Warning: index restore failed; last-good DB left at {backup}: {restore_err}",
                     file=sys.stderr,
                 )
-        _unlink_db_with_wal(staging)
+        _discard_staging(staging)
         print(f"Warning: index swap failed: {e}", file=sys.stderr)
         return
 
+    # The stamp moves after the DB, deliberately. A crash between the two
+    # leaves the new index beside the old stamp, which only triggers a false
+    # "vault differs from recorded ingest" warning. The other order would
+    # leave the new stamp beside the old index and let a strict build pass
+    # freshness on an index that predates the stamped commit.
+    _adopt_staging_stamp(staging, db)
+    _discard_staging(staging)
     _unlink_db_with_wal(backup)
 
 

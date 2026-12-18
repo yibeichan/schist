@@ -3805,3 +3805,75 @@ def test_rebuild_keeps_live_index_readable_during_ingest(tmp_path, monkeypatch):
         after.close()
     assert not (tmp_path / "schist.db.new").exists(), "staging file left behind"
     assert not (tmp_path / "schist.db.bak").exists(), "backup left behind"
+
+
+def _git_vault(tmp_path: Path) -> tuple[Path, Path, str]:
+    """A git vault with one note and one commit; returns (vault, db, HEAD)."""
+    import subprocess
+
+    vault = tmp_path / "vault"
+    (vault / "notes").mkdir(parents=True)
+    (vault / "notes" / "2026-01-01-seed.md").write_text(
+        "---\ntitle: seed\ndate: '2026-01-01'\nstatus: draft\n---\n\nSeed body.\n"
+    )
+    (vault / ".schist").mkdir()
+    git = ["git", "-c", "user.name=t", "-c", "user.email=t@example.com"]
+    subprocess.run(["git", "init", "-q"], cwd=vault, check=True)
+    subprocess.run(["git", "add", "notes"], cwd=vault, check=True)
+    subprocess.run([*git, "commit", "-q", "-m", "seed"], cwd=vault, check=True)
+    head = subprocess.run(
+        ["git", "rev-parse", "HEAD"], cwd=vault, check=True, capture_output=True, text=True
+    ).stdout.strip()
+    return vault, vault / ".schist" / "schist.db", head
+
+
+class TestRebuildIndexStampAndCorruptLive:
+    """Real ingest, no monkeypatching of _run_ingest."""
+
+    def test_rebuild_leaves_the_stamp_beside_the_live_index(self, tmp_path):
+        from schist.sync import _rebuild_index
+
+        vault, db, head = _git_vault(tmp_path)
+        # A stale stamp from an earlier index must be replaced, not kept.
+        stamp = db.with_name(db.name + ".ingested-head")
+        stamp.write_text("0" * 40 + "\n")
+
+        _rebuild_index(str(vault), str(db))
+
+        assert db.exists()
+        assert stamp.read_text().strip() == head
+        leftovers = sorted(p.name for p in db.parent.iterdir() if ".new" in p.name)
+        assert leftovers == [], f"staging leftovers: {leftovers}"
+
+    def test_rebuild_without_a_head_removes_the_stale_stamp(self, tmp_path):
+        import shutil
+        from schist.sync import _rebuild_index
+
+        vault, db, _ = _git_vault(tmp_path)
+        shutil.rmtree(vault / ".git")  # no HEAD to record any more
+        stamp = db.with_name(db.name + ".ingested-head")
+        stamp.write_text("0" * 40 + "\n")
+
+        _rebuild_index(str(vault), str(db))
+
+        assert db.exists()
+        assert not stamp.exists()
+        assert [p.name for p in db.parent.iterdir() if ".new" in p.name] == []
+
+    def test_corrupt_live_index_is_replaced_not_fatal(self, tmp_path, capsys):
+        import sqlite3
+        from schist.sync import _rebuild_index
+
+        vault, db, head = _git_vault(tmp_path)
+        db.write_bytes(b"this is not a sqlite database " * 50)
+
+        _rebuild_index(str(vault), str(db))  # must not raise
+
+        conn = sqlite3.connect(db)
+        try:
+            assert conn.execute("SELECT count(*) FROM docs").fetchone()[0] == 1
+        finally:
+            conn.close()
+        assert db.with_name(db.name + ".ingested-head").read_text().strip() == head
+        assert [p.name for p in db.parent.iterdir() if ".new" in p.name] == []
+        assert "unreadable" in capsys.readouterr().err
