@@ -85,7 +85,7 @@
       ]
     },
     "transformIgnorePatterns": [
-      "/node_modules/(?!(jsdom|@exodus/bytes|bcp-47|bcp-47-match|is-alphabetical|is-alphanumerical|is-decimal|parse5|parse5-parser-stream|entities)/)"
+      "/node_modules/(?!(jsdom|@exodus/bytes|bcp-47|bcp-47-match|is-alphabetical|is-alphanumerical|is-decimal|parse5|parse5-parser-stream|entities|character-entities)/)"
     ],
     "testPathIgnorePatterns": [
       "/node_modules/",
