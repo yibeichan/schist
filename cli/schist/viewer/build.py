@@ -29,6 +29,7 @@ import hashlib
 import json
 import re
 import sqlite3
+import sys
 from pathlib import Path
 
 INDEX_HTML = Path(__file__).parent / "index.html"
@@ -287,9 +288,25 @@ def write_site(db_path: Path, out_dir: Path, *, check_source=None) -> dict:
     return counts
 
 
+def _escape_unencodable_output() -> None:
+    """Write text the stream's codec cannot encode as backslash escapes.
+
+    The same setup as ``schist._stdio.escape_unencodable_output``, kept here
+    because ``viewer/build.py`` loads this file by path so that it runs with no
+    ``schist`` package (or another version of it) installed.
+    """
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if reconfigure is None:
+            continue
+        try:
+            reconfigure(errors="backslashreplace")
+        except (ValueError, OSError):
+            pass
+
+
 def main(argv: list[str] | None = None):
-    from schist._stdio import escape_unencodable_output
-    escape_unencodable_output()
+    _escape_unencodable_output()
     parser = argparse.ArgumentParser(
         description="Build schist static viewer assets from vault SQLite db"
     )
