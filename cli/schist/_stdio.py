@@ -20,6 +20,10 @@ def escape_unencodable_output() -> None:
     Python already writes stderr with backslashreplace unless the stream is
     configured strict (PYTHONIOENCODING=ascii:strict), so for stderr this only
     makes that behavior independent of the environment.
+
+    ``schist.viewer.build`` carries a copy of this body rather than importing
+    it, because the repo shim loads that file by path with no ``schist``
+    package installed. Change both together.
     """
     for stream in (sys.stdout, sys.stderr):
         reconfigure = getattr(stream, "reconfigure", None)

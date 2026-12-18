@@ -294,6 +294,11 @@ def _escape_unencodable_output() -> None:
     The same setup as ``schist._stdio.escape_unencodable_output``, kept here
     because ``viewer/build.py`` loads this file by path so that it runs with no
     ``schist`` package (or another version of it) installed.
+
+    Do not replace this copy with an import of ``schist._stdio``: that fails
+    under the repo shim, and
+    ``test_viewer_build.TestSchistBuildCommand.test_repo_shim_ignores_an_installed_schist_of_another_version``
+    is the test that catches it. Keep the two bodies in step.
     """
     for stream in (sys.stdout, sys.stderr):
         reconfigure = getattr(stream, "reconfigure", None)
