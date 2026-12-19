@@ -7,7 +7,7 @@ import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
 import { fileURLToPath } from "url";
-import { withVaultLock, VaultLockTimeout, VaultLockFailed, _resetVaultLockWarningForTests } from "../src/vault-lock.js";
+import { withVaultLock, helperWaitedOnLock, VaultLockTimeout, VaultLockFailed, _resetVaultLockWarningForTests } from "../src/vault-lock.js";
 import { localSchistWrapperScript, spawnHolder, tryLock } from "./local-schist-bin.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -113,6 +113,47 @@ test("acquire backstop: a helper that printed nothing is a retryable timeout tha
   expect(err.message).toMatch(/may be busy, or the helper slow to start/);
   expect(err.message).not.toMatch(/held by/);
   expect(ms).toBeLessThan(15000);
+}, 30000);
+
+test("helperWaitedOnLock: busy only when STARTED came at least half the timeout before the backstop (#964)", () => {
+  expect(helperWaitedOnLock(null, 7000, 2000)).toBe(false); // no STARTED
+  expect(helperWaitedOnLock(6500, 7000, 2000)).toBe(false); // waited 500 of 2000
+  expect(helperWaitedOnLock(6001, 7000, 2000)).toBe(false); // just under half
+  expect(helperWaitedOnLock(6000, 7000, 2000)).toBe(true); // exactly half
+  expect(helperWaitedOnLock(0, 7000, 2000)).toBe(true);
+  expect(helperWaitedOnLock(5, 5, 0)).toBe(true); // timeoutMs 0: any STARTED counts
+  expect(helperWaitedOnLock(null, 5, 0)).toBe(false);
+});
+
+test("acquire backstop: STARTED printed just before the backstop is not reported as a busy lock (#964)", async () => {
+  // The helper starts late (cold uv cache, slow mount) and prints STARTED a
+  // moment before the backstop (timeout + 5 s) kills it. It has waited on the
+  // flock for far less than its own timeout, so the lock is not known to be
+  // busy and the error must not say it is.
+  const late = writeScript("late-started", "#!/bin/sh\nsleep 6.5\necho STARTED\nexec sleep 60\n");
+  const prev = process.env.SCHIST_LOCK_BIN;
+  process.env.SCHIST_LOCK_BIN = late;
+  try {
+    const err = await withVaultLock(vault, 2000, async () => {}).catch((e) => e);
+    expect(err).toBeInstanceOf(VaultLockTimeout);
+    expect(err.reported).toBe(false);
+    expect(err.message).toMatch(/did not report in time/);
+    expect(err.message).not.toMatch(/held by/);
+  } finally { process.env.SCHIST_LOCK_BIN = prev; }
+}, 30000);
+
+test("acquire backstop: STARTED printed well before the backstop is still a busy lock (#964)", async () => {
+  // Waited most of its own timeout (STARTED at once, the backstop 5 s after
+  // the timeout): the flock wait was real.
+  const early = writeScript("early-started", "#!/bin/sh\necho STARTED\nexec sleep 60\n");
+  const prev = process.env.SCHIST_LOCK_BIN;
+  process.env.SCHIST_LOCK_BIN = early;
+  try {
+    const err = await withVaultLock(vault, 2000, async () => {}).catch((e) => e);
+    expect(err).toBeInstanceOf(VaultLockTimeout);
+    expect(err.reported).toBe(true);
+    expect(err.message).toBe("vault write lock busy (held by unknown)");
+  } finally { process.env.SCHIST_LOCK_BIN = prev; }
 }, 30000);
 
 test("acquire backstop: an old-style helper that prints only LOCKED still takes the lock", async () => {

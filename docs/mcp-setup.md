@@ -300,13 +300,14 @@ Timing to expect:
   retry them.
 - A helper that is still running `SCHIST_VAULT_LOCK_WAIT_MS` plus 5 s after
   it was spawned is killed and the write returns `WRITE_TIMEOUT`; retry it.
-  If the helper had printed `STARTED`, the lock is busy and the message says
-  the holder is unknown. If it had printed nothing (a cold `uv run` cache, a
-  stalled mount, or a CLI too old to print `STARTED`), the message says the
-  helper did not report in time and the lock may be busy or the helper slow
-  to start; if it recurs, warm the helper or point `SCHIST_LOCK_BIN` at an
-  installed `schist`. A helper that exits without the lock is the `IO_ERROR`
-  case above.
+  If the helper had printed `STARTED` at least half of
+  `SCHIST_VAULT_LOCK_WAIT_MS` before it was killed, the lock is busy and the
+  message says the holder is unknown. If it had printed nothing, or printed
+  `STARTED` only a moment before (a cold `uv run` cache, a stalled mount, or a
+  CLI too old to print `STARTED`), the message says the helper did not report
+  in time and the lock may be busy or the helper slow to start; if it recurs,
+  warm the helper or point `SCHIST_LOCK_BIN` at an installed `schist`. A helper
+  that exits without the lock is the `IO_ERROR` case above.
 - `sync_retry` holds the in-process write mutex around its CLI children for up
   to about 60 s, so concurrent MCP writes may return `WRITE_TIMEOUT` meanwhile
   and should be retried.

@@ -107,6 +107,23 @@ describe("schist-memory CLI", () => {
       expect(result.stdout).toContain("ninjia");
     });
 
+    it("prints tags as a JSON array, so a comma inside one tag stays visible", () => {
+      const env = { SCHIST_MEMORY_DB: tmpDb, SCHIST_AGENT_ID: "sansan" };
+      run(`add-memory --agent sansan --type lesson "tagged entry" --tags "ai,memory"`, env);
+      const result = run(`search "tagged"`, env);
+      expect(result.code).toBe(0);
+      expect(result.stdout).toContain('tags:       ["ai","memory"]');
+    });
+
+    it("prints no tags line for an entry without tags", () => {
+      const env = { SCHIST_MEMORY_DB: tmpDb, SCHIST_AGENT_ID: "sansan" };
+      run(`add-memory --agent sansan --type lesson "untagged entry"`, env);
+      const result = run(`search "untagged"`, env);
+      expect(result.code).toBe(0);
+      expect(result.stdout).toContain("untagged entry");
+      expect(result.stdout).not.toContain("tags:");
+    });
+
     it("filters by --agent", () => {
       const env = { SCHIST_MEMORY_DB: tmpDb, SCHIST_AGENT_ID: "sansan" };
       run(`add-memory --agent sansan --type decision "sansan decision"`, env);
