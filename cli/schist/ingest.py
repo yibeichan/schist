@@ -1277,7 +1277,8 @@ def _ingest_into(conn: sqlite3.Connection, vault: Path, schema_path: Path) -> in
     # _run_ingest only covers Python exceptions.
     conn.execute('PRAGMA user_version = 0')
 
-    conn.executescript(schema_path.read_text())
+    # schema.sql has non-ASCII text; the locale codec fails under LC_ALL=C (#962).
+    conn.executescript(schema_path.read_text(encoding='utf-8'))
 
     # All data INSERTs run in ONE explicit transaction (see the docstring
     # above: rollback-on-failure + _run_ingest's partial-DB unlink). The

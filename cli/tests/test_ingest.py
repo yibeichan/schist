@@ -2909,3 +2909,34 @@ def test_has_connections_heading_ignores_example_in_fence_with_separator() -> No
     )
     assert has_connections_heading(f"```\n{nel}\n## Connections\n- a: b\n")
     assert has_connections_heading(f"```\nx{nel}```\n## Connections\n- a: b\n```\n")
+
+
+def test_schema_is_read_as_utf8_under_an_ascii_locale(tmp_path):
+    """#962: schema.sql has non-ASCII text, so the locale codec is not enough."""
+    import subprocess
+    import sys
+
+    cli_dir = Path(__file__).resolve().parents[1]
+    vault = tmp_path / "vault"
+    vault.mkdir()
+    (vault / "note.md").write_text("---\ntitle: note\n---\n\nBody.\n", encoding="utf-8")
+    db = tmp_path / "index.db"
+
+    env = {
+        **os.environ,
+        "LC_ALL": "C",
+        "LANG": "C",
+        "PYTHONCOERCECLOCALE": "0",
+        "PYTHONUTF8": "0",
+    }
+    script = (
+        "import sys; sys.path.insert(0, %r)\n"
+        "from schist.ingest import ingest\n"
+        "ingest(%r, %r)\n"
+    ) % (str(cli_dir), str(vault), str(db))
+
+    result = subprocess.run(
+        [sys.executable, "-c", script], env=env, capture_output=True, text=True
+    )
+    assert result.returncode == 0, result.stderr
+    assert db.exists()
