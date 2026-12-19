@@ -27,6 +27,13 @@ from pathlib import Path
 
 from schist.acl import VaultACL, parse_vault_yaml
 from schist.rate_limit import RateLimitResult, check_rate_limit
+from schist.rejection_log import (
+    Literal,
+    format_entry,
+    has_undecodable_bytes as _has_undecodable_bytes,
+    sanitize_log_field as _sanitize_log_field,
+    write_entries,
+)
 
 logger = logging.getLogger("schist.pre_receive")
 
@@ -179,51 +186,6 @@ def resolve_identity() -> str | None:
     return os.environ.get("SCHIST_IDENTITY") or os.environ.get("GL_USER") or None
 
 
-def _sanitize_log_field(value: str) -> str:
-    """Neutralize control characters before a value enters the audit log.
-
-    The audit log is line-oriented and its entries are grep/parsed, so any
-    field that can carry a newline is a log-forgery vector. `identity` on the
-    pinning-rejection path is the raw client-sent SCHIST_IDENTITY (logged
-    BEFORE the participant-name validation), and filenames come from
-    `git log -z` which preserves embedded newlines (#518 review; #5 pre-
-    existing). Replace CR/LF/other control bytes with a visible marker rather
-    than dropping them, so the forgery attempt is evident in the log.
-    """
-    return "".join(_escape_char(c) for c in value)
-
-
-def _escape_char(c: str) -> str:
-    """One character, with control bytes and undecodable bytes made visible.
-
-    A filename that is not valid UTF-8 reaches us as surrogate
-    escapes (U+DC80..U+DCFF, one per raw byte). Those cannot be encoded to the
-    audit log or a terminal, so show them as the `\\xNN` byte they stand for.
-    """
-    o = ord(c)
-    if 0xDC80 <= o <= 0xDCFF:
-        return "\\x%02x" % (o - 0xDC00)
-    if o < 0x20 or o == 0x7F:
-        return "\\x%02x" % o
-    # C1 controls (U+0085 NEXT LINE among them) and the Unicode line and
-    # paragraph separators end a line for JavaScript's `^` under the `m` flag,
-    # which the MCP server's failure classifiers use. Left as they are, a
-    # refused path could carry a forged "REJECTED: rate limit" line (#813).
-    if 0x80 <= o <= 0x9F or o in (0x2028, 0x2029):
-        return "\\u%04x" % o
-    return c
-
-
-# surrogateescape's stand-ins for bytes that are not UTF-8. A compiled search
-# runs in C: the per-character loop it replaces took minutes of hub CPU on a
-# push of many very long paths.
-_UNDECODABLE_RE = re.compile("[\udc80-\udcff]")
-
-
-def _has_undecodable_bytes(value: str) -> bool:
-    return _UNDECODABLE_RE.search(value) is not None
-
-
 def _push_source(environ: dict[str, str] | None = None) -> str:
     """Client address for audit-log attribution (#518).
 
@@ -285,22 +247,11 @@ def pinning_rejection(
 
 def log_pinning_rejection(identity: str, log_path: Path | None = None) -> None:
     """Append an unpinned-identity rejection to the audit log."""
-    if log_path is None:
-        git_dir = os.environ.get("GIT_DIR", ".")
-        log_path = Path(git_dir) / "hooks" / "rejected-pushes.log"
-
-    timestamp = datetime.datetime.now(tz=datetime.timezone.utc).isoformat()
-    entry = (
-        f"[{timestamp}] PINNING_REJECTED identity={_sanitize_log_field(identity)} "
-        f"src={_push_source()} reason=identity-not-key-pinned\n"
-    )
-
-    try:
-        log_path.parent.mkdir(parents=True, exist_ok=True)
-        with open(log_path, "a", encoding="utf-8") as f:
-            f.write(entry)
-    except OSError as e:
-        logger.warning("Failed to write pinning rejection log: %s", e)
+    write_entries(log_path, [format_entry("PINNING_REJECTED", [
+        ("identity", identity),
+        ("src", _push_source()),
+        ("reason", "identity-not-key-pinned"),
+    ])])
 
 
 def derive_scope(filepath: str) -> str:
@@ -753,23 +704,6 @@ def _report_ref_reasons(identity: str, ref_reasons: list[str], log_path: Path | 
         log_ref_rejection(identity, ref_reasons, log_path=log_path)
 
 
-def _rejection_log_path(log_path: Path | None) -> Path:
-    if log_path is None:
-        # Default: alongside the hook in GIT_DIR/hooks/
-        git_dir = os.environ.get("GIT_DIR", ".")
-        log_path = Path(git_dir) / "hooks" / "rejected-pushes.log"
-    return log_path
-
-
-def _append_log(log_path: Path, entries: list[str]) -> None:
-    try:
-        log_path.parent.mkdir(parents=True, exist_ok=True)
-        with open(log_path, "a", encoding="utf-8") as f:
-            f.writelines(entries)
-    except OSError as e:
-        logger.warning("Failed to write rejection log: %s", e)
-
-
 def log_rejection(
     violations: list[Violation],
     log_path: Path | None = None,
@@ -778,21 +712,25 @@ def log_rejection(
     entry records how many paths that ref had refused; at most
     MAX_REPORTED_VIOLATIONS paths are written for the whole push."""
     timestamp = datetime.datetime.now(tz=datetime.timezone.utc).isoformat()
-    identity = _sanitize_log_field(violations[0].identity)
+    identity = violations[0].identity
     by_ref: dict[str, list[Violation]] = {}
     for v in violations:
         by_ref.setdefault(v.refname, []).append(v)
     budget = MAX_REPORTED_VIOLATIONS
     entries = []
     for ref, refused in by_ref.items():
-        files = [_sanitize_log_field(v.filepath) for v in refused[:budget]]
+        files = [v.filepath for v in refused[:budget]]
         budget -= len(files)
         if len(refused) > len(files):
-            files.append(f"... and {len(refused) - len(files)} more")
-        entries.append(
-            f"[{timestamp}] REJECTED identity={identity} src={_push_source()} "
-            f"ref={_sanitize_log_field(ref)} count={len(refused)} files=[{', '.join(files)}]\n")
-    _append_log(_rejection_log_path(log_path), entries)
+            files.append(Literal(f"... and {len(refused) - len(files)} more"))
+        entries.append(format_entry("REJECTED", [
+            ("identity", identity),
+            ("src", _push_source()),
+            ("ref", ref),
+            ("count", len(refused)),
+            ("files", files),
+        ], timestamp))
+    write_entries(log_path, entries)
 
 
 def log_ref_rejection(
@@ -802,9 +740,12 @@ def log_ref_rejection(
 ) -> None:
     """Append ref refusals (another branch, a tag, a deletion) to the audit log."""
     timestamp = datetime.datetime.now(tz=datetime.timezone.utc).isoformat()
-    _append_log(_rejection_log_path(log_path), [
-        f"[{timestamp}] REF_REJECTED identity={_sanitize_log_field(identity)} "
-        f"src={_push_source()} reason={_sanitize_log_field(r)}\n"
+    write_entries(log_path, [
+        format_entry("REF_REJECTED", [
+            ("identity", identity),
+            ("src", _push_source()),
+            ("reason", r),
+        ], timestamp)
         for r in reasons
     ])
 
@@ -815,24 +756,15 @@ def log_rate_limit_rejection(
     log_path: Path | None = None,
 ) -> None:
     """Append a rate-limit rejection to the audit log."""
-    if log_path is None:
-        git_dir = os.environ.get("GIT_DIR", ".")
-        log_path = Path(git_dir) / "hooks" / "rejected-pushes.log"
-
     timestamp = datetime.datetime.now(tz=datetime.timezone.utc).isoformat()
-    entry = (
-        f"[{timestamp}] RATE_LIMIT_REJECTED identity={_sanitize_log_field(identity)} "
-        f"src={_push_source()} "
-        f"reason={result.reason} limit={result.limit} observed={result.observed} "
-        f"retry_after={result.retry_after}\n"
-    )
-
-    try:
-        log_path.parent.mkdir(parents=True, exist_ok=True)
-        with open(log_path, "a", encoding="utf-8") as f:
-            f.write(entry)
-    except OSError as e:
-        logger.warning("Failed to write rate-limit rejection log: %s", e)
+    write_entries(log_path, [format_entry("RATE_LIMIT_REJECTED", [
+        ("identity", identity),
+        ("src", _push_source()),
+        ("reason", result.reason),
+        ("limit", result.limit),
+        ("observed", result.observed),
+        ("retry_after", result.retry_after),
+    ], timestamp)])
 
 
 def find_vault_yaml() -> Path | None:

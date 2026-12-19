@@ -158,6 +158,11 @@ paper integrity queries straightforward. The `verification_sources` column
 stores `verification.verified_against` as a JSON array so multi-source
 verification records remain queryable after ingest.
 
+Ingest reads citation fields from frontmatter. `schist doctor` warns when a
+note under the indexed `papers/` directory supplies a DOI or BibTeX key only
+in a fenced YAML block in its body. The check also lists papers without any
+paper-specific frontmatter fields.
+
 ```sql
 -- Unverified papers
 SELECT d.title, pm.doi
@@ -248,10 +253,14 @@ opens with a first line that is exactly `{` or `}` and closes at the next line
 that is exactly `{` or `}`; ingest reads keys from it, so a nested object
 written with its brace alone at the start of a line ends the block early, the
 JSON does not parse and ingest skips the note. A TOML block sits between two
-lines of three or more `+`; ingest reads no keys from it unless
-python-frontmatter has its TOML handler (the `toml` package is installed).
-Without it, ingest still drops the block from the stored body, so the viewer
-does not show it, while python-frontmatter alone would keep it as body.
+lines of three or more `+`; ingest reads its keys with the standard library's
+`tomllib`, whether or not the optional `toml` package is installed. A block that
+is not valid TOML skips the note, as invalid YAML does: ingest does not index it
+under the default scope of its directory, which may be wider than the `scope`
+the block declared. If no frontmatter handler covers a leading `+++` block, the note is
+skipped too. An unclosed `+++` or `---` block, or one preceded by a UTF-8 byte
+order mark, is still not read as frontmatter, and its note is filed under its
+directory's default scope.
 `schema/frontmatter-boundary-parity.json` pins this rule in the CLI and the MCP
 server.
 

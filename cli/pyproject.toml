@@ -24,6 +24,12 @@ classifiers = [
 ]
 dependencies = ["python-frontmatter>=1.1.0", "pyyaml>=6.0.3"]
 
+[project.optional-dependencies]
+# Ingest reads `+++` frontmatter with tomllib and does not need `toml`. CI
+# installs it so the tests also run where python-frontmatter has its own
+# TOML handler, which ingest replaces.
+test = ["toml>=0.10.2"]
+
 [project.urls]
 Homepage = "https://github.com/yibeichan/schist"
 Repository = "https://github.com/yibeichan/schist"

@@ -1365,7 +1365,10 @@ async function abortRebaseUnderVaultLock(
     });
   } catch (e) {
     if (e instanceof VaultLockTimeout) {
-      return { ok: false, error: e.message, lockBusy: e.holder };
+      // An unreported helper names no holder: do not say one holds the lock.
+      return e.reported
+        ? { ok: false, error: e.message, lockBusy: e.holder }
+        : { ok: false, error: e.message, lockSkipped: e.message };
     }
     if (e instanceof VaultLockFailed) {
       return { ok: false, error: e.message, lockSkipped: e.message };
@@ -2755,7 +2758,7 @@ export async function create_note(
     if (args.concepts !== undefined) {
       const arrayError = validateNonEmptyStringArray(args.concepts, "concepts");
       if (arrayError !== null) return arrayError;
-      const unknownError = await unknownConceptsError(vaultRoot, config, args.concepts.map(normalizeConceptSlug));
+      const unknownError = await unknownConceptsError(vaultRoot, config, normalizeConceptSlugs(args.concepts));
       if (unknownError !== null) return unknownError;
     }
     // #276: the JSON-Schema enum in tool-registry is a client-side hint only;
@@ -2982,7 +2985,7 @@ export async function create_note(
       // #302: mirror the tags normalization — ingest stores the normalized
       // slug in the index, so writing the raw value to disk makes the file
       // and the DB disagree on the concept identifier.
-      concepts: args.concepts !== undefined ? args.concepts.map(normalizeConceptSlug) : [],
+      concepts: args.concepts !== undefined ? normalizeConceptSlugs(args.concepts) : [],
       status,
       source_agent: owner,
     };
@@ -3376,9 +3379,9 @@ const TOML_CONCEPT_WORD = /(?<![A-Za-z0-9_-])concept(?![A-Za-z0-9_-])/i;
 
 /**
  * Whether a line of a TOML frontmatter block could set the top-level `concept`
- * key, so the file may claim a concept slug. ingest reads the block with
- * python-frontmatter's `toml` handler, which is not a conforming TOML reader:
- * it stores a dotted key that ends in `concept` and has a multi-line value at
+ * key, so the file may claim a concept slug. Ingest now reads the block with
+ * tomllib; older ingest environments used python-frontmatter's `toml`
+ * handler, which is not a conforming TOML reader: it stored a dotted key that ends in `concept` and has a multi-line value at
  * the top level (`x.concept = """a` newline `b"""` gives `{"x": {}, "concept":
  * "a\nb"}`), and it accepts an empty first key part (`.concept = 1`,
  * `"".concept = 1`). A scanner that looks only at the first key part misses
@@ -3446,9 +3449,11 @@ export function tomlLineMayClaimConcept(line: string): boolean {
  * The `concept:` key of a regular file inside the vault, from its first
  * CLAIMANT_HEAD_BYTES bytes. Throws when the file cannot be read as a regular
  * file, or when it is longer than the head and the head does not hold a whole
- * frontmatter block.
+ * frontmatter block. A `concept:` that is not a string falls back to the stem
+ * of `stemPath` (ingest uses the stem of the indexed path, which for a symlink
+ * is the link's, not the target's).
  */
-async function readConceptKey(vaultRoot: string, rel: string): Promise<string | null> {
+async function readConceptKey(vaultRoot: string, rel: string, stemPath: string = rel): Promise<string | null> {
   if (!(await resolvesInsideVault(vaultRoot, rel))) throw new Error("outside the vault");
   const handle = await fs.open(
     path.join(vaultRoot, rel),
@@ -3481,8 +3486,8 @@ async function readConceptKey(vaultRoot: string, rel: string): Promise<string | 
     if (/^-{3,}$/.test(lines[0].trim())) metadata = yamlLoad(lines.slice(1, -1).join("\n"));
     else if (lines[0].trim() === "{") metadata = JSON.parse(header);
     else if (/^\+{3,}$/.test(lines[0].trim())) {
-      // python-frontmatter reads a TOML block only when its `toml` package is
-      // installed in the ingest environment. A block with no line that could
+      // Ingest reads a TOML block with tomllib, and older ingest environments
+      // only when the `toml` package was installed. A block with no line that could
       // set the top-level `concept` key claims nothing either way; any line
       // that could (see tomlLineMayClaimConcept) keeps the throw so the file counts
       // as a claimant. The word in a value, a comment or a longer key does not.
@@ -3492,7 +3497,7 @@ async function readConceptKey(vaultRoot: string, rel: string): Promise<string | 
     else throw new Error("unrecognized frontmatter");
     if (!metadata || typeof metadata !== "object" || !("concept" in metadata)) return null;
     return typeof metadata.concept === "string" ? normalizeConceptSlug(metadata.concept)
-      : normalizeConceptSlug(path.posix.basename(rel, ".md"));
+      : normalizeConceptSlug(path.posix.basename(stemPath, ".md"));
   } finally {
     await handle.close();
   }
@@ -3543,8 +3548,11 @@ async function unknownConceptsError(
  * claimant is any file under a concepts directory (any case, any depth) whose
  * filename stem, or whose `concept:` frontmatter key (the key ingest reads),
  * normalizes to the slug. The claimant check reads only regular files inside
- * the vault; a symlink or other non-regular entry counts as a claimant without
- * being read, as does a file whose frontmatter cannot be read. False when the
+ * the vault. A symlink is never opened: one that dangles or resolves outside
+ * the vault (ingest skips those) claims nothing, one that resolves to a file
+ * inside the vault claims through that file's `concept:` key, and one under a
+ * concepts directory named for the slug counts as a claimant wherever it
+ * points. A file whose frontmatter cannot be read counts as a claimant. False when the
  * tree cannot be listed or `id` itself declares a different slug. This
  * deliberately does not reproduce ingest's ranking of claimants: when in doubt
  * the answer is false, because leaving a stale reference is acceptable and
@@ -3558,11 +3566,40 @@ async function soleConceptClaimant(vaultRoot: string, id: string, slug: string, 
   } catch {
     return false;
   }
+  let realRoot: string | null = null;
   for (const { rel, regular } of files) {
-    if (!regular) return false;
+    let keyPath = rel;
+    if (!regular) {
+      // A link under a concepts directory whose name is the slug may be what
+      // ingest resolves the slug to, wherever it points: a claimant.
+      if (isConceptStemClaim(rel, slug)) return false;
+      // Otherwise follow ingest: it skips a link that dangles, loops, or
+      // resolves outside the vault or into .git/.schist, and indexes one that
+      // resolves inside with its target's content. Only the resolved path of
+      // an in-vault target is ever opened, never the link.
+      try {
+        realRoot ??= await fs.realpath(vaultRoot);
+        const target = await fs.realpath(path.join(vaultRoot, rel));
+        const inside = path.relative(realRoot, target);
+        // `..arch` is a directory name, not a step out of the vault.
+        if (inside === "" || inside === ".." || inside.startsWith(".." + path.sep) || path.isAbsolute(inside)) continue;
+        const parts = inside.split(path.sep);
+        if (parts.includes(".git") || parts.includes(".schist")) continue;
+        keyPath = parts.join("/");
+        // A link to the note being deleted only aliases it.
+        if (keyPath === id) continue;
+        // ingest cannot read a directory and skips it.
+        if ((await fs.stat(path.join(realRoot, keyPath))).isDirectory()) continue;
+      } catch (e) {
+        // Only what ingest skips (dangling, loop, a file in the path): anything
+        // else (EACCES, EIO, ESTALE, EMFILE) keeps the conservative answer.
+        if (["ENOENT", "ELOOP", "ENOTDIR"].includes((e as NodeJS.ErrnoException).code ?? "")) continue;
+        return false;
+      }
+    }
     let declared: string | null;
     try {
-      declared = await readConceptKey(vaultRoot, rel);
+      declared = await readConceptKey(vaultRoot, keyPath, rel);
     } catch {
       return false;
     }
@@ -3572,9 +3609,14 @@ async function soleConceptClaimant(vaultRoot: string, id: string, slug: string, 
       if (declared !== null && declared !== slug) return false;
       continue;
     }
-    if ((rel.split("/")[0].toLowerCase() === "concepts" && normalizeConceptSlug(path.posix.basename(rel, ".md")) === slug) || declared === slug) return false;
+    if (isConceptStemClaim(rel, slug) || declared === slug) return false;
   }
   return true;
+}
+
+/** Whether `rel` sits under a concepts directory and its filename stem normalizes to `slug`. */
+function isConceptStemClaim(rel: string, slug: string): boolean {
+  return rel.split("/")[0].toLowerCase() === "concepts" && normalizeConceptSlug(path.posix.basename(rel, ".md")) === slug;
 }
 
 // Explicit whitespace set shared verbatim with cli/schist/ingest.py's
@@ -3599,6 +3641,15 @@ function trimSlugWs(value: string): string {
   while (start < end && SLUG_WS_SET.has(value[start])) start++;
   while (end > start && SLUG_WS_SET.has(value[end - 1])) end--;
   return start === 0 && end === value.length ? value : value.slice(start, end);
+}
+
+/**
+ * Normalize every concept slug and drop repeats, keeping first-occurrence
+ * order. Two spellings of one concept ("ML", "ml") must be written once:
+ * ingest adds one `references` edge per list entry.
+ */
+function normalizeConceptSlugs(values: string[]): string[] {
+  return [...new Set(values.map(normalizeConceptSlug))];
 }
 
 /** @internal — exported for the schema/concept-slug-parity.json fixture test. */
@@ -4087,7 +4138,7 @@ export async function update_note(
         // Unreadable frontmatter grandfathers nothing; the write itself refuses it.
       }
       const unknownError = await unknownConceptsError(
-        vaultRoot, config, (patchedConcepts as string[]).map(normalizeConceptSlug), present,
+        vaultRoot, config, normalizeConceptSlugs(patchedConcepts as string[]), present,
       );
       if (unknownError !== null) return unknownError;
     }
@@ -4151,7 +4202,7 @@ export async function update_note(
           if (value === null) delete mergedMeta[key];
           // #302: concepts normalize like tags do — see create_note.
           else if (key === "tags") mergedMeta[key] = normalizeTags(value as string[]);
-          else if (key === "concepts") mergedMeta[key] = (value as string[]).map(normalizeConceptSlug);
+          else if (key === "concepts") mergedMeta[key] = normalizeConceptSlugs(value as string[]);
           else mergedMeta[key] = value;
         }
       }

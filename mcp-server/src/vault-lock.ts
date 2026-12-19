@@ -14,7 +14,16 @@ import { spawn, type ChildProcess } from "child_process";
 export interface VaultLockHandle { assertStillHeld(): void; readonly crossProcess: boolean }
 
 export class VaultLockTimeout extends Error {
-  constructor(public holder: string) { super(`vault write lock busy (held by ${holder})`); }
+  /**
+   * `reported` is false when the helper never said anything before the
+   * backstop (#742): the lock may be busy or the helper slow to start, and
+   * no holder is known, so the message must not claim one.
+   */
+  constructor(public holder: string, public reported: boolean = true) {
+    super(reported
+      ? `vault write lock busy (held by ${holder})`
+      : "vault write lock not acquired: the lock helper did not report in time (the lock may be busy, or the helper slow to start)");
+  }
 }
 
 /**
@@ -51,6 +60,16 @@ function warnOnce(reason: string): void {
   console.error(`[schist] cross-process vault lock unavailable: ${reason}; writes are serialized within this process only`);
 }
 
+/**
+ * Whether a helper killed by the acquire backstop had waited on the flock long
+ * enough for the lock to count as busy (#964): STARTED arrived at least half of
+ * the helper's own timeout before the backstop. Both stamps come from the same
+ * monotonic clock (milliseconds).
+ */
+export function helperWaitedOnLock(startedAt: number | null, now: number, timeoutMs: number): boolean {
+  return startedAt !== null && now - startedAt >= timeoutMs / 2;
+}
+
 type Acquired = { child: ChildProcess; exited: () => string | null };
 
 // Node does not guarantee stdout/stderr are drained when `exit` fires, so the
@@ -73,7 +92,7 @@ function acquire(vaultRoot: string, timeoutMs: number): Promise<Acquired | { una
       return;
     }
     let pending = "", out = "", err = "", settled = false;
-    let expired = false, dead = false, spawnError: string | null = null;
+    let expired = false, dead = false, startedAt: number | null = null, spawnError: string | null = null;
     let deadWhy = "";
     const exited = (): string | null => {
       if (spawnError !== null) return spawnError;
@@ -90,7 +109,14 @@ function acquire(vaultRoot: string, timeoutMs: number): Promise<Acquired | { una
       settled = true;
       endStdin(child);
       killGroup(child, "SIGKILL");
-      reject(new VaultLockTimeout("unknown"));
+      // STARTED means the helper ran and began waiting on the flock. If it
+      // had waited for most of its own timeout the lock is busy and only its
+      // holder is unknown. A helper that printed STARTED just before the
+      // backstop (a late start) has not waited long enough to know, and one
+      // that never printed it may be slow to start or an older CLI: in those
+      // cases the cause is not known, so it stays the retryable timeout but
+      // says so instead of naming a holder (#964).
+      reject(new VaultLockTimeout("unknown", helperWaitedOnLock(startedAt, performance.now(), timeoutMs)));
     }, timeoutMs + ACQUIRE_GRACE_MS);
     const settle = () => { settled = true; clearTimeout(backstop); };
     child.stdout!.setEncoding("utf-8");
@@ -103,7 +129,9 @@ function acquire(vaultRoot: string, timeoutMs: number): Promise<Acquired | { una
         const line = pending.slice(0, nl).trim();
         pending = pending.slice(nl + 1);
         out += line + "\n";
-        if (line === "LOCKED" && !settled) {
+        if (line === "STARTED") {
+          startedAt ??= performance.now();
+        } else if (line === "LOCKED" && !settled) {
           settle();
           resolve({ child, exited });
         } else if (line === "EXPIRED") {

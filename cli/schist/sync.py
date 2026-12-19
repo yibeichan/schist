@@ -20,7 +20,9 @@ import yaml
 
 from . import git_ops
 from .acl import ACLError, NAME_RE, parse_vault_data
-from .spoke_config import SpokeConfig, is_spoke, load_spoke_config, save_spoke_config
+from .spoke_config import (
+    SpokeConfig, SpokeConfigError, is_spoke, load_spoke_config, save_spoke_config,
+)
 
 # Historical default for the now-deprecated --scope-prefix flag. Retained
 # only so init_hub can detect a user-supplied custom value and warn. Keep
@@ -246,8 +248,11 @@ def _hook_pinned(hook_path: Path) -> bool:
     marker — the opt-out signal users set on intentionally-customized hooks.
     """
     try:
-        text = hook_path.read_text()
-    except (FileNotFoundError, OSError, UnicodeDecodeError):
+        # errors="replace": the marker line is ASCII, so a stray non-UTF-8 byte
+        # elsewhere in a customised hook must not hide it (an unreadable
+        # opt-out would read as "not pinned" and the hook would be overwritten).
+        text = hook_path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
         return False
     m = _HOOK_VERSION_LINE.search(text)
     return bool(m and m.group(1) == "pinned")
@@ -312,11 +317,15 @@ def hooks_reinstall(args, vault_path: str, db_path: str) -> None:
     exclude = Path(exclude_path)
     if not exclude.is_absolute():
         exclude = target / exclude
-    _ensure_ignore_lines(
-        exclude,
-        [".schist/", ".schist/spoke.yaml"],
-        comment="schist runtime state + spoke config (never pushed to hub)",
-    )
+    try:
+        _ensure_ignore_lines(
+            exclude,
+            [".schist/", ".schist/spoke.yaml"],
+            comment="schist runtime state + spoke config (never pushed to hub)",
+        )
+    except _InitError as e:
+        print(f"Error: {e}", file=sys.stderr)
+        sys.exit(1)
 
     if written:
         print(f"Reinstalled hooks: {', '.join(written)} (template v{HOOK_VERSION})")
@@ -444,14 +453,24 @@ def _ensure_ignore_lines(path: Path, lines: list[str], comment: str | None = Non
     """
     path.parent.mkdir(parents=True, exist_ok=True)
     try:
-        existing = path.read_text().splitlines()
+        raw = path.read_bytes()
     except FileNotFoundError:
-        existing = []
+        raw = b""
+    if raw.startswith((b"\xff\xfe", b"\xfe\xff")) or b"\x00" in raw:
+        # UTF-16 (a PowerShell redirect writes it): appending ASCII lines would
+        # corrupt the tail, and git ignores such a file anyway.
+        raise _InitError(
+            f"{path} is not UTF-8 text (UTF-16 or binary); not appending to it. "
+            "Re-save it as UTF-8 and re-run."
+        )
+    # errors="replace": the file is only appended to, never rewritten, so a
+    # byte that is not UTF-8 costs a comparison, not the user's content.
+    existing = raw.decode("utf-8", errors="replace").splitlines()
     present = {line.strip() for line in existing}
     missing = [line for line in lines if line not in present]
     if not missing:
         return
-    with open(path, "a") as f:
+    with open(path, "a", encoding="utf-8") as f:
         if existing and existing[-1].strip():
             f.write("\n")
         if comment:
@@ -740,13 +759,21 @@ def _enter_pull_lock(stack: contextlib.ExitStack, vault_path: str, args) -> None
         sys.exit(PULL_LOCK_BUSY_EXIT)
 
 
+def _load_spoke_config_or_exit(vault_path: str) -> SpokeConfig:
+    try:
+        return load_spoke_config(vault_path)
+    except SpokeConfigError as e:
+        print(f"Error: {e}", file=sys.stderr)
+        sys.exit(1)
+
+
 def sync_pull(args, vault_path: str, db_path: str) -> None:
     """Pull updates from hub and rebuild SQLite index."""
     if not is_spoke(vault_path):
         print("Error: not a spoke vault (missing .schist/spoke.yaml)", file=sys.stderr)
         sys.exit(1)
 
-    config = load_spoke_config(vault_path)
+    config = _load_spoke_config_or_exit(vault_path)
     print(f"Pulling from hub as {config.identity}...")
 
     # A killed pull leaves its rebase behind, with HEAD detached, so the
@@ -1335,7 +1362,7 @@ def sync_push(args, vault_path: str, db_path: str) -> None:
         print("Error: not a spoke vault (missing .schist/spoke.yaml)", file=sys.stderr)
         sys.exit(1)
 
-    config = load_spoke_config(vault_path)
+    config = _load_spoke_config_or_exit(vault_path)
     no_commit = _no_commit_enabled(args)
     if (no_commit and not _force_enabled(args)
             and not _rebase_state_present(_operation_state_dir(vault_path))):
@@ -1632,7 +1659,7 @@ def _build_hub_in_staging(
     # 2. Install pre-receive hook
     hook_path = staging / "hooks" / "pre-receive"
     hook_path.parent.mkdir(parents=True, exist_ok=True)
-    hook_path.write_text(PRE_RECEIVE_HOOK)
+    hook_path.write_text(PRE_RECEIVE_HOOK, encoding="utf-8")
     hook_path.chmod(0o755)
 
     # 3. Sanity-check: schist must be importable for the hook to work at
@@ -1704,14 +1731,15 @@ def _build_hub_in_staging(
                 raise _InitError(f"{' '.join(cmd)} failed: {r.stderr.strip()}")
 
         (seed / "vault.yaml").write_text(
-            yaml.dump(vault_data, default_flow_style=False, sort_keys=False)
+            yaml.dump(vault_data, default_flow_style=False, sort_keys=False),
+            encoding="utf-8",
         )
 
         # Spokes clone this repo as their working tree, and their runtime
         # SQLite state lives under <spoke>/.schist/ — it must never be
         # committed or pushed (#309). Cone-mode sparse checkout always
         # materializes root-level files, so every spoke inherits this.
-        (seed / ".gitignore").write_text(".schist/\n")
+        (seed / ".gitignore").write_text(".schist/\n", encoding="utf-8")
 
         for cmd in (
             ["git", "add", "vault.yaml", ".gitignore"],
@@ -1864,13 +1892,14 @@ def _build_standalone_in_staging(
     for d in ("notes", "concepts", "papers"):
         sub = staging / d
         sub.mkdir()
-        (sub / ".gitkeep").write_text("")
+        (sub / ".gitkeep").write_text("", encoding="utf-8")
 
     # Runtime SQLite state lives under .schist/ and must never be committed.
-    (staging / ".gitignore").write_text(".schist/\n")
+    (staging / ".gitignore").write_text(".schist/\n", encoding="utf-8")
 
     (staging / "vault.yaml").write_text(
-        yaml.dump(vault_data, default_flow_style=False, sort_keys=False)
+        yaml.dump(vault_data, default_flow_style=False, sort_keys=False),
+        encoding="utf-8",
     )
 
     env = os.environ.copy()
@@ -2146,75 +2175,214 @@ def _move_db_with_wal(src: Path, dst: Path) -> None:
         raise
 
 
+def _discard_staging(staging: Path) -> None:
+    """Remove a staging build and every sidecar ingest left beside it: the
+    -wal/-shm files, the ingested-head stamp and the reindex lock file."""
+    from .ingest import ingested_head_path, reindex_lock_path
+    _unlink_db_with_wal(staging)
+    for p in (ingested_head_path(str(staging)), reindex_lock_path(str(staging))):
+        p.unlink(missing_ok=True)
+
+
+def _adopt_staging_stamp(staging: Path, db: Path) -> None:
+    """Make the live index's ingested-head stamp describe the staging build.
+
+    ingest records the stamp beside the file it wrote, so it sits at
+    `<staging>.ingested-head`. No staging stamp means ingest had no HEAD to
+    record (no git, or an empty repo); the live stamp is then removed rather
+    than left describing the previous index, because a stale stamp reads as a
+    real commit and "no stamp" is the honest value. Best effort, like the
+    stamp itself.
+    """
+    from .ingest import ingested_head_path
+    src = ingested_head_path(str(staging))
+    dst = ingested_head_path(str(db))
+    try:
+        if src.exists():
+            os.replace(src, dst)
+        else:
+            dst.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def _live_index_is_corrupt(db: Path) -> bool:
+    """True only if `db` itself is corrupt or not a database.
+
+    Probes the live file on its own (read-only `PRAGMA quick_check`) instead
+    of trusting the exception that sent us here, which may have come from the
+    staging side. sqlite3 raises a plain DatabaseError for SQLITE_CORRUPT and
+    SQLITE_NOTADB and an OperationalError (a subclass) for I/O errors, a full
+    disk, a missing column, locks and open failures, so the class of the
+    probe's exception decides; no message matching.
+    """
+    import sqlite3
+    try:
+        conn = sqlite3.connect(
+            Path(db).resolve().as_uri() + "?mode=ro", uri=True, timeout=5
+        )
+        try:
+            rows = conn.execute("PRAGMA quick_check").fetchall()
+        finally:
+            conn.close()
+    except sqlite3.OperationalError:
+        return False
+    except sqlite3.DatabaseError:
+        return True
+    return rows != [("ok",)]
+
+
 def _rebuild_index(vault_path: str, db_path: str) -> None:
-    """Delete existing SQLite and re-ingest from markdown files.
+    """Rebuild the index with `reindex_lock` held across the backup move, the
+    ingest and the restore, so no other rebuilder sees the index missing or
+    half moved (#928)."""
+    from .ingest import reindex_lock
+    with reindex_lock(db_path):
+        _rebuild_index_locked(vault_path, db_path)
 
-    Uses rename-on-success: old DB is only removed after ingest succeeds.
-    Before dropping the backup, the `concept_aliases` side table is copied
-    forward into the new DB — it lives alongside docs/concepts/edges in
-    schist.db but is not rebuilt from markdown, so on the commit-path
-    rebuild it survives naturally (ingest.py runs against the existing DB).
-    Here we rename the whole file, so the copy is the only thing keeping
-    its rows alive.
 
-    All file moves/removals go through the WAL-aware helpers above; with the
-    DB in WAL mode (#254) the -wal sibling can hold the entire index, and
-    handling only the main file silently loses or corrupts it.
+def _rebuild_index_locked(vault_path: str, db_path: str) -> None:
+    """Re-ingest from markdown into a staging DB, then swap it into place.
+
+    Build-then-swap, not swap-then-build. The ingest writes to
+    `schist.db.new` while the previous index stays queryable at `db_path`;
+    only the final swap takes the live name offline, and that is two group
+    renames with no I/O between them.
+
+    This is what keeps readers honest. `reindex_lock` serializes rebuilders,
+    but ordinary readers do not take it — the MCP server opens the DB
+    read-only on every call — so while an in-place ingest ran they opened
+    either a missing file or a schema-only DB. A missing file raises, but a
+    schema-only DB answers every query with zero rows and no error, which is
+    indistinguishable from "nothing matches": a vault-wide search quietly
+    returned nothing for the length of the rebuild. Building off to one side
+    removes the window rather than documenting it.
+
+    A failed ingest now needs no restore: the live index was never moved, so
+    there is nothing to put back. We drop the staging file and leave the
+    previous index exactly where it was.
+
+    `concept_aliases` is copied forward because it lives in schist.db but is
+    not rebuilt from markdown. It is copied out of the live DB into staging
+    before the swap, so the index is already complete when it becomes visible.
+
+    All file moves and removals go through the WAL-aware helpers above; with
+    the DB in WAL mode (#254) the -wal sibling can hold the entire index, so
+    the three names must travel as a unit.
     """
     db = Path(db_path)
-    backup = None
-    if db.exists():
-        backup = db.with_suffix(".db.bak")
-        # Clear any stale backup first — a leftover .bak-wal from an earlier
-        # crashed rebuild would otherwise pair with the fresh backup and be
-        # replayed into it.
-        _unlink_db_with_wal(backup)
-        try:
-            _move_db_with_wal(db, backup)
-        except OSError as e:
-            # The backup move rolled itself back, so the existing index is
-            # still intact at db_path. Abort rather than proceed to an ingest
-            # that would overwrite it with no recoverable backup.
-            print(f"Warning: index rebuild skipped (backup failed): {e}", file=sys.stderr)
-            return
+    staging = db.with_suffix(".db.new")
+    backup = db.with_suffix(".db.bak")
+
+    # Clear leftovers from an earlier crashed rebuild at both names: a stray
+    # -wal is silently replayed into whatever main DB next appears beside it.
+    _discard_staging(staging)
+    _unlink_db_with_wal(backup)
 
     from .sqlite_query import _is_db_locked_error, _run_ingest
 
     try:
-        _run_ingest(vault_path, db_path)
-        if backup and backup.exists():
-            _preserve_side_tables(backup, db)
-            _unlink_db_with_wal(backup)
+        # Keyed on the staging name, so this takes a second, uncontended
+        # reindex_lock. Serialization against the commit-path ingest is
+        # unaffected: the caller holds the db_path lock across the whole
+        # rebuild, and that is the one every other writer contends for.
+        _run_ingest(vault_path, str(staging))
     except Exception as e:
-        # A locked-DB failure means another writer created and now owns a
-        # fresh DB at db_path after we moved the old one aside. Clobbering it
-        # with the stale backup would land that writer's commit in an
-        # unlinked inode and silently vanish its completed index (#330) — the
-        # same hazard the _run_ingest unlink-skip guards. Leave the live DB
-        # (and the backup, cleared by the next rebuild) untouched.
-        if backup and backup.exists() and _is_db_locked_error(e):
+        _discard_staging(staging)
+        if _is_db_locked_error(e):
+            # Another writer owns the DB. Nothing of ours is in its way.
             print(
-                f"Warning: index rebuild skipped — DB busy, another writer "
-                f"owns it; last-good backup left at {backup}: {e}",
+                f"Warning: index rebuild skipped — DB busy, another writer owns it: {e}",
                 file=sys.stderr,
             )
+        else:
+            print(
+                f"Warning: index rebuild failed; previous index left in place: {e}",
+                file=sys.stderr,
+            )
+        return
+
+    keep_backup = False
+    if db.exists():
+        import sqlite3
+        try:
+            _preserve_side_tables(db, staging)
+        except sqlite3.DatabaseError as e:
+            if _is_db_locked_error(e):
+                # A live reader or writer holds the old index; it may be
+                # perfectly good, so leave it alone and try again next time.
+                _discard_staging(staging)
+                print(
+                    f"Warning: index rebuild skipped — previous index busy, "
+                    f"could not carry concept aliases forward: {e}",
+                    file=sys.stderr,
+                )
+                return
+            if not _live_index_is_corrupt(db):
+                # I/O error, full disk, a shape mismatch, a flaky mount: the
+                # live index is probably fine and its concept aliases exist
+                # nowhere else, so keep it and try again next time.
+                _discard_staging(staging)
+                print(
+                    f"Warning: index rebuild skipped — could not carry concept "
+                    f"aliases forward; previous index left in place: {e}",
+                    file=sys.stderr,
+                )
+                return
+            # The previous index is corrupt or not a database. Replacing it is
+            # the point of a rebuild, so swap anyway. Its aliases cannot be
+            # read; the old file is kept as .bak.<timestamp> (not removed
+            # below) in case the classification was wrong.
+            keep_backup = True
+            print(
+                f"Warning: previous index is corrupt ({e}); rebuilt without "
+                f"its concept aliases.",
+                file=sys.stderr,
+            )
+
+        try:
+            _move_db_with_wal(db, backup)
+        except OSError as e:
+            # The move rolled itself back, so the previous index is intact at
+            # db_path. Drop the staging build rather than leave it orphaned.
+            _discard_staging(staging)
+            print(f"Warning: index swap skipped (backup failed): {e}", file=sys.stderr)
             return
-        # Restore backup so user keeps old (stale) index rather than none.
-        # Remove anything the failed ingest left at the live name first so
-        # its -wal can't be replayed into the restored backup.
-        if backup and backup.exists():
-            _unlink_db_with_wal(db)
+
+    try:
+        _move_db_with_wal(staging, db)
+    except OSError as e:
+        # The swap rolled itself back, so the new index is still at the
+        # staging name and db_path is empty. Put the previous one back.
+        if backup.exists():
             try:
                 _move_db_with_wal(backup, db)
             except OSError as restore_err:
-                # Restore itself failed but rolled back, so the good index is
-                # still at the backup path — tell the user where it is rather
-                # than dying with a traceback.
                 print(
                     f"Warning: index restore failed; last-good DB left at {backup}: {restore_err}",
                     file=sys.stderr,
                 )
-        print(f"Warning: index rebuild failed: {e}", file=sys.stderr)
+        _discard_staging(staging)
+        print(f"Warning: index swap failed: {e}", file=sys.stderr)
+        return
+
+    # The stamp moves after the DB, deliberately. A crash between the two
+    # leaves the new index beside the old stamp, which only triggers a false
+    # "vault differs from recorded ingest" warning. The other order would
+    # leave the new stamp beside the old index and let a strict build pass
+    # freshness on an index that predates the stamped commit.
+    _adopt_staging_stamp(staging, db)
+    _discard_staging(staging)
+    if keep_backup:
+        import time
+        kept = backup.with_name(f"{backup.name}.{time.strftime('%Y%m%dT%H%M%S')}")
+        try:
+            _move_db_with_wal(backup, kept)
+            print(f"Previous index kept at {kept}", file=sys.stderr)
+        except OSError:
+            pass  # still at .bak; the next rebuild clears it
+    else:
+        _unlink_db_with_wal(backup)
 
 
 # Side tables that live in schist.db but are not populated by ingest.py.

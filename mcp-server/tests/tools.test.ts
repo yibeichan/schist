@@ -5529,38 +5529,146 @@ describe("delete_note", () => {
       return { vault, config, linkerId, linkerText };
     }
 
-    it("a symlinked concept file blocks stripping and is never read", async () => {
-      // The target is a regular file outside the vault that claims another
-      // slug: were the link followed and read, x would count as sole claimant
-      // and the linker would be stripped.
+    // Ingest skips a .md symlink whose target is outside the vault or missing, and
+    // indexes one that resolves inside the vault under its own path with its
+    // target's content. The claimant check follows the same rule and never opens
+    // a link; it reads only the resolved path of an in-vault target (#917).
+    type CascadeRes = { deleted: boolean; repaired: string[] };
+    const cascadeX = (vault: string, config: Awaited<ReturnType<typeof loadVaultConfig>>) =>
+      delete_note(vault, { owner: TEST_AGENT, id: "concepts/x.md", cascade: true }, config) as Promise<CascadeRes>;
+
+    it("a symlink to a file outside the vault is skipped, as ingest skips it, and never read", async () => {
+      // The target declares `concept: x`: were the link followed and read, it
+      // would claim x and block stripping.
       const outside = await fs.mkdtemp(path.join(os.tmpdir(), "schist-claimant-"));
       try {
         const target = path.join(outside, "target.md");
-        await fs.writeFile(target, "---\ntitle: T\nconcept: other\n---\nb\n");
-        const { vault, config, linkerId, linkerText } = await claimantVault(async (v) => {
-          await fs.symlink(target, path.join(v, "concepts", "z.md"));
+        const targetText = "---\ntitle: T\nconcept: x\n---\nb\n";
+        await fs.writeFile(target, targetText);
+        const { vault, config, linkerId } = await claimantVault(async (v) => {
+          await fs.symlink(target, path.join(v, "notes", "elsewhere.md"));
         });
-        const res = await delete_note(vault, { owner: TEST_AGENT, id: "concepts/x.md", cascade: true }, config) as {
-          deleted: boolean; repaired: string[];
-        };
+        const res = await cascadeX(vault, config);
         expect(res.deleted).toBe(true);
-        expect(res.repaired).toEqual([]);
-        expect(await fs.readFile(path.join(vault, linkerId), "utf-8")).toBe(linkerText);
+        expect(res.repaired).toEqual([linkerId]);
+        expect(await fs.readFile(target, "utf-8")).toBe(targetText);
       } finally {
         await fs.rm(outside, { recursive: true, force: true });
       }
     }, 30000);
 
-    it("a symlink to a file inside the vault also blocks stripping", async () => {
-      const { vault, config, linkerId, linkerText } = await claimantVault(async (v) => {
-        await fs.writeFile(path.join(v, "concepts", "real.md"), "---\ntitle: R\n---\nb\n");
-        await fs.symlink("real.md", path.join(v, "concepts", "inside.md"));
+    it("a dangling symlink is skipped", async () => {
+      const { vault, config, linkerId } = await claimantVault(async (v) => {
+        await fs.symlink("missing.md", path.join(v, "notes", "gone.md"));
       });
-      const res = await delete_note(vault, { owner: TEST_AGENT, id: "concepts/x.md", cascade: true }, config) as {
-        repaired: string[];
-      };
-      expect(res.repaired).toEqual([]);
+      expect((await cascadeX(vault, config)).repaired).toEqual([linkerId]);
+    }, 30000);
+
+    it("a symlink to the note being deleted does not claim its slug (#917)", async () => {
+      const { vault, config, linkerId } = await claimantVault(async (v) => {
+        await fs.symlink("../concepts/x.md", path.join(v, "notes", "x-alias.md"));
+      });
+      expect((await cascadeX(vault, config)).repaired).toEqual([linkerId]);
+    }, 30000);
+
+    it("a symlink to the note being deleted does not claim the slug even when that note names it", async () => {
+      const { vault, config, linkerId } = await claimantVault(async (v) => {
+        await fs.writeFile(path.join(v, "concepts", "x.md"), "---\ntitle: X\nconcept: x\n---\nb\n");
+        await fs.symlink("../concepts/x.md", path.join(v, "notes", "x-alias.md"));
+      });
+      expect((await cascadeX(vault, config)).repaired).toEqual([linkerId]);
+    }, 30000);
+
+    it("a link into an in-vault directory whose name starts with two dots is inside the vault", async () => {
+      const { vault, config, linkerId, linkerText } = await claimantVault(async (v) => {
+        await fs.mkdir(path.join(v, "..arch"), { recursive: true });
+        await fs.writeFile(path.join(v, "..arch", "real.md"), "---\ntitle: R\nconcept: x\n---\nb\n");
+        await fs.symlink("../..arch/real.md", path.join(v, "notes", "a.md"));
+      });
+      expect((await cascadeX(vault, config)).repaired).toEqual([]);
       expect(await fs.readFile(path.join(vault, linkerId), "utf-8")).toBe(linkerText);
+    }, 30000);
+
+    it.each([["42"], ["null"], ["[a, b]"]])(
+      "a link whose target has a non-string concept key (%s) claims the link's own stem",
+      async (value) => {
+        const { vault, config, linkerId, linkerText } = await claimantVault(async (v) => {
+          await fs.mkdir(path.join(v, "arch"), { recursive: true });
+          await fs.writeFile(path.join(v, "arch", "foo.md"), `---\ntitle: F\nconcept: ${value}\n---\nb\n`);
+          await fs.symlink("../arch/foo.md", path.join(v, "notes", "x.md"));
+        });
+        expect((await cascadeX(vault, config)).repaired).toEqual([]);
+        expect(await fs.readFile(path.join(vault, linkerId), "utf-8")).toBe(linkerText);
+      },
+      30000,
+    );
+
+    it("a link to a directory claims nothing", async () => {
+      const { vault, config, linkerId } = await claimantVault(async (v) => {
+        await fs.mkdir(path.join(v, "arch"), { recursive: true });
+        await fs.symlink("../arch", path.join(v, "notes", "dir.md"));
+      });
+      expect((await cascadeX(vault, config)).repaired).toEqual([linkerId]);
+    }, 30000);
+
+    // Only a link ingest skips (dangling, loop, ENOTDIR) may be ignored; a path
+    // that cannot be inspected keeps the conservative answer.
+    const itNotRoot = process.getuid?.() === 0 ? it.skip : it;
+    itNotRoot("a link whose path cannot be inspected (EACCES) still blocks stripping", async () => {
+      let locked = "";
+      try {
+        const { vault, config, linkerId, linkerText } = await claimantVault(async (v) => {
+          locked = path.join(v, "locked");
+          await fs.mkdir(locked, { recursive: true });
+          await fs.writeFile(path.join(locked, "real.md"), "---\ntitle: R\n---\nb\n");
+          await fs.symlink("../locked/real.md", path.join(v, "notes", "a.md"));
+        });
+        await fs.chmod(locked, 0o000);
+        expect((await cascadeX(vault, config)).repaired).toEqual([]);
+        expect(await fs.readFile(path.join(vault, linkerId), "utf-8")).toBe(linkerText);
+      } finally {
+        if (locked) await fs.chmod(locked, 0o755);
+      }
+    }, 30000);
+
+    it("a symlink to another file inside the vault claims by that file's concept key", async () => {
+      // archive/ is outside the configured directories, so only the link
+      // (notes/alias.md, which ingest indexes with the target's content) can
+      // reach the key.
+      const { vault, config, linkerId, linkerText } = await claimantVault(async (v) => {
+        await fs.mkdir(path.join(v, "archive"), { recursive: true });
+        await fs.writeFile(path.join(v, "archive", "real.md"), "---\ntitle: R\nconcept: x\n---\nb\n");
+        await fs.symlink("../archive/real.md", path.join(v, "notes", "alias.md"));
+      });
+      expect((await cascadeX(vault, config)).repaired).toEqual([]);
+      expect(await fs.readFile(path.join(vault, linkerId), "utf-8")).toBe(linkerText);
+    }, 30000);
+
+    it("a symlink to an in-vault file with another concept key does not block", async () => {
+      const { vault, config, linkerId } = await claimantVault(async (v) => {
+        await fs.mkdir(path.join(v, "archive"), { recursive: true });
+        await fs.writeFile(path.join(v, "archive", "real.md"), "---\ntitle: R\nconcept: other\n---\nb\n");
+        await fs.symlink("../archive/real.md", path.join(v, "notes", "alias.md"));
+      });
+      expect((await cascadeX(vault, config)).repaired).toEqual([linkerId]);
+    }, 30000);
+
+    it("a concepts-axis symlink whose name is the slug still blocks, without being read", async () => {
+      // Stale references are the safe direction: a link under concepts/ named
+      // for the slug may be what ingest resolves the slug to, wherever it points.
+      const outside = await fs.mkdtemp(path.join(os.tmpdir(), "schist-claimant-"));
+      try {
+        const target = path.join(outside, "target.md");
+        await fs.writeFile(target, "---\ntitle: T\n---\nb\n");
+        const { vault, config, linkerId, linkerText } = await claimantVault(async (v) => {
+          await fs.mkdir(path.join(v, "concepts", "sub"), { recursive: true });
+          await fs.symlink(target, path.join(v, "concepts", "sub", "x.md"));
+        });
+        expect((await cascadeX(vault, config)).repaired).toEqual([]);
+        expect(await fs.readFile(path.join(vault, linkerId), "utf-8")).toBe(linkerText);
+      } finally {
+        await fs.rm(outside, { recursive: true, force: true });
+      }
     }, 30000);
 
     it("a symlinked image cannot claim a concept slug", async () => {
@@ -7204,6 +7312,25 @@ esac
     } finally {
       errSpy.mockRestore();
     }
+  }, 60000);
+
+  test.each([
+    ["sync_retry", runSyncRetry, "reason"],
+    ["background recovery", runBackgroundRecovery, "message"],
+  ] as const)("%s skips the abort, naming no holder, when the lock helper stays silent", async (_name, run, field) => {
+    const vault = await makeTempSpokeVault();
+    const { abortLog } = await setUp(vault);
+    const silent = path.join(binDir, "silent-lock");
+    await fs.writeFile(silent, "#!/bin/sh\nexec sleep 60\n", { mode: 0o755 });
+    process.env.SCHIST_LOCK_BIN = silent;
+    process.env.SCHIST_VAULT_LOCK_WAIT_MS = "300";
+    const result = await run(vault);
+    expect(await aborts(abortLog)).toBe(0);
+    const text = String(result[field]);
+    expect(text).toContain("NOT known unchanged");
+    expect(text).toContain("(skipped: ");
+    expect(text).toContain("did not report in time");
+    expect(text).not.toContain("held by");
   }, 60000);
 
   test.each([

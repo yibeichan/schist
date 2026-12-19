@@ -8,7 +8,7 @@ REUSE.toml for files that cannot carry one.
                        cli/schist/hub_admin.py      cli/schist/viewer/agent.py
                        cli/schist/hub_keys.py       cli/schist/viewer/proposals.py
                        cli/schist/hub_shell.py      cli/schist/viewer/serve.py
-                       cli/schist/pre_receive.py
+                       cli/schist/pre_receive.py    cli/schist/rejection_log.py
                      Full text: LICENSES/AGPL-3.0-or-later.txt
 
   Apache-2.0         Everything else, including the rest of the CLI and library.

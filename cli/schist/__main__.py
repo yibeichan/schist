@@ -11,6 +11,8 @@ import math
 import os
 import sys
 
+from ._stdio import escape_unencodable_output
+
 
 def _seconds(value: str) -> float:
     """A finite, non-negative number of seconds. `nan` and `inf` parse as
@@ -94,6 +96,7 @@ def _accept_vault_options_after_subcommands(parser: argparse.ArgumentParser) -> 
 
 
 def main():
+    escape_unencodable_output()
     fast = _lock_hold_args(sys.argv[1:])
     if fast is not None:
         from . import lock_cmd

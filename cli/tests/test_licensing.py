@@ -36,6 +36,7 @@ AGPL_FILES = {
     "cli/schist/hub_keys.py",
     "cli/schist/hub_shell.py",
     "cli/schist/pre_receive.py",
+    "cli/schist/rejection_log.py",
     "cli/schist/viewer/agent.py",
     "cli/schist/viewer/proposals.py",
     "cli/schist/viewer/serve.py",
