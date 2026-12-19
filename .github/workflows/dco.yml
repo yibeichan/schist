@@ -35,6 +35,12 @@ jobs:
           gh api --paginate "repos/$REPO/pulls/$PR/commits" > commits.json
           jq -s -r -f /dev/stdin commits.json > unsigned.txt <<'JQ'
           add | .[]
+          # Merge commits are excluded. main must be up to date before a PR
+          # can merge, and the only way for an outside contributor's branch
+          # to get there is a merge commit written under the maintainer's
+          # name with no Signed-off-by, which would fail this check on work
+          # the contributor did not write.
+          | select(.parents | length <= 1)
           | (.commit.author.email | ascii_downcase) as $email
           | select(
               [ .commit.message | split("\n")[]
@@ -49,4 +55,4 @@ jobs:
             echo "Sign off with 'git commit -s' (or 'git commit --amend -s' / 'git rebase --signoff main'), then push again. See CONTRIBUTING.md."
             exit 1
           fi
-          echo "All $(jq -s 'add | length' commits.json) commits are signed off."
+          echo "All $(jq -s '[add | .[] | select(.parents | length <= 1)] | length' commits.json) non-merge commits are signed off."
