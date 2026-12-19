@@ -2650,20 +2650,13 @@ def test_ingest_reads_connections_from_the_unstripped_body(
     ingest(str(vault), str(db))
 
     if case.get("ingest_with_toml_parser") == "skipped":
-        # An unparsable `+++` block skips the note, as invalid YAML does,
-        # whenever python-frontmatter has its TOML handler. Without the
-        # `toml` package the block is never parsed and the note is indexed.
+        # An unparsable `+++` block skips the note, as invalid YAML does.
+        conn = sqlite3.connect(db)
         try:
-            import toml  # noqa: F401
-        except ImportError:
-            pass
-        else:
-            conn = sqlite3.connect(db)
-            try:
-                assert conn.execute("SELECT count(*) FROM docs").fetchone() == (0,)
-            finally:
-                conn.close()
-            return
+            assert conn.execute("SELECT count(*) FROM docs").fetchone() == (0,)
+        finally:
+            conn.close()
+        return
 
     conn = sqlite3.connect(db)
     try:
@@ -2709,9 +2702,8 @@ def test_note_body_offset_agrees_with_python_frontmatter(case: dict) -> None:
     """note_body_offset writes out python-frontmatter's split; its body,
     stripped and with CRLF and CR turned into LF, is exactly post.content of
     the text as a text-mode read returns it (ingest reads files that way).
-    TOML is skipped when the toml package (python-frontmatter's TOML handler)
-    is absent: the rule then still treats `+++` lines as frontmatter, which
-    only hides lines from connection parsing."""
+    Ingest registers a tomllib handler for `+++` blocks, so TOML cases are
+    covered like the others."""
     import frontmatter
     from frontmatter.util import u
 
