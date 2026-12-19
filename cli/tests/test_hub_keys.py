@@ -535,3 +535,89 @@ class TestNonUtf8Refusal:
         assert out.returncode == 3, out.stderr
         assert "ERR --key is not valid UTF-8 text" in out.stdout
         assert not ak.exists()
+
+
+class TestKeyOutputEncoding:
+    """#991: key commands must not abort when stdout cannot encode a character."""
+
+    COMMENT = "caf\u00e9"
+
+    def _run_cli(self, *args, encoding="ascii"):
+        import os
+        import subprocess
+        import sys
+        from pathlib import Path
+
+        # LC_ALL=C alone does not reproduce: Python 3.7+ coerces a C locale to
+        # UTF-8, so coercion and UTF-8 mode are switched off and stdout is
+        # pinned to the requested encoding.
+        env = {
+            "PATH": os.environ["PATH"],
+            "LC_ALL": "C",
+            "LANG": "C",
+            "PYTHONCOERCECLOCALE": "0",
+            "PYTHONUTF8": "0",
+            "PYTHONIOENCODING": encoding,
+            "PYTHONPATH": str(Path(__file__).resolve().parents[1]),
+            "PYTHONDONTWRITEBYTECODE": "1",
+        }
+        return subprocess.run(
+            [sys.executable, "-m", "schist", "hub", "key", *args],
+            env=env, capture_output=True,
+        )
+
+    def _write_ak(self, directory, identity="alpha"):
+        directory.mkdir(exist_ok=True)
+        ak = directory / "authorized_keys"
+        line = (
+            pinned_options(identity)
+            + f" ssh-ed25519 {BLOB_A} {self.COMMENT}\n"
+        )
+        ak.write_bytes(line.encode("utf-8"))
+        return ak
+
+    def test_list_escapes_unencodable_comment(self, tmp_path):
+        ak = self._write_ak(tmp_path)
+        before = ak.read_bytes()
+        res = self._run_cli("list", "--authorized-keys", str(ak))
+        assert res.returncode == 0, res.stderr
+        out = res.stdout.decode("ascii")
+        assert "alpha" in out and "caf\\xe9" in out
+        assert ak.read_bytes() == before
+
+    def test_list_output_is_unchanged_when_stdout_can_encode(self, tmp_path):
+        ak = self._write_ak(tmp_path)
+        res = self._run_cli("list", "--authorized-keys", str(ak), encoding="utf-8")
+        assert res.returncode == 0, res.stderr
+        assert self.COMMENT in res.stdout.decode("utf-8")
+
+    def test_remove_message_escapes_unencodable_path(self, tmp_path):
+        ak = self._write_ak(tmp_path / "caf\u00e9")
+        res = self._run_cli("remove", "alpha", "--authorized-keys", str(ak))
+        assert res.returncode == 0, res.stderr
+        assert "caf\\" in res.stdout.decode("ascii")  # escaped, not aborted
+        assert BLOB_A not in ak.read_text(encoding="utf-8")
+
+    def test_no_match_message_escapes_unencodable_identity(self, tmp_path):
+        ak = self._write_ak(tmp_path)
+        res = self._run_cli("remove", "r\u00e9my", "--authorized-keys", str(ak))
+        assert res.returncode == 0, res.stderr
+        assert "No keys pinned to" in res.stdout.decode("ascii")
+        assert BLOB_A in ak.read_text(encoding="utf-8")
+
+    @needs_git
+    def test_add_message_escapes_unencodable_path(self, tmp_path):
+        from schist.sync import init_hub
+
+        hub = tmp_path / "hub.git"
+        init_hub(SimpleNamespace(name="test-vault", participant=["alpha"]), str(hub))
+        ak_dir = tmp_path / "caf\u00e9"
+        ak_dir.mkdir()
+        ak = ak_dir / "authorized_keys"
+        res = self._run_cli(
+            "add", "alpha", "--key", KEY_A,
+            "--hub-path", str(hub), "--authorized-keys", str(ak),
+        )
+        assert res.returncode == 0, res.stderr
+        assert "pinned to 'alpha'" in res.stdout.decode("ascii")
+        assert BLOB_A in ak.read_text(encoding="utf-8")
