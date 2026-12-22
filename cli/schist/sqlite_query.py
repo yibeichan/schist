@@ -201,52 +201,76 @@ def _is_db_locked_error(exc: BaseException) -> bool:
     return isinstance(exc, sqlite3.OperationalError) and "locked" in str(exc).lower()
 
 
+def _index_is_corrupt(db_path: str) -> bool:
+    """True only if the index file itself is corrupt or not a database.
+
+    sqlite3 raises a plain DatabaseError for SQLITE_CORRUPT and SQLITE_NOTADB
+    and an OperationalError (a subclass) for I/O errors, a full disk, locks
+    and open failures, so the class of a read-only probe's exception decides;
+    no message matching.
+    """
+    try:
+        conn = sqlite3.connect(
+            Path(db_path).resolve().as_uri() + "?mode=ro", uri=True, timeout=5
+        )
+        try:
+            rows = conn.execute("PRAGMA quick_check").fetchall()
+        finally:
+            conn.close()
+    except sqlite3.OperationalError:
+        return False
+    except sqlite3.DatabaseError:
+        return True
+    return rows != [("ok",)]
+
+
+def _set_aside_corrupt_index(db_path: str) -> str:
+    """Rename a corrupt index (and its -wal/-shm, which SQLite would replay
+    into the next file created at this path) and return the new name."""
+    import time
+    kept = f"{db_path}.bak.{time.strftime('%Y%m%dT%H%M%S')}"
+    for suffix in ("-wal", "-shm", ""):
+        try:
+            os.replace(db_path + suffix, kept + suffix)
+        except FileNotFoundError:
+            pass
+    return kept
+
+
 def _run_ingest(vault_path: str, db_path: str, serialize: bool = True):
     """Run ingestion in-process via schist.ingest.
 
-    Deletes the partial DB file on failure so a subsequent get_db() call
-    sees needs_ingest=True and rebuilds from scratch instead of trusting
-    an empty schema-only DB. Without this, a failure mid-ingest after
-    `executescript` has committed the schema would leave the docs table
-    present-but-empty, causing get_db() to silently return an empty DB
-    on the next call.
+    Ingest is one transaction, so a failure leaves the previous index as it
+    was (or, on a first build, a file without tables, which get_db rebuilds).
+    The one failure that would repeat forever is an index file that is itself
+    corrupt: it is moved aside, not deleted, because its concept aliases
+    exist nowhere else, and the ingest runs once more on a new file.
     """
     import contextlib
 
-    from .ingest import reindex_lock
-    # The failure cleanup below runs under the same lock as the ingest (the
-    # lock is re-entrant): released first, a waiting rebuilder could take it
-    # and start building, and this unlink would delete its live files (#928).
-    with reindex_lock(db_path) if serialize else contextlib.nullcontext():
-        _run_ingest_locked(vault_path, db_path, serialize)
+    from .ingest import ingest, reindex_lock
 
-
-def _run_ingest_locked(vault_path: str, db_path: str, serialize: bool):
-    from .ingest import ingest
-    try:
+    def run():
         if serialize:
             ingest(vault_path, db_path)
         else:
             ingest(vault_path, db_path, serialize=False)
-    except Exception as e:
-        if _is_db_locked_error(e):
-            # SQLITE_BUSY/SQLITE_LOCKED (#330): another writer — typically a
-            # concurrent post-commit ingest — owns the DB right now. The file
-            # is NOT a broken artifact; unlinking it here would yank db+wal
-            # out from under that live writer (its rebuilt index would land
-            # in a deleted inode and the next reader would rebuild yet
-            # again). Leave the files alone and let the caller decide.
-            raise
-        # Delete the -wal/-shm siblings too: in WAL mode (#254) the failed
-        # ingest's data can live entirely in the -wal, and a surviving -wal
-        # would be silently replayed into whatever DB file next appears at
-        # this path (e.g. the backup _rebuild_index restores).
-        for p in (db_path, f"{db_path}-wal", f"{db_path}-shm"):
-            try:
-                os.unlink(p)
-            except OSError:
-                pass
-        raise
+
+    # One lock across the retry too (it is re-entrant): released in between,
+    # a waiting rebuilder could start building the file this moves (#928).
+    with reindex_lock(db_path) if serialize else contextlib.nullcontext():
+        try:
+            run()
+        except sqlite3.DatabaseError as e:
+            if isinstance(e, sqlite3.OperationalError) or not _index_is_corrupt(db_path):
+                raise
+            kept = _set_aside_corrupt_index(db_path)
+            print(
+                f"Warning: the previous index is corrupt ({e}); rebuilding without "
+                f"its concept aliases. The old file is kept at {kept}",
+                file=sys.stderr,
+            )
+            run()
 
 
 def fts_search(db: sqlite3.Connection, query: str, limit: int = 20,
