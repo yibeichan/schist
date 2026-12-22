@@ -20,14 +20,10 @@ import yaml
 
 from . import git_ops
 from .acl import ACLError, NAME_RE, parse_vault_data
+from .cli_constants import SCOPE_PREFIX_LEGACY_DEFAULT
 from .spoke_config import (
     SpokeConfig, SpokeConfigError, is_spoke, load_spoke_config, save_spoke_config,
 )
-
-# Historical default for the now-deprecated --scope-prefix flag. Retained
-# only so init_hub can detect a user-supplied custom value and warn. Keep
-# in sync with the argparse default in __main__.py (which imports it).
-_SCOPE_PREFIX_LEGACY_DEFAULT = "research"
 
 # The init-path seed `git push` executes the just-installed pre-receive hook
 # (cold python3 + `import schist` + ACL machinery) — the same legitimately-
@@ -2084,7 +2080,7 @@ def _dispatch_init(args) -> None:
     # --scope-prefix is deprecated and ignored in every init mode (flat
     # convention has no per-participant scope prefix). Warn once here, before
     # dispatch, so spoke/standalone/hub all surface it consistently.
-    if getattr(args, "scope_prefix", None) not in (None, _SCOPE_PREFIX_LEGACY_DEFAULT):
+    if getattr(args, "scope_prefix", None) not in (None, SCOPE_PREFIX_LEGACY_DEFAULT):
         print(
             "Warning: --scope-prefix is deprecated and has no effect. "
             "New vaults use scope_convention: flat; authorship is recorded in "
