@@ -31,6 +31,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **A write whose lock helper reports nothing in time no longer claims a holder.** When `schist lock hold` stayed silent for `SCHIST_VAULT_LOCK_WAIT_MS` plus 5 s (a cold `uv run` cache, a stalled mount), the MCP server returned `WRITE_TIMEOUT` "held by unknown", as if a peer held the lock. It is still the retryable `WRITE_TIMEOUT`, because the lock may be busy or the helper slow to start, but the message now says the helper did not report in time. `schist lock hold` prints a `STARTED` line before it waits on the lock, so a helper that reached the wait is reported as a busy lock with an unknown holder, as before; the server still works with an older CLI that prints no such line (#742).
 - **SCHEMA.md describes every frontmatter block ingest recognizes.** It said the frontmatter follows python-frontmatter and opens only with `---`. Ingest also takes a JSON `{` … `}` block and a TOML `+++` block as frontmatter; without python-frontmatter's TOML handler it reads no keys from the `+++` block but still leaves it out of the stored body, where python-frontmatter alone would keep it.
 
+### Removed
+- **The unused RAG companion service (`rag/`).** Nothing in schist called it, and it served its endpoints without authentication. The plan for a retrieval tool (#74) stays open; the code is in git history.
+
 ### Security
 - **The viewer loads DOMPurify 3.5.1, up from 3.4.17.** The releases in between fix further template-expression and `IN_PLACE` bypasses and an allow-list carry-over through hooks; none of those options is used by the viewer's settings, so what the viewer renders does not change. The page's script tag, its Subresource Integrity hash and its Content-Security-Policy name the new file, and the MCP server's test dependency moves with it. Rebuild a site with `schist build`, or use the viewer's Rebuild button, to load the new version.
 
