@@ -1248,25 +1248,6 @@ def _is_non_fast_forward(output: str) -> bool:
     return bool(_NON_FAST_FORWARD_RE.search(output))
 
 
-# The branch ORDER, as a value rather than as control flow, so the shared
-# parity corpus can assert it (#617).
-#
-# The individual predicates above are each steerable on their own, and
-# `_is_network_error` provably is: the hub echoes the offending FILEPATH onto
-# its `remote:` lines, `remote` is a transport producer prefix, so a note
-# committed as `notes/broken pipe.md` makes `_is_network_error` return True on
-# a pure ACL refusal. What makes the user's answer correct anyway is that this
-# order tests the refusal branches FIRST — ordering is the only guard, which
-# is precisely why it has to be pinned rather than assumed.
-#
-# schema/transport-classification-parity.json asserted the two sides at
-# different altitudes before this existed: `mcp_class` against MCP's whole
-# `classifyPushFailure`, but `network` against this module's bare
-# `_is_network_error`. So no case could express "the predicate matches and the
-# verdict is still ACL", and the ordering the correctness depends on had no
-# test on this side at all.
-_PUSH_FAILURE_BRANCHES = ("non-fast-forward", "hub-transient", "hub-inspection", "acl", "network", "other")
-
 # The hub's own ERROR lines (pre_receive.py): it timed out diffing the push,
 # or could not read its vault.yaml or the branch it serves. It refuses the
 # push but says the fault is on the hub and a retry may land it, unlike a
@@ -1298,10 +1279,15 @@ HUB_TRANSIENT_HEADER = ("The hub could not finish checking the push and asks for
 def classify_push_failure(output: str) -> str:
     """Which branch `sync_push` takes for a failed push.
 
-    Returns one of `_PUSH_FAILURE_BRANCHES`. Mirrors the CLASS taxonomy of
-    classifyPushFailure in mcp-server/src/tools.ts (`acl` is its
-    `acl-rejected`, `network` its `transport`). The order here is
-    non-fast-forward, hub-transient, hub-inspection, acl, network. Both sides test
+    Returns non-fast-forward, hub-transient, hub-inspection, acl, network or
+    other. Mirrors the CLASS taxonomy of classifyPushFailure in
+    mcp-server/src/tools.ts (`acl` is its `acl-rejected`, `network` its
+    `transport`).
+
+    The order is the only guard against a forged network verdict: the hub
+    echoes filepaths onto its `remote:` lines, so a note committed as
+    `notes/broken pipe.md` makes `_is_network_error` match a pure ACL refusal.
+    The refusal branches are therefore tested first (#617). Both sides test
     non-fast-forward and hub-transient before acl; the MCP server tests
     hub-transient (its `transport` for the hub's ERROR lines) before
     non-fast-forward, the reverse of this order. That difference cannot
