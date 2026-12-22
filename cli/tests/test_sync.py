@@ -3842,6 +3842,38 @@ class TestRebuildIndexKeepsLiveIndexOnRecoverableErrors:
             conn.close()
         self._no_litter(db)
 
+    @pytest.mark.parametrize("damage", ["docs page", "fts config"])
+    def test_a_damaged_table_does_not_cost_the_aliases(self, tmp_path, capsys, damage):
+        import sqlite3
+        from schist.sync import _rebuild_index
+
+        vault, db = self._seed(tmp_path)
+        conn = sqlite3.connect(db)
+        if damage == "fts config":
+            conn.execute("DELETE FROM docs_fts_config")
+            conn.commit()
+        page, size = conn.execute(
+            "SELECT rootpage, (SELECT page_size FROM pragma_page_size) "
+            "FROM sqlite_master WHERE name = 'docs'"
+        ).fetchone()
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        conn.close()
+        if damage == "docs page":
+            with open(db, "r+b") as f:
+                f.seek((page - 1) * size)
+                f.write(b"\xff" * size)
+
+        _rebuild_index(str(vault), str(db))
+
+        assert "corrupt" in capsys.readouterr().err
+        assert self._aliases(db) == [("backprop",)]
+        conn = sqlite3.connect(db)
+        try:
+            assert conn.execute("SELECT count(*) FROM docs_fts WHERE docs_fts MATCH 'seed'").fetchone()[0] == 1
+        finally:
+            conn.close()
+        assert len([p for p in db.parent.iterdir() if ".db.bak." in p.name]) == 1
+
     @pytest.mark.parametrize("dirname", ["odd%20name", "odd?name#frag"])
     def test_corrupt_index_is_replaced_under_a_path_with_uri_characters(
         self, tmp_path, dirname

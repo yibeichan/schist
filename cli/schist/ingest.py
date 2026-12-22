@@ -1149,13 +1149,12 @@ def _take_flock(db_path: str, timeout: 'float | None') -> 'int | None':
 def reindex_lock(db_path: str, timeout: 'float | None' = None):
     """Hold an exclusive advisory lock on `<db>.lock` for a whole rebuild.
 
-    The schema script is not one transaction (executescript commits after
-    each statement), so two rebuilds of one file interleave their DROP and
-    CREATE statements and fail with "index ... already exists" or "no such
-    table". A second rebuilder blocks here until the first finishes; the
-    kernel drops the lock when the holder dies, so a killed ingest cannot
-    leave it held. The lock file is separate from the database because the
-    rebuild may delete and recreate the database file.
+    A rebuild holds SQLite's write lock from start to finish, longer than the
+    busy timeout, so a second one would fail as "locked". It blocks here
+    instead until the first finishes; the kernel drops the lock when the
+    holder dies, so a killed ingest cannot leave it held. The lock file is
+    separate from the database because a corrupt database file is moved
+    aside and replaced.
 
     Re-entrant within a process (a per-path depth count behind an RLock, so
     threads exclude each other too): flock on a second descriptor of one
@@ -1344,9 +1343,8 @@ def _ingest_into(conn: sqlite3.Connection, vault: Path, schema_path: Path) -> in
         # read, YAML parse, type-guarding, sqlite binding, paper/concept/
         # edge processing — rolls back just this file's writes and the loop
         # moves on. Previously only the read+parse phase was guarded, so an
-        # INSERT-phase exception rolled back the single transaction and
-        # _run_ingest deleted the partial DB: one bad note = a vault-wide
-        # read outage (#296 family).
+        # INSERT-phase exception rolled back the whole rebuild: one bad note
+        # = a vault-wide outage (#296 family).
         conn.execute('SAVEPOINT file_sp')
         try:
             raw_text = md_file.read_text(encoding='utf-8')
@@ -1680,6 +1678,10 @@ def main() -> None:
         ingest(args.vault, args.db)
     except SchemaConfigError as e:
         print(f'Error: {e}', file=sys.stderr)
+        sys.exit(1)
+    except sqlite3.DatabaseError as e:
+        # The MCP reader looks for "database is locked" in this line.
+        print(f'Error: index rebuild failed, previous index kept: {e}', file=sys.stderr)
         sys.exit(1)
 
 

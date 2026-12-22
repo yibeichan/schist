@@ -89,9 +89,8 @@ def get_db(vault_path: str, db_path: str | None = None) -> sqlite3.Connection:
                 "results may be incomplete, retry shortly.",
                 file=sys.stderr,
             )
-            # mode=rw, not the default rwc: if the competing writer's ingest
-            # fails non-locked and unlinks the file between the probe and
-            # here, a plain connect would silently recreate an empty DB —
+            # mode=rw, not the default rwc: if the competing writer finds the
+            # file corrupt and moves it aside between the probe and here, a plain connect would silently recreate an empty DB —
             # the exact table-less symptom the probe exists to prevent.
             conn = sqlite3.connect(
                 Path(db_path).resolve().as_uri() + "?mode=rw", uri=True
@@ -133,10 +132,10 @@ def _index_needs_ingest(db_path: str) -> bool:
                     if not conn.execute(
                         'SELECT EXISTS(SELECT 1 FROM docs)'
                     ).fetchone()[0]:
-                        # SIGKILL during ingest commits the schema
-                        # (executescript auto-commits) but rolls back the data
-                        # transaction, leaving valid empty tables that the
-                        # check above accepts. Ingest stamps
+                        # An ingest from before the one-transaction rebuild,
+                        # killed midway, left the schema committed and the
+                        # data rolled back: valid empty tables that the check
+                        # above accepts. Ingest stamps
                         # INDEX_SCHEMA_VERSION atomically with the data, so
                         # version 0 plus an empty docs table means the ingest
                         # never completed (#244). Pre-marker DBs with rows
@@ -202,12 +201,13 @@ def _is_db_locked_error(exc: BaseException) -> bool:
 
 
 def _index_is_corrupt(db_path: str) -> bool:
-    """True only if the index file itself is corrupt or not a database.
+    """True only if the index file itself is damaged or not a database.
 
     sqlite3 raises a plain DatabaseError for SQLITE_CORRUPT and SQLITE_NOTADB
     and an OperationalError (a subclass) for I/O errors, a full disk, locks
-    and open failures, so the class of a read-only probe's exception decides;
-    no message matching.
+    and open failures, so the class of a read-only probe's exception decides.
+    The exception is a damaged FTS5 table, which FTS5 reports as a generic
+    OperationalError and which no DROP can remove.
     """
     try:
         conn = sqlite3.connect(
@@ -217,24 +217,54 @@ def _index_is_corrupt(db_path: str) -> bool:
             rows = conn.execute("PRAGMA quick_check").fetchall()
         finally:
             conn.close()
-    except sqlite3.OperationalError:
-        return False
+    except sqlite3.OperationalError as e:
+        return "invalid fts5 file format" in str(e)
     except sqlite3.DatabaseError:
         return True
     return rows != [("ok",)]
 
 
 def _set_aside_corrupt_index(db_path: str) -> str:
-    """Rename a corrupt index (and its -wal/-shm, which SQLite would replay
-    into the next file created at this path) and return the new name."""
+    """Rename a corrupt index and return the new name. Its -wal/-shm go first,
+    because SQLite would replay them into the next file created at this path;
+    if a rename fails, the ones already done are undone."""
     import time
-    kept = f"{db_path}.bak.{time.strftime('%Y%m%dT%H%M%S')}"
-    for suffix in ("-wal", "-shm", ""):
-        try:
-            os.replace(db_path + suffix, kept + suffix)
-        except FileNotFoundError:
-            pass
+    kept = base = f"{db_path}.bak.{time.strftime('%Y%m%dT%H%M%S')}"
+    n = 0
+    while os.path.exists(kept):  # may hold the only copy of the aliases
+        n += 1
+        kept = f"{base}-{n}"
+    done = []
+    try:
+        for suffix in ("-wal", "-shm", ""):
+            if os.path.exists(db_path + suffix):
+                os.rename(db_path + suffix, kept + suffix)
+                done.append(suffix)
+    except OSError:
+        for suffix in reversed(done):
+            os.rename(kept + suffix, db_path + suffix)
+        raise
     return kept
+
+
+def _recover_aliases(kept: str, db_path: str) -> None:
+    """Copy concept aliases, which only the index holds, out of a corrupt one.
+    The damage is often in another table. Aliases whose concepts are gone and
+    self-references are left behind, as ingest prunes them."""
+    cols = "duplicate_slug, canonical_slug, reason, created_by, created_at"
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.execute("ATTACH DATABASE ? AS kept", (kept,))
+        with conn:
+            conn.execute(
+                f"INSERT OR IGNORE INTO main.concept_aliases ({cols}) "
+                f"SELECT {cols} FROM kept.concept_aliases "
+                "WHERE duplicate_slug != canonical_slug "
+                "AND duplicate_slug IN (SELECT slug FROM main.concepts) "
+                "AND canonical_slug IN (SELECT slug FROM main.concepts)"
+            )
+    finally:
+        conn.close()
 
 
 def _run_ingest(vault_path: str, db_path: str, serialize: bool = True):
@@ -242,9 +272,9 @@ def _run_ingest(vault_path: str, db_path: str, serialize: bool = True):
 
     Ingest is one transaction, so a failure leaves the previous index as it
     was (or, on a first build, a file without tables, which get_db rebuilds).
-    The one failure that would repeat forever is an index file that is itself
-    corrupt: it is moved aside, not deleted, because its concept aliases
-    exist nowhere else, and the ingest runs once more on a new file.
+    The one failure that would repeat forever is a corrupt index file: it is
+    moved aside, not deleted, the ingest runs once more on a new file, and the
+    concept aliases are copied over if they can still be read.
     """
     import contextlib
 
@@ -262,15 +292,22 @@ def _run_ingest(vault_path: str, db_path: str, serialize: bool = True):
         try:
             run()
         except sqlite3.DatabaseError as e:
-            if isinstance(e, sqlite3.OperationalError) or not _index_is_corrupt(db_path):
+            if _is_db_locked_error(e) or not _index_is_corrupt(db_path):
                 raise
             kept = _set_aside_corrupt_index(db_path)
             print(
-                f"Warning: the previous index is corrupt ({e}); rebuilding without "
-                f"its concept aliases. The old file is kept at {kept}",
+                f"Warning: the previous index is corrupt ({e}); rebuilding it. "
+                f"The old file is kept at {kept}",
                 file=sys.stderr,
             )
             run()
+            try:
+                _recover_aliases(kept, db_path)
+            except sqlite3.Error as alias_err:
+                print(
+                    f"Warning: its concept aliases could not be read: {alias_err}",
+                    file=sys.stderr,
+                )
 
 
 def fts_search(db: sqlite3.Connection, query: str, limit: int = 20,
