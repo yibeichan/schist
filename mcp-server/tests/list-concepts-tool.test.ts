@@ -474,8 +474,19 @@ describe("list_concepts tool — normalizeError fallthrough", () => {
     db.exec("DROP TABLE concepts;");
     db.close();
 
-    const r = await list_concepts(vaultRoot, {});
+    const logged: unknown[][] = [];
+    const originalError = console.error;
+    console.error = (...args: unknown[]) => { logged.push(args); };
+    let r: Awaited<ReturnType<typeof list_concepts>>;
+    try {
+      r = await list_concepts(vaultRoot, {});
+    } finally {
+      console.error = originalError;
+    }
     expect(r).toHaveProperty("error", "INGEST_ERROR");
+    // The stack goes to the server's stderr and never to the client.
+    expect(r).not.toHaveProperty("details");
+    expect(String(logged[0]?.[1])).toMatch(/\n\s+at /);
     expect(r).toHaveProperty("message");
     if ("message" in r) {
       expect(typeof r.message).toBe("string");

@@ -331,10 +331,11 @@ function normalizeError(e: unknown, fallbackCode = "GIT_ERROR"): ToolError {
   // Real Error instance — .message is non-enumerable, must be lifted explicitly
   if (e instanceof Error) {
     const extra = e as Error & { error?: string };
+    // The stack names the server's install paths: for its log, not the client.
+    console.error("[schist] tool error:", e.stack);
     return {
       error: extra.error ?? fallbackCode,
       message: e.message,
-      details: { stack: e.stack },
     };
   }
   return { error: fallbackCode, message: String(e) };
