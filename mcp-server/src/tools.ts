@@ -1590,7 +1590,7 @@ export async function maybeSpokePull(vaultRoot: string, timeoutMs = 5000): Promi
   const lockTimeoutS = String(Math.max(0, Math.min(PRE_READ_PULL_LOCK_WAIT_MS, timeoutMs / 2)) / 1000);
   const first = await runPrereadPull(vaultRoot, ["--lock-timeout", lockTimeoutS], timeoutMs);
   // A CLI older than --lock-timeout rejects it as a usage error; pull the old way.
-  if (first.code === 2 && /unrecognized arguments:.*--lock-timeout/.test(first.stderr)) {
+  if (first.code === 2 && /unrecognized arguments:.*--lock-timeout/.test(first.stderr ?? "")) {
     const left = deadline - Date.now();
     if (left > 0) await runPrereadPull(vaultRoot, [], left);
   }
@@ -1599,44 +1599,17 @@ export async function maybeSpokePull(vaultRoot: string, timeoutMs = 5000): Promi
 /** How long the pre-read pull waits for the vault write lock before skipping. */
 const PRE_READ_PULL_LOCK_WAIT_MS = 1000;
 
-/** One bounded `schist sync pull`; resolves with its exit code (null when killed) and stderr. */
-function runPrereadPull(
-  vaultRoot: string, extraArgs: string[], timeoutMs: number,
-): Promise<{ code: number | null; stderr: string }> {
-  return new Promise((resolve) => {
-    const child = spawn(
-      schistCliBin("schist"),
-      ["--vault", vaultRoot, "sync", "pull", ...extraArgs],
-      // stderr is read only to spot a usage error, so it is capped.
-      { cwd: vaultRoot, stdio: ["ignore", "ignore", "pipe"], env: process.env, detached: true }
-    );
-    let stderr = "";
-    child.stderr?.setEncoding("utf-8").on("data", (d: string) => {
-      if (stderr.length < 4096) stderr += d;
-    });
-    // `detached: true` puts the child in its own process group. On timeout we
-    // must signal the whole group (negative PID) — child.kill() only signals
-    // the schist CLI process, leaving git-fetch/git-rebase grandchildren alive
-    // with a live .git/index.lock. SIGTERM first, then SIGKILL after a short
-    // grace in case git ignores SIGTERM mid-rebase.
-    const killGroup = (sig: NodeJS.Signals): void => {
-      if (child.pid === undefined) return;
-      try { process.kill(-child.pid, sig); } catch { /* already dead */ }
-    };
-    const timer = setTimeout(() => {
-      killGroup("SIGTERM");
-      setTimeout(() => killGroup("SIGKILL"), 500);
-      resolve({ code: null, stderr });
-    }, timeoutMs);
-    child.on("exit", (code) => {
-      clearTimeout(timer);
-      resolve({ code, stderr });
-    });
-    child.on("error", () => {
-      clearTimeout(timer);
-      resolve({ code: null, stderr });
-    });
-  });
+/**
+ * One bounded `schist sync pull`. runCommand runs it in its own process group
+ * and signals the whole group on timeout, so no git-fetch/git-rebase grandchild
+ * is left holding .git/index.lock. stderr is read only to spot a usage error.
+ */
+function runPrereadPull(vaultRoot: string, extraArgs: string[], timeoutMs: number): Promise<SyncCommandOutcome> {
+  return runCommand(
+    schistCliBin("schist"),
+    ["--vault", vaultRoot, "sync", "pull", ...extraArgs],
+    { cwd: vaultRoot, timeoutMs, capture: true },
+  );
 }
 
 async function isSpokeVault(vaultRoot: string): Promise<boolean> {
