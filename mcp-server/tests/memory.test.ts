@@ -420,6 +420,8 @@ describe("an expired agent_state row", () => {
   it("is reported as not deleted", () => {
     setStateAs("sansan", "sansan.temp", "x", 1);
     expire("sansan.temp");
+    // The file's afterEach clears it.
+    process.env.SCHIST_AGENT_ID = "sansan";
     expect(deleteAgentState("sansan.temp", "sansan")).toEqual({ deleted: false });
   });
 });

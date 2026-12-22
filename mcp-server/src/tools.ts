@@ -1844,11 +1844,11 @@ function isAclRejection(outcome: SyncCommandOutcome): boolean {
 
 /**
  * Mirrors `PULL_AUTOSTASH_CONFLICT_PREFIX` in `cli/schist/git_ops.py` (pinned
- * by a parity test). `schist sync pull` passes `git pull --rebase
- * --no-autostash` unless given `--autostash` (sync_retry's opt-in). With it,
- * when the rebase succeeds but the user's stashed edits will not re-apply,
- * the CLI saves them in the git stash, resets the tree, and fails with this
- * line. Its text says "conflict", so isRebaseConflict would misreport a
+ * by a parity test). `schist sync pull` fetches the write branch, then runs
+ * `git rebase --no-autostash`, or `--autostash` when asked (sync_retry's
+ * opt-in). With it, when the rebase succeeds but the stashed edits will not
+ * re-apply, the CLI saves them in the git stash, resets the tree, and fails
+ * with this line. Its text says "conflict", so isRebaseConflict would misreport a
  * COMPLETED rebase as a rebase conflict — test this first.
  */
 export const PULL_AUTOSTASH_CONFLICT_PREFIX =
