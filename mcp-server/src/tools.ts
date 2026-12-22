@@ -2566,6 +2566,16 @@ export async function get_note(
         message: "Note path resolves outside the vault (symlink?)",
       } satisfies ToolError;
     }
+    // git's and schist's own directories hold configuration and credentials,
+    // not notes: a symlink must not lead a note path into them.
+    const reserved = path.relative(realRoot, realTarget).split(path.sep)
+      .some((segment) => [".git", ".schist"].includes(segment.toLowerCase()));
+    if (reserved) {
+      return {
+        error: "PATH_TRAVERSAL",
+        message: "Note path resolves into .git or .schist (symlink?)",
+      } satisfies ToolError;
+    }
 
     let content: string;
     try {

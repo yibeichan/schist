@@ -109,6 +109,22 @@ describe("get_note vault containment", () => {
     expect(res.error).toBe("NOT_FOUND");
   });
 
+  it.each([".git", ".schist", ".GIT", ".Schist"])(
+    "refuses a note that resolves into %s, as a file or through a directory",
+    async (dir) => {
+      await fs.mkdir(path.join(vault, dir), { recursive: true });
+      await fs.writeFile(path.join(vault, dir, "leaf.md"), "INTERNAL PAYLOAD\n", "utf-8");
+      await fs.symlink(path.join(vault, dir, "leaf.md"), path.join(vault, "notes", "link.md"));
+      await fs.symlink(path.join(vault, dir), path.join(vault, "notes", "hop"));
+
+      for (const id of ["notes/link.md", "notes/hop/leaf.md"]) {
+        const res = (await get_note(vault, { id }, config)) as Record<string, unknown>;
+        expect(res.error).toBe("PATH_TRAVERSAL");
+        expect(JSON.stringify(res)).not.toContain("INTERNAL PAYLOAD");
+      }
+    },
+  );
+
   it("follows an in-vault symlink that stays inside the vault", async () => {
     // Containment is about the RESOLVED location, not about symlinks per se —
     // shared/symlinked content inside the vault must keep working.
