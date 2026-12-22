@@ -5644,6 +5644,15 @@ describe("delete_note", () => {
       expect(await fs.readFile(path.join(vault, linkerId), "utf-8")).toBe(linkerText);
     }, 30000);
 
+    it("a symlink into a .git directory of another case is skipped, as ingest skips it", async () => {
+      const { vault, config, linkerId } = await claimantVault(async (v) => {
+        await fs.mkdir(path.join(v, "archive", ".GIT"), { recursive: true });
+        await fs.writeFile(path.join(v, "archive", ".GIT", "real.md"), "---\ntitle: R\nconcept: x\n---\nb\n");
+        await fs.symlink("../archive/.GIT/real.md", path.join(v, "notes", "alias.md"));
+      });
+      expect((await cascadeX(vault, config)).repaired).toEqual([linkerId]);
+    }, 30000);
+
     it("a symlink to an in-vault file with another concept key does not block", async () => {
       const { vault, config, linkerId } = await claimantVault(async (v) => {
         await fs.mkdir(path.join(v, "archive"), { recursive: true });

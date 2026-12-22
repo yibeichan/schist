@@ -20,6 +20,7 @@ from .ingest import (
     SchemaConfigError,
     _configured_content_roots,
     _ingest_into,
+    in_skipped_dir,
     ingested_head_path,
     is_indexed_path,
     _normalize_concept_slug,
@@ -786,6 +787,9 @@ def link(args, vault_path: str, db_path: str):
             file=sys.stderr,
         )
         sys.exit(1)
+    if not source_rel.endswith('.md'):
+        print(f'Error: source must be a .md note: {args.source}', file=sys.stderr)
+        sys.exit(1)
     source_path = os.path.join(vault_path, source_rel)
     if not os.path.exists(source_path):
         print(f'Error: source not found: {args.source}', file=sys.stderr)
@@ -804,6 +808,12 @@ def link(args, vault_path: str, db_path: str):
         if os.path.islink(source_path):
             print(f'Error: source is a symlink; refusing to write through it: {args.source}',
                   file=sys.stderr)
+            sys.exit(1)
+        # Nor may the path, directly or through a symlinked directory, lead
+        # into git's or schist's own directory (the rule MCP writers apply).
+        real = os.path.relpath(os.path.realpath(source_path), os.path.realpath(vault_path))
+        if in_skipped_dir(Path(real)):
+            print(f'Error: source resolves into .git or .schist: {args.source}', file=sys.stderr)
             sys.exit(1)
         git_ops.require_clean_write_path(vault_path, source_rel)
         try:

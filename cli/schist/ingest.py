@@ -102,6 +102,14 @@ except ImportError:  # pragma: no cover — running as a bare script (a legacy
     from index_contract import INDEX_SCHEMA_VERSION
 
 SKIP_DIRS = {'.git', '.schist'}
+
+
+def in_skipped_dir(rel: Path) -> bool:
+    """True when a RESOLVED vault-relative path lies in .git or .schist, in any
+    case: on a case-insensitive filesystem `.GIT` names `.git`."""
+    return any(part.casefold() in SKIP_DIRS for part in rel.parts)
+
+
 ROOT_SUPPORT_DOCS = {'readme.md', 'schema.md', 'tags.md', 'conventions.md'}
 # CONNECTION_RE is defined below _SLUG_WS_CHARS — it is built from the same
 # explicit whitespace class (#338).
@@ -1343,7 +1351,9 @@ def _ingest_into(conn: sqlite3.Connection, vault: Path, schema_path: Path) -> in
         # symlink like notes/leak.md -> ../.git/config would pass both it and
         # the containment check while exposing excluded content (e.g. remote
         # URLs with credentials) to the index — re-check the RESOLVED path.
-        if any(part.casefold() in SKIP_DIRS for part in resolved.relative_to(vault_real).parts):
+        # Only for a path a symlink led elsewhere; the rest was filtered above.
+        target = resolved.relative_to(vault_real)
+        if target != rel and in_skipped_dir(target):
             print(f'  WARN: skipping {rel} — resolves into an excluded directory (symlink)', file=sys.stderr)
             skipped_count += 1
             continue

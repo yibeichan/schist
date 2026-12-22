@@ -986,6 +986,27 @@ def test_ingest_skips_symlink_into_excluded_dir_in_any_case(tmp_path: Path, excl
     assert titles == {"Inside"}
 
 
+def test_ingest_keeps_a_real_note_in_a_differently_cased_directory(tmp_path: Path) -> None:
+    """The any-case rule is for symlink targets; a note reached without one is
+    filtered by its own path, as before."""
+    from schist.ingest import ingest
+
+    vault = tmp_path / "vault"
+    (vault / "notes" / ".GIT").mkdir(parents=True)
+    (vault / "notes" / ".GIT" / "real.md").write_text("---\ntitle: Kept\n---\n", encoding="utf-8")
+    db = tmp_path / "schist.db"
+
+    ingest(str(vault), str(db))
+
+    conn = sqlite3.connect(db)
+    try:
+        titles = {row[0] for row in conn.execute("SELECT title FROM docs")}
+    finally:
+        conn.close()
+
+    assert titles == {"Kept"}
+
+
 def test_ingest_nonstring_title_and_topic_fall_back_to_filename(tmp_path: Path) -> None:
     """#352 (d5d4595 follow-up): non-string title/topic candidates must fall
     through to the filename-derived title without dropping the note or
