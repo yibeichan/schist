@@ -1262,14 +1262,14 @@ def _ingest_into(conn: sqlite3.Connection, vault: Path, schema_path: Path) -> in
     # SCHIST_NO_WAL=1 keeps the pre-#254 rollback-journal behavior there.
     # journal_mode requires autocommit, which holds here (fresh connection,
     # no open transaction). See #254.
-    no_wal = env_flag('SCHIST_NO_WAL')
-    conn.execute(f'PRAGMA journal_mode={"DELETE" if no_wal else "WAL"}')
-    if no_wal:
-        # A rollback-journal writer that spills its page cache takes the
-        # EXCLUSIVE lock at that moment and blocks readers for the rest of
-        # the ingest. Keep the pages in memory (about the size of the index)
-        # so readers are blocked only for the commit.
-        conn.execute('PRAGMA cache_spill = OFF')
+    mode = 'DELETE' if env_flag('SCHIST_NO_WAL') else 'WAL'
+    conn.execute(f'PRAGMA journal_mode={mode}')
+    # Keep changed pages in memory (about the size of the index) until the
+    # commit. A rollback-journal writer that spills its page cache takes the
+    # EXCLUSIVE lock at that moment and blocks readers for the rest of the
+    # ingest; a WAL writer writes and rereads the same pages, which is slow
+    # when the vault is on a network filesystem.
+    conn.execute('PRAGMA cache_spill = OFF')
 
     # schema.sql has non-ASCII text; the locale codec fails under LC_ALL=C (#962).
     # executescript commits any open transaction before it runs, so BEGIN has
