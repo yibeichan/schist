@@ -23,6 +23,7 @@ git_ops.commit is patched out so these tests exercise the pure write/validate
 behavior without spawning real git or its hooks.
 """
 
+import contextlib
 from argparse import Namespace
 from pathlib import Path
 from unittest.mock import patch
@@ -895,6 +896,40 @@ class TestLinkSourceContainment:
         assert exc.value.code == 1
         assert "resolves outside the vault" in capsys.readouterr().err
         assert outside.read_text(encoding="utf-8") == before
+
+    @pytest.mark.parametrize("planted", ["before", "at-lock"])
+    def test_rejects_symlinked_source_inside_vault(self, tmp_path, capsys, planted):
+        """`at-lock` swaps the note for a link as the write lock is taken."""
+        _vault_with_types(tmp_path)
+        target = tmp_path / "notes" / "dst.md"
+        target.write_text("---\ntitle: Dst\n---\n\nBody\n", encoding="utf-8")
+        before = target.read_text(encoding="utf-8")
+        source = tmp_path / "notes" / "src.md"
+
+        def plant():
+            source.unlink()
+            source.symlink_to("dst.md")
+
+        @contextlib.contextmanager
+        def lock(_vault):
+            if planted == "at-lock":
+                plant()
+            yield
+
+        if planted == "before":
+            plant()
+        with patch("schist.commands._vault_write_lock", lock), \
+                patch("schist.commands.git_ops.commit", return_value=(True, "")) as commit, \
+                pytest.raises(SystemExit) as exc:
+            commands.link(
+                _link_args("notes/src.md", "notes/dst.md", "extends"),
+                str(tmp_path), str(tmp_path / ".schist" / "schist.db"),
+            )
+        assert exc.value.code == 1
+        assert "source is a symlink" in capsys.readouterr().err
+        assert source.is_symlink()
+        assert target.read_text(encoding="utf-8") == before
+        commit.assert_not_called()
 
 
 class TestLinkConcurrentAppend:

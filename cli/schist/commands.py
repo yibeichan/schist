@@ -798,6 +798,13 @@ def link(args, vault_path: str, db_path: str):
     # across the RMW AND the commit so each commit stages exactly its own
     # append (mirrors MCP holding its write mutex across the git commit).
     with _vault_write_lock(vault_path):
+        # A symlinked note is refused, as MCP add_connection does: the append
+        # would rewrite it as a regular file holding its target's content.
+        # Checked under the lock, so the file checked is the file rewritten.
+        if os.path.islink(source_path):
+            print(f'Error: source is a symlink; refusing to write through it: {args.source}',
+                  file=sys.stderr)
+            sys.exit(1)
         git_ops.require_clean_write_path(vault_path, source_rel)
         try:
             markdown_io.append_connection(source_path, args.link_type, args.target, args.context,
