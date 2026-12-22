@@ -10,8 +10,8 @@ import { spawn, spawnSync } from "child_process";
 import { createRequire } from "module";
 import { fileURLToPath } from "url";
 import { load as yamlLoad } from "js-yaml";
-import type { SearchResult, Note, Concept, Connection, MemoryEntry, RecentMemoryEntry, AgentStateEntry, ConceptAlias } from "./types.js";
-import { CONNECTION_RE, parseConnections as parseConnectionsSync } from "./markdown-parser.js";
+import type { SearchResult, Note, Concept, MemoryEntry, RecentMemoryEntry, AgentStateEntry, ConceptAlias } from "./types.js";
+import { parseConnections as parseConnectionsSync } from "./markdown-parser.js";
 import { validateOwner } from "./agent-identity.js";
 import { noteIdShapeError } from "./note-id.js";
 

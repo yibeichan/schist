@@ -592,8 +592,8 @@ async function assertCleanWritePaths(vaultRoot: string, paths: string[]): Promis
 
 /**
  * Acquires the write mutex, checks out the write branch, runs fn(absPath),
- * then stages + commits relPath. Shared by writeNote and appendToNote to
- * eliminate duplicated mutex/git boilerplate.
+ * then stages + commits relPath. Shared by writeNote, rewriteNote and
+ * updateNote to eliminate duplicated mutex/git boilerplate.
  *
  * Dedup: after staging, if the working tree shows no change against HEAD for
  * relPath, the commit is skipped and `committed: false` is returned with the
@@ -636,8 +636,8 @@ async function withWriteLock(
       // Authoritative symlink/containment guard, post-checkout — the only point
       // where on-disk symlink state matches the write branch (see
       // assertResolvesInside). Lives HERE, not in each caller's fn, so every
-      // writer routed through withWriteLock is covered; writeNote and
-      // appendToNote skipped it when it lived only in updateNote's fn (#323).
+      // writer routed through withWriteLock is covered; other writers skipped
+      // it when it lived only in updateNote's fn (#323).
       // Must run AFTER the mkdir above: the guard realpaths the parent dir,
       // which may not exist yet for a brand-new subdirectory.
       await assertResolvesInside(vaultRoot, relPath);
@@ -1034,35 +1034,6 @@ export async function writeNote(
       } else {
         await atomicWriteFile(absPath, content, vaultRoot);
       }
-    }
-  );
-}
-
-export async function appendToNote(
-  vaultRoot: string,
-  relPath: string,
-  addition: string,
-  owner?: string
-): Promise<WriteResult> {
-  assertPathSafe(vaultRoot, relPath);
-  return withWriteLock(
-    vaultRoot,
-    relPath,
-    `feat(schist): append to ${sanitizeCommitTitle(relPath)} — ${attribution(owner)}`,
-    async (absPath) => {
-      let existing = "";
-      try {
-        existing = await fs.readFile(absPath, "utf-8");
-      } catch (e) {
-        // ENOENT is the expected "note doesn't exist yet, create it" case. ANY
-        // other read error (EACCES, EIO, stale NFS handle) must NOT be swallowed:
-        // leaving `existing=""` would make atomicWriteFile overwrite the note
-        // with ONLY the addition, erasing all prior content (#449). Re-raise so
-        // the append aborts loudly and the existing note is preserved.
-        if ((e as NodeJS.ErrnoException)?.code !== "ENOENT") throw e;
-      }
-      const newContent = existing + (existing.endsWith("\n") ? "" : "\n") + addition;
-      await atomicWriteFile(absPath, newContent, vaultRoot);
     }
   );
 }

@@ -2577,7 +2577,6 @@ export async function get_note(
       return normalizeError(e, "INGEST_ERROR");
     }
 
-    const { parseNote } = await import("./markdown-parser.js");
     const { metadata, body, connections, connectionsProblem } = parseNote(content);
     const meta = metadata as Record<string, unknown>;
     const warning = connectionsWarning(connectionsProblem);
