@@ -423,6 +423,24 @@ def ref_rejection(identity: str, acl: VaultACL, newrev: str, refname: str,
     return None
 
 
+def history_rejection(identity: str, oldrev: str, newrev: str, refname: str) -> str | None:
+    """Why an update of an existing ref by an identity without `*` write is
+    refused, or None: the pushed tip must contain the current one. Checked by
+    the hook, not by a `receive.*` setting, so existing hubs get the rule.
+    Raises when git cannot tell (any exit but 0 or 1, or a timeout). The
+    wording avoids the phrases the spoke classifiers read as a clone that is
+    merely behind."""
+    r = subprocess.run(["git", "merge-base", "--is-ancestor", oldrev, newrev],
+                       capture_output=True, timeout=30)
+    if r.returncode == 0:
+        return None
+    if r.returncode == 1:
+        return (f"{refname}: '{identity}' may only fast-forward it, and the pushed commit does "
+                "not contain the hub's current tip. Run `git pull --rebase`, then push without "
+                "--force; only a '*' writer may rewrite history")
+    raise subprocess.CalledProcessError(r.returncode, r.args)
+
+
 def _bad_opener(data: bytes) -> bool:
     """True when gray-matter (the MCP server's parser) would read a language
     name after the opening `---`: the rest of that line, trimmed, is not
@@ -1045,6 +1063,19 @@ def main(
     scan_totals = [0, 0]
     for oldrev, newrev, refname in updates:
         reason = ref_rejection(identity, acl, newrev, refname, branch)
+        if reason is None and not wildcard and ZERO_SHA not in (oldrev, newrev):
+            try:
+                reason = history_rejection(identity, oldrev, newrev, refname)
+            except (subprocess.TimeoutExpired, OSError, subprocess.CalledProcessError) as e:
+                # As for vault.yaml: only a fault a retry may clear is worded
+                # as one. Either way the push is refused.
+                if isinstance(e, subprocess.CalledProcessError) and not _killed(e):
+                    print(f"ERROR: failed to diff {oldrev}..{newrev}: the history check "
+                          f"failed ({_git_failure(e)}).", file=sys.stderr)
+                else:
+                    print(f"ERROR: the hub could not read the history of this push "
+                          f"({_git_failure(e)}); please retry the push.", file=sys.stderr)
+                return 1
         if reason is not None:
             ref_reasons.append(reason)
             # Still scan what the ref carries (a deletion carries nothing):

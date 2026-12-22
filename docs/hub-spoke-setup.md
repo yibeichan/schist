@@ -240,6 +240,12 @@ identity's write scope. Check:
   `vault.yaml`. Parent scopes grant child access (`write: [research]` covers
   `research/laptop/note.md`).
 
+### "REJECTED: push updates refs this identity may not change" ("may only fast-forward it")
+
+A participant without `*` write may update the served branch only as a
+fast-forward. Run `git pull --rebase` on the spoke and push without
+`--force`. A history repair is pushed by a `*` writer.
+
 ### "REJECTED: push contains files the hub refuses for every identity"
 
 No vault.yaml change helps here: the hub refuses these files whoever pushes

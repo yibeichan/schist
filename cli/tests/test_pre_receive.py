@@ -16,6 +16,7 @@ from unittest.mock import patch
 
 import pytest
 
+from schist import pre_receive
 from schist.acl import VaultACL, parse_vault_data
 from schist.pre_receive import (
     FRONTMATTER_SCOPE,
@@ -57,6 +58,21 @@ VAULT_DATA = {
 @pytest.fixture()
 def acl() -> VaultACL:
     return parse_vault_data(VAULT_DATA)
+
+
+@pytest.fixture(autouse=True)
+def _placeholder_revs_fast_forward(monkeypatch):
+    """Many tests drive main() with placeholder revs ("aaa bbb") and a patched
+    file listing; git cannot answer ancestry for those. Full revs go to the
+    real check."""
+    real = getattr(pre_receive, "history_rejection", None)
+
+    def check(identity, oldrev, newrev, refname):
+        if len(oldrev) < 40:
+            return None
+        return real(identity, oldrev, newrev, refname)
+
+    monkeypatch.setattr(pre_receive, "history_rejection", check, raising=False)
 
 
 # ---------------------------------------------------------------------------
@@ -3151,3 +3167,128 @@ def test_a_note_whose_path_holds_a_line_break_is_read_under_any_locale(tmp_path,
                               capture_output=True, text=True, check=True).stdout.split()
     r = _run_in_locale(locale_name, repo, _FIND_BAD, old, new)
     assert r.stdout.strip() == ascii(["research/mario/x\n" + chr(0xED) + ".md"]), r.stderr
+
+
+# ── Scoped identities update a ref only as a fast-forward ────────────────────
+
+_HISTORY_VAULT = b"""name: t
+vault_version: 1
+scope_convention: subdirectory
+participants:
+  - {name: admin, type: agent}
+  - {name: alpha, type: agent}
+access:
+  admin: {read: ["*"], write: ["*"]}
+  alpha: {read: ["*"], write: [research]}
+"""
+
+
+def _history_hub(tmp_path, monkeypatch):
+    """A hub running the real hook, and a clone whose `main` is two commits
+    past the seed, both pushed."""
+    monkeypatch.delenv("GIT_DIR", raising=False)
+    hub, _ = _bare_repo_with(tmp_path, [{"vault.yaml": _HISTORY_VAULT},
+                                        {"research/a.md": b"a\n"},
+                                        {"research/b.md": b"b\n"}])
+    hook = hub / "hooks" / "pre-receive"
+    package = str(Path(__file__).resolve().parents[1])
+    hook.write_text(f"#!{sys.executable}\nimport sys\nsys.path.insert(0, {package!r})\n"
+                    "from schist.pre_receive import main\nsys.exit(main())\n", encoding="utf-8")
+    hook.chmod(0o755)
+    work = tmp_path / "work"
+    subprocess.run(["git", "clone", "-q", str(hub), str(work)], check=True)
+
+    def git(*args, identity=None):
+        env = {**os.environ, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.com",
+               "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.com"}
+        if identity:
+            env["SCHIST_IDENTITY"] = identity
+        return subprocess.run(["git", *args], cwd=work, env=env, capture_output=True,
+                              text=True, encoding="utf-8")
+
+    def commit(name):
+        path = work / "research" / name
+        path.write_text(f"{name}\n", encoding="utf-8")
+        assert git("add", "--", f"research/{name}").returncode == 0
+        assert git("commit", "-qm", name).returncode == 0
+
+    def tip():
+        return subprocess.run(["git", "rev-parse", "main"], cwd=hub, capture_output=True,
+                              text=True, check=True).stdout.strip()
+
+    return hub, git, commit, tip
+
+
+class TestScopedHistory:
+    def test_fast_forwards_are_accepted(self, tmp_path, monkeypatch):
+        """The pushed objects are still quarantined when the hook runs."""
+        _hub, git, commit, tip = _history_hub(tmp_path, monkeypatch)
+        commit("c.md")
+        r = git("push", "origin", "main", identity="alpha")
+        assert r.returncode == 0, r.stderr
+        # A merge that contains the hub's tip is a fast-forward too.
+        assert git("checkout", "-qb", "side", "HEAD~1").returncode == 0
+        commit("side.md")
+        assert git("checkout", "-q", "main").returncode == 0
+        assert git("merge", "-q", "--no-ff", "-m", "merge", "side").returncode == 0
+        r = git("push", "origin", "main", identity="alpha")
+        assert r.returncode == 0, r.stderr
+        assert tip() == git("rev-parse", "HEAD").stdout.strip()
+
+    @pytest.mark.parametrize("shape", ["rewritten", "rewound"])
+    def test_a_scoped_identity_cannot_rewrite_the_branch(self, tmp_path, monkeypatch, shape):
+        from schist.sync import classify_push_failure
+        hub, git, commit, tip = _history_hub(tmp_path, monkeypatch)
+        before = tip()
+        assert git("reset", "-q", "--hard", "HEAD~1").returncode == 0
+        if shape == "rewritten":
+            commit("c.md")
+        r = git("push", "-f", "origin", "main", identity="alpha")
+        assert r.returncode != 0
+        assert tip() == before
+        assert "may only fast-forward it" in r.stderr and "git pull --rebase" in r.stderr
+        assert classify_push_failure(r.stdout + r.stderr) == "acl"
+        log = (hub / "hooks" / "rejected-pushes.log").read_text(encoding="utf-8")
+        assert "REF_REJECTED identity=alpha" in log and "may only fast-forward it" in log
+
+    def test_a_wildcard_writer_may_still_rewrite_the_branch(self, tmp_path, monkeypatch):
+        _hub, git, _commit, tip = _history_hub(tmp_path, monkeypatch)
+        assert git("reset", "-q", "--hard", "HEAD~1").returncode == 0
+        r = git("push", "-f", "origin", "main", identity="admin")
+        assert r.returncode == 0, r.stderr
+        assert tip() == git("rev-parse", "HEAD").stdout.strip()
+
+    @staticmethod
+    def _main(acl, tmp_path, old):
+        with patch("schist.pre_receive.get_changed_files", return_value=[]), \
+                patch("schist.pre_receive.find_bad_frontmatter", return_value=[]):
+            return main(stdin=[f"{old} {'b' * 40} refs/heads/main"], acl=acl,
+                        identity="cluster-mario", log_path=tmp_path / "rejected.log",
+                        db_path=tmp_path / "rl.sqlite")
+
+    def test_undetermined_ancestry_refuses_as_a_hub_error(self, acl, tmp_path, monkeypatch,
+                                                          capsys):
+        hub, _ = _bare_repo_with(tmp_path, [SEED])
+        monkeypatch.setenv("GIT_DIR", str(hub))
+        assert self._main(acl, tmp_path, "a" * 40) == 1     # neither commit exists
+        err = capsys.readouterr().err
+        assert err.startswith("ERROR: failed to diff ") and "git exited 128" in err
+        assert "REJECTED" not in err
+
+    @pytest.mark.parametrize("failure", [
+        subprocess.TimeoutExpired("git merge-base", 30),
+        subprocess.CalledProcessError(-9, ["git", "merge-base"]),
+        OSError("cannot run git"),
+    ], ids=["timeout", "killed", "oserror"])
+    def test_a_transient_ancestry_failure_asks_for_a_retry(self, acl, tmp_path, monkeypatch,
+                                                           capsys, failure):
+        monkeypatch.setenv("GIT_DIR", str(tmp_path))
+        with patch("schist.pre_receive.history_rejection", side_effect=failure):
+            assert self._main(acl, tmp_path, "a" * 40) == 1
+        err = capsys.readouterr().err
+        assert err.startswith("ERROR: the hub could not read the history of this push")
+
+    def test_creating_the_served_branch_needs_no_ancestry(self, acl, tmp_path, monkeypatch):
+        monkeypatch.setenv("GIT_DIR", str(tmp_path))
+        with patch("schist.pre_receive.history_rejection", side_effect=AssertionError):
+            assert self._main(acl, tmp_path, "0" * 40) == 0
