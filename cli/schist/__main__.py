@@ -278,7 +278,7 @@ def main():
     p_sync_pull.add_argument(
         '--autostash', action='store_true', default=False,
         help='Set uncommitted edits to tracked files aside, pull, and put them '
-             'back (git pull --rebase --autostash). Without it a dirty tree '
+             'back (git rebase --autostash). Without it a dirty tree '
              'refuses to pull.',
     )
     p_sync_push = sync_sub.add_parser('push', help='Push local changes to hub')

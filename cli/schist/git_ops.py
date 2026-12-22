@@ -638,8 +638,8 @@ def current_branch(vault_path: str) -> str:
         )
     except subprocess.TimeoutExpired:
         return ''
-    # The name goes straight back into `git pull origin <branch>`, so it must
-    # round-trip byte for byte: fsdecode (surrogateescape) keeps a branch that
+    # The name goes straight back into git as a ref (`fetch`, `push`), so it
+    # must round-trip byte for byte: fsdecode (surrogateescape) keeps a branch that
     # is not valid UTF-8 intact, where a strict decode raised and `replace`
     # would have named a branch that does not exist (#692).
     return os.fsdecode(result.stdout).strip()
@@ -731,7 +731,7 @@ PULL_ABORT_FAILED_MARKER = "rebase --abort also timed out"
 PUSH_NO_RESPONSE_PREFIX = "Push timed out after"
 
 # The banner for an autostash pull (`sync pull --autostash`) that
-# did not hand the user's uncommitted edits back. `git pull --autostash`
+# did not hand the user's uncommitted edits back. `git rebase --autostash`
 # reports that with exit 0 -- whether the stash conflicted with the incoming
 # changes or could not be applied at all -- so without this the pull read as
 # a clean success while the edits sat unannounced in the stash (or the tree
