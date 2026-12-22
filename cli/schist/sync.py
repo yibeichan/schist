@@ -818,7 +818,7 @@ def sync_pull(args, vault_path: str, db_path: str) -> None:
                 ok, output = git_ops.rebase_onto_fetched(
                     vault_path, fetched_branch=fetched_branch)
     if not ok:
-        def _unreachable(*, tree_certain: bool = True) -> None:
+        def _unreachable() -> None:
             # Parity with sync_push (#567): pull had no network branch at all,
             # so an unreachable hub printed a generic "pull failed" and every
             # downstream consumer — the launchd daily-health classifier
@@ -826,19 +826,8 @@ def sync_pull(args, vault_path: str, db_path: str) -> None:
             # rebase conflict", which sent the user hunting a conflict that
             # never existed. Refused vs unreachable is the axis that matters:
             # the hub never answered, so there is nothing to resolve.
-            if tree_certain:
-                print("Hub unreachable — no changes pulled. Retry when network is "
-                      "available.", file=sys.stderr)
-            else:
-                # The rebase's abort ALSO timed out, so the rebase may be
-                # half-applied. Claiming "no changes pulled" here would be the
-                # same unestablished assertion this whole branch exists to
-                # remove; the next sync's cleanup_stale_git_state clears the
-                # leftover state before retrying.
-                print("Hub unreachable, and the rebase could not be aborted — the "
-                      "working tree may be mid-rebase. Re-run `schist sync pull` "
-                      "when the network is back; it clears leftover rebase state "
-                      "first.", file=sys.stderr)
+            print("Hub unreachable — no changes pulled. Retry when network is "
+                  "available.", file=sys.stderr)
             print(f"  Detail: {output}", file=sys.stderr)
 
         # ORDER MATTERS, and these tests are not interchangeable (#571/#652).
@@ -880,23 +869,12 @@ def sync_pull(args, vault_path: str, db_path: str) -> None:
             print(f"Error: {output}", file=sys.stderr)
             sys.exit(1)
         if branch == "timeout":
-            _unreachable(
-                tree_certain=git_ops.PULL_ABORT_FAILED_MARKER not in output)
+            _unreachable()
         elif branch == "conflict":
-            # The abort marker has to be read on THIS branch too (#613). #571
-            # added that check one branch up, where the pull itself timed out,
-            # and left this one asserting the abort succeeded unconditionally
-            # — but the rebase step attempts the same bounded abort on its
-            # ordinary `returncode != 0` path, appends the same marker when it
-            # stalls, and returns git's own output. That output does not start
-            # with PULL_NO_RESPONSE_PREFIX, so it lands here, and a genuine
-            # conflict whose abort hit an NFS stall or a stale lock was told
-            # "Local state is unchanged".
-            #
-            # It stays on THIS branch rather than being routed to
-            # `_unreachable`: the hub answered, so nothing here is unreachable,
-            # and the conflict is real and has a recovery procedure the user
-            # still needs. Only the claim about the tree changes.
+            # The rebase step bounds its `rebase --abort`, and appends the
+            # abort marker to git's own output when that stalls (#613). A
+            # conflict is still a conflict then, with a recovery procedure the
+            # user needs; only the claim about the tree changes.
             _print_conflict_recovery(
                 vault_path, config, output,
                 tree_restored=git_ops.PULL_ABORT_FAILED_MARKER not in output)

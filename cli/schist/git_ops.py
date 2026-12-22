@@ -927,28 +927,76 @@ def rebase_onto_fetched(vault_path: str, autostash: bool = False,
     branch since; rebasing that one onto a remote-tracking ref this pull
     never refreshed would be wrong, so a mismatch refuses instead.
     """
-    if fetched_branch is not None:
-        branch_now = current_branch(vault_path)
-        if branch_now and branch_now != fetched_branch:
+    try:
+        branch = current_branch(vault_path)
+        if not branch:
+            # '' must never reach git as a refspec: some commands read it as
+            # the remote's default branch and succeed. Fail loudly instead. #325
+            return False, _DETACHED_HEAD_MESSAGE
+        if fetched_branch is not None and branch != fetched_branch:
             return False, (
-                f"The vault switched from branch '{fetched_branch}' to '{branch_now}' "
+                f"The vault switched from branch '{fetched_branch}' to '{branch}' "
                 "while the pull was fetching, so nothing was rebased. Run "
                 "`schist sync pull` again."
             )
-
-    def command(branch: str) -> list[str]:
-        return ['git', 'rebase',
-                '--autostash' if autostash else '--no-autostash', _remote_tracking_ref(branch)]
-
-    return _rebase_onto_origin(vault_path, autostash, command, _local_rebase_timeout_message)
+        # With --autostash, an uncommitted edit to a tracked file no longer
+        # fails the rebase ("cannot rebase: You have unstaged changes"): git
+        # stashes the edits, rebases, and re-applies them. A rebase conflict's
+        # `rebase --abort` below re-applies the stash too.
+        stash_before = None
+        if autostash:
+            probe_ok, stash_before = _stash_ref(vault_path)
+            if not probe_ok:
+                return False, (
+                    "Could not read the git stash state, so an autostash pull "
+                    "could not verify it would hand your edits back; nothing "
+                    "was pulled. Check `git stash list` in the vault, or "
+                    "commit the edits and pull without --autostash."
+                )
+        result = subprocess.run(
+            ['git', 'rebase', '--autostash' if autostash else '--no-autostash',
+             _remote_tracking_ref(branch)],
+            cwd=vault_path, capture_output=True, **_GIT_TEXT, timeout=60,
+        )
+        output = result.stdout + result.stderr
+        if result.returncode == 0 and autostash:
+            stash_result = _check_autostash(
+                vault_path, stash_before, output.strip())
+            if stash_result is not None:
+                return stash_result
+        if result.returncode != 0:
+            # Abort the failed rebase to restore clean state. Best-effort and
+            # bounded (#321): if the abort itself stalls (NFS, stale lock),
+            # surface the original pull error — sync's cleanup_stale_git_state
+            # clears leftover rebase state on the next run.
+            try:
+                subprocess.run(
+                    ['git', 'rebase', '--abort'],
+                    cwd=vault_path, capture_output=True, **_GIT_TEXT, timeout=30,
+                )
+            except subprocess.TimeoutExpired:
+                output += "\n(rebase --abort also timed out after 30s; rerun sync to clean up)"
+            return False, output.strip()
+        return True, output.strip()
+    except subprocess.TimeoutExpired as timeout_exc:
+        # Abort any in-progress rebase to restore clean state (bounded, #321).
+        try:
+            subprocess.run(
+                ['git', 'rebase', '--abort'],
+                cwd=vault_path, capture_output=True, **_GIT_TEXT, timeout=30,
+            )
+        except subprocess.TimeoutExpired:
+            return False, _local_rebase_timeout_message(timeout_exc, True)
+        return False, _local_rebase_timeout_message(timeout_exc, False)
+    except subprocess.CalledProcessError as e:
+        return False, (e.stdout or '') + (e.stderr or '')
 
 
 def fetch_origin(vault_path: str, branch: str) -> tuple[bool, str]:
     """`git fetch origin <branch>`, returning (ok, output) for classification.
 
-    A timeout carries PULL_NO_RESPONSE_PREFIX
-    plus the child's partial output, for sync's pull-failure classification
-    (unreachable, refused, ...).
+    A timeout carries PULL_NO_RESPONSE_PREFIX plus the child's partial
+    output, for sync's pull-failure classification (unreachable, refused, ...).
 
     The refspec is explicit because a spoke is a shallow, hence
     single-branch, clone: its configured refspec covers only the hub's
@@ -990,66 +1038,6 @@ def _local_rebase_timeout_message(timeout_exc: subprocess.TimeoutExpired,
                 "rerun sync to clean up")
     return (f"Rebase onto the fetched hub branch timed out after {timeout_exc.timeout}s "
             "(stale index.lock or NFS stall?); the rebase was aborted")
-
-
-def _rebase_onto_origin(vault_path, autostash, command, timeout_message) -> tuple[bool, str]:
-    """The body of rebase_onto_fetched, run once the branch check passed."""
-    try:
-        branch = current_branch(vault_path)
-        if not branch:
-            # '' must never reach git as a refspec: some commands read it as
-            # the remote's default branch and succeed. Fail loudly instead. #325
-            return False, _DETACHED_HEAD_MESSAGE
-        # With --autostash, an uncommitted edit to a tracked file no longer
-        # fails the pull ("cannot pull with rebase: You have unstaged
-        # changes"): git stashes the edits, rebases, and re-applies them. A
-        # rebase conflict's `rebase --abort` below re-applies the stash too.
-        stash_before = None
-        if autostash:
-            probe_ok, stash_before = _stash_ref(vault_path)
-            if not probe_ok:
-                return False, (
-                    "Could not read the git stash state, so an autostash pull "
-                    "could not verify it would hand your edits back; nothing "
-                    "was pulled. Check `git stash list` in the vault, or "
-                    "commit the edits and pull without --autostash."
-                )
-        result = subprocess.run(
-            command(branch),
-            cwd=vault_path, capture_output=True, **_GIT_TEXT, timeout=60,
-        )
-        output = result.stdout + result.stderr
-        if result.returncode == 0 and autostash:
-            stash_result = _check_autostash(
-                vault_path, stash_before, output.strip())
-            if stash_result is not None:
-                return stash_result
-        if result.returncode != 0:
-            # Abort the failed rebase to restore clean state. Best-effort and
-            # bounded (#321): if the abort itself stalls (NFS, stale lock),
-            # surface the original pull error — sync's cleanup_stale_git_state
-            # clears leftover rebase state on the next run.
-            try:
-                subprocess.run(
-                    ['git', 'rebase', '--abort'],
-                    cwd=vault_path, capture_output=True, **_GIT_TEXT, timeout=30,
-                )
-            except subprocess.TimeoutExpired:
-                output += "\n(rebase --abort also timed out after 30s; rerun sync to clean up)"
-            return False, output.strip()
-        return True, output.strip()
-    except subprocess.TimeoutExpired as timeout_exc:
-        # Abort any in-progress rebase to restore clean state (bounded, #321).
-        try:
-            subprocess.run(
-                ['git', 'rebase', '--abort'],
-                cwd=vault_path, capture_output=True, **_GIT_TEXT, timeout=30,
-            )
-        except subprocess.TimeoutExpired:
-            return False, timeout_message(timeout_exc, True)
-        return False, timeout_message(timeout_exc, False)
-    except subprocess.CalledProcessError as e:
-        return False, (e.stdout or '') + (e.stderr or '')
 
 
 def push(vault_path: str) -> tuple[bool, str]:

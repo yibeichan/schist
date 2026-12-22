@@ -2309,26 +2309,9 @@ class TestPullFailureBranchOrdering:
         assert "Hub refused connection" in err
         assert "pull failed" not in err.lower()
 
-    def test_abort_failure_does_not_claim_the_tree_is_untouched(
-            self, tmp_path, capsys, monkeypatch):
-        """Found reviewing the #571 fix itself. BOTH timeout returns open with
-        PULL_NO_RESPONSE_PREFIX, but only one of them managed to abort the
-        rebase. When the abort also timed out the tree may be mid-rebase with
-        commits partly applied, so "no changes pulled" is an unestablished
-        assertion — the exact thing this branch exists to remove."""
-        from schist import git_ops
-        self._pull_returns(monkeypatch, (
-            f"{git_ops.PULL_NO_RESPONSE_PREFIX} "
-            f"({git_ops.PULL_ABORT_FAILED_MARKER}; rerun sync to clean up)"))
-        err = self._run(tmp_path, capsys).err
-        assert "Hub unreachable" in err
-        assert "no changes pulled" not in err
-        assert "may be mid-rebase" in err
-
     def test_a_clean_abort_does_still_claim_the_tree_is_untouched(
             self, tmp_path, capsys, monkeypatch):
-        """The other direction — the common case must keep its stronger, and
-        true, statement, or the fix just makes every timeout vague."""
+        """A timed-out pull changed nothing, and says so."""
         from schist import git_ops
         self._pull_returns(monkeypatch, (
             f"{git_ops.PULL_NO_RESPONSE_PREFIX} (hub unreachable, VPN down, or a "
@@ -2339,17 +2322,14 @@ class TestPullFailureBranchOrdering:
 
     def test_a_conflict_whose_abort_failed_does_not_claim_state_unchanged(
             self, tmp_path, capsys, monkeypatch):
-        """#613, and the same defect as the pair above one branch over.
+        """#613: a conflict whose abort failed must not be told the tree is
+        untouched.
 
-        #571 taught the PULL_NO_RESPONSE_PREFIX branch to read the abort
-        marker and left the conflict branch asserting a clean abort
-        unconditionally. But the rebase step runs the same bounded
+        The rebase step runs a bounded
         `rebase --abort` on its ordinary `returncode != 0` path, appends the
         same marker when that stalls, and returns git's own output — which
         does NOT start with the timeout prefix, so it lands on the conflict
-        branch. The fixture therefore omits the prefix deliberately: with it,
-        the branch above would handle the input and this test would pass
-        without the fix.
+        branch. The fixture omits the prefix for that reason.
         """
         from schist import git_ops
         output = ("CONFLICT (content): Merge conflict in research/note.md\n"
@@ -2861,18 +2841,6 @@ class TestAbortTimeoutSuffixDoesNotForgeATransportError:
 
         assert "timed out" in combined.lower(), "suffix must still be present"
         assert _is_network_error(combined) is False
-
-    def test_wrapper_timeout_with_stalled_abort_is_still_network(self):
-        """The other half: a REAL pull timeout must stay on the unreachable
-        side, and must still report the tree as uncertain."""
-        from schist import git_ops
-        from schist.sync import _is_network_error
-
-        output = (f"{git_ops.PULL_NO_RESPONSE_PREFIX} "
-                  "(rebase --abort also timed out; rerun sync to clean up)")
-
-        assert _is_network_error(output) is True
-        assert git_ops.PULL_ABORT_FAILED_MARKER in output
 
 
 def test_pull_failure_branch_order_is_pinned_at_classifier_altitude() -> None:
