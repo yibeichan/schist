@@ -1486,10 +1486,6 @@ export function searchMemory(opts: {
 }): MemoryEntry[] {
   const db = openMemoryDb();
   try {
-    // Expire TTL-based agent_state rows while we have the DB open
-    db.exec(`DELETE FROM agent_state WHERE ttl_hours IS NOT NULL AND
-      datetime(updated_at, '+' || ttl_hours || ' hours') < datetime('now')`);
-
     const limit = opts.limit ?? 50;
     const offset = opts.offset ?? 0;
     const params: unknown[] = [];
