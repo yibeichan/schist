@@ -1343,7 +1343,7 @@ def _ingest_into(conn: sqlite3.Connection, vault: Path, schema_path: Path) -> in
         # symlink like notes/leak.md -> ../.git/config would pass both it and
         # the containment check while exposing excluded content (e.g. remote
         # URLs with credentials) to the index — re-check the RESOLVED path.
-        if any(part in SKIP_DIRS for part in resolved.relative_to(vault_real).parts):
+        if any(part.casefold() in SKIP_DIRS for part in resolved.relative_to(vault_real).parts):
             print(f'  WARN: skipping {rel} — resolves into an excluded directory (symlink)', file=sys.stderr)
             skipped_count += 1
             continue

@@ -963,6 +963,29 @@ def test_ingest_skips_symlinked_dir_outside_vault(tmp_path: Path) -> None:
     assert titles == {"Inside"}
 
 
+@pytest.mark.parametrize("excluded", [".GIT", ".Schist"])
+def test_ingest_skips_symlink_into_excluded_dir_in_any_case(tmp_path: Path, excluded: str) -> None:
+    """On a case-insensitive filesystem these name .git and .schist."""
+    from schist.ingest import ingest
+
+    vault = tmp_path / "vault"
+    (vault / excluded).mkdir(parents=True)
+    (vault / excluded / "config").write_text("---\ntitle: Internal\n---\n", encoding="utf-8")
+    _write_note(vault, "2026-07-07-real.md", "---\ntitle: Inside\n---\n\nBody.\n")
+    (vault / "notes" / "leak.md").symlink_to(vault / excluded / "config")
+    db = tmp_path / "schist.db"
+
+    ingest(str(vault), str(db))
+
+    conn = sqlite3.connect(db)
+    try:
+        titles = {row[0] for row in conn.execute("SELECT title FROM docs")}
+    finally:
+        conn.close()
+
+    assert titles == {"Inside"}
+
+
 def test_ingest_nonstring_title_and_topic_fall_back_to_filename(tmp_path: Path) -> None:
     """#352 (d5d4595 follow-up): non-string title/topic candidates must fall
     through to the filename-derived title without dropping the note or
