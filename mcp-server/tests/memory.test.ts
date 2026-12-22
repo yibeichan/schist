@@ -394,6 +394,36 @@ describe("get_agent_state through the tool layer (#678)", () => {
   });
 });
 
+describe("an expired agent_state row", () => {
+  function expire(key: string) {
+    const db = new Database(process.env.SCHIST_MEMORY_DB!);
+    db.prepare("UPDATE agent_state SET updated_at = datetime('now', '-2 hours') WHERE key = ?").run(key);
+    db.close();
+  }
+
+  it("does not stop a new SCHIST_TEAM_OWNER from setting the key", () => {
+    process.env.SCHIST_TEAM_OWNER = "old-lead";
+    setStateAs("old-lead", "team.focus", "a", 1);
+    expire("team.focus");
+    process.env.SCHIST_TEAM_OWNER = "new-lead";
+    setStateAs("new-lead", "team.focus", "b");
+    expect(getAgentState("team.focus")).toMatchObject({ owner: "new-lead", value: "b" });
+  });
+
+  it("still blocks a new SCHIST_TEAM_OWNER while unexpired", () => {
+    process.env.SCHIST_TEAM_OWNER = "old-lead";
+    setStateAs("old-lead", "team.focus", "a", 1);
+    process.env.SCHIST_TEAM_OWNER = "new-lead";
+    expect(() => setStateAs("new-lead", "team.focus", "b")).toThrow(/owned by another agent/);
+  });
+
+  it("is reported as not deleted", () => {
+    setStateAs("sansan", "sansan.temp", "x", 1);
+    expire("sansan.temp");
+    expect(deleteAgentState("sansan.temp", "sansan")).toEqual({ deleted: false });
+  });
+});
+
 // ---------------------------------------------------------------------------
 // deleteAgentState — owner enforcement
 // ---------------------------------------------------------------------------

@@ -229,8 +229,8 @@ Order matters: A and B are prerequisites for shape-ossifying features
 The optional `.ingested-head` file beside an index records the vault commit at
 the start of ingest. Normal builds check this stamp and Git status for signs that
 the indexed Markdown may differ. Existing indexes remain readable. The MCP write
-tools also read it: when it already names the commit a write just made, they do
-not start a second ingest.
+tools also read it: when it already names the commit a write just made and the
+index reflects that write, they do not start a second ingest.
 
 With `schist build --require-fresh`, a missing stamp or unknown vault HEAD stops
 the build. A separate temporary index is ingested from the current sources and

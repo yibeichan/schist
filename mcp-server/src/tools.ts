@@ -6,6 +6,7 @@ import * as fs from "fs/promises";
 import { readFileSync, constants as fsConstants } from "fs";
 import * as path from "path";
 import { fileURLToPath } from "url";
+import { types as utilTypes } from "util";
 import { spawn } from "child_process";
 import { load as yamlLoad } from "js-yaml";
 import * as sqliteReader from "./sqlite-reader.js";
@@ -329,7 +330,9 @@ function normalizeError(e: unknown, fallbackCode = "GIT_ERROR"): ToolError {
     return { error: te.error as string, message: te.message as string, details: te.details };
   }
   // Real Error instance — .message is non-enumerable, must be lifted explicitly
-  if (e instanceof Error) {
+  // isNativeError: an error from a native addon loaded in another realm (Jest's
+  // VM modules) fails instanceof.
+  if (e instanceof Error || utilTypes.isNativeError(e)) {
     const extra = e as Error & { error?: string };
     // The stack names the server's install paths: for its log, not the client.
     console.error("[schist] tool error:", e.stack);
@@ -464,18 +467,22 @@ export function triggerIngestion(vaultRoot: string): void {
 
 /**
  * triggerIngestion after a write tool, unless the post-commit hook already
- * indexed this write's commit. schist-ingest stamps the HEAD it indexed, only
- * once the index is complete. Anything short of that exact SHA (no hook, a
- * failed hook, nothing committed, a commit warning) spawns.
+ * indexed this write. schist-ingest stamps the HEAD it indexed, only once the
+ * index is complete, but it also completes when it skips a file it could not
+ * read, so the written notes must be in the index too (and a deleted one gone).
+ * Anything short of that (no hook, a failed hook, nothing committed, a commit
+ * warning) spawns.
  */
 async function ingestUnlessIndexed(
   vaultRoot: string,
   write: { committed: boolean; commitSha: string; commitWarning?: string },
+  present: string[],
+  absent: string[] = [],
 ): Promise<void> {
   if (write.committed && !write.commitWarning) {
     try {
       const stamp = await fs.readFile(path.join(vaultRoot, ".schist", "schist.db.ingested-head"), "utf-8");
-      if (stamp.trim() === write.commitSha) return;
+      if (stamp.trim() === write.commitSha && sqliteReader.indexHolds(vaultRoot, present, absent)) return;
     } catch {
       // No readable stamp: index it here.
     }
@@ -1837,7 +1844,8 @@ function isAclRejection(outcome: SyncCommandOutcome): boolean {
 
 /**
  * Mirrors `PULL_AUTOSTASH_CONFLICT_PREFIX` in `cli/schist/git_ops.py` (pinned
- * by a parity test). `schist sync pull` uses `git pull --rebase --autostash`;
+ * by a parity test). `schist sync pull` passes `git pull --rebase
+ * --no-autostash` unless given `--autostash` (sync_retry's opt-in). With it,
  * when the rebase succeeds but the user's stashed edits will not re-apply,
  * the CLI saves them in the git stash, resets the tree, and fails with this
  * line. Its text says "conflict", so isRebaseConflict would misreport a
@@ -3044,7 +3052,7 @@ export async function create_note(
     // silently strand any catch-up push for previously-failed sync attempts.
     // Ingestion is skipped only when the post-commit hook has already indexed
     // this commit (see ingestUnlessIndexed).
-    await ingestUnlessIndexed(vaultRoot, result);
+    await ingestUnlessIndexed(vaultRoot, result, [relPath]);
     triggerSpokePush(vaultRoot);
 
     // Surface any pending sync-failure sentinel. Typically catches PRIOR
@@ -3174,7 +3182,7 @@ export async function create_concept(
       throw e;
     }
 
-    await ingestUnlessIndexed(vaultRoot, result);
+    await ingestUnlessIndexed(vaultRoot, result, [relPath]);
     triggerSpokePush(vaultRoot);
 
     const syncWarning = await readSyncWarning(vaultRoot);
@@ -3275,7 +3283,7 @@ export async function add_connection(
       (current) => insertConnectionLine(current, connLine),
     );
 
-    await ingestUnlessIndexed(vaultRoot, result);
+    await ingestUnlessIndexed(vaultRoot, result, [args.source]);
     triggerSpokePush(vaultRoot);
 
     // Surface pending sync-failure sentinel — see create_note for the
@@ -3975,7 +3983,7 @@ export async function delete_note(
       } : undefined,
     );
 
-    await ingestUnlessIndexed(vaultRoot, result);
+    await ingestUnlessIndexed(vaultRoot, result, result.repaired, [args.id]);
     triggerSpokePush(vaultRoot);
 
     const syncWarning = await readSyncWarning(vaultRoot);
@@ -4193,7 +4201,7 @@ export async function update_note(
       (parseNote(current).metadata.title as string) || args.id;
     const result = await updateNote(vaultRoot, args.id, commitTitle, owner, transform);
 
-    await ingestUnlessIndexed(vaultRoot, result);
+    await ingestUnlessIndexed(vaultRoot, result, [args.id]);
     triggerSpokePush(vaultRoot);
 
     const syncWarning = await readSyncWarning(vaultRoot);
