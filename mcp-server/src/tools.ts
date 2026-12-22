@@ -340,6 +340,25 @@ function normalizeError(e: unknown, fallbackCode = "GIT_ERROR"): ToolError {
   return { error: fallbackCode, message: String(e) };
 }
 
+/**
+ * Intersect with vault.yaml write-grants so a write tool never produces a
+ * local commit the hub's pre-receive will reject (#155). A null ACL (missing or
+ * malformed vault.yaml) falls open; see loadVaultAcl.
+ */
+function aclDenial(acl: ReturnType<typeof loadVaultAcl>, owner: string, relPath: string): ToolError | null {
+  if (acl === null) return null;
+  const scope = deriveScope(relPath);
+  const aclIdentity = resolveAclIdentity(owner);
+  if (canWrite(acl, aclIdentity, scope)) return null;
+  return {
+    error: "ACL_DENIED",
+    message:
+      `Identity '${aclIdentity}' is not granted write access to scope ` +
+      `'${scope}' by vault.yaml. Hub push would reject this write. ` +
+      `Ask the hub admin to extend your write grant.`,
+  };
+}
+
 export async function loadVaultConfig(vaultRoot: string): Promise<VaultConfig> {
   const configPath = path.join(vaultRoot, "schist.yaml");
   const content = await fs.readFile(configPath, "utf-8");
@@ -2962,20 +2981,8 @@ export async function create_note(
     // (produce the note, attach a warning to the response), flip this
     // early-return into a syncWarning accumulator entry alongside the
     // existing one. One branch to change — keep it that way.
-    const acl = loadVaultAcl(vaultRoot);
-    if (acl !== null) {
-      const scope = deriveScope(relPath);
-      const aclIdentity = resolveAclIdentity(owner);
-      if (!canWrite(acl, aclIdentity, scope)) {
-        return {
-          error: "ACL_DENIED",
-          message:
-            `Identity '${aclIdentity}' is not granted write access to scope ` +
-            `'${scope}' by vault.yaml. Hub push would reject this write. ` +
-            `Ask the hub admin to extend your write grant.`,
-        } satisfies ToolError;
-      }
-    }
+    const denied = aclDenial(loadVaultAcl(vaultRoot), owner, relPath);
+    if (denied !== null) return denied;
 
     const metadata: Record<string, unknown> = {
       title: args.title,
@@ -3142,20 +3149,8 @@ export async function create_concept(
     }
 
     const relPath = `${conceptDir}/${args.slug}.md`;
-    const acl = loadVaultAcl(vaultRoot);
-    if (acl !== null) {
-      const scope = deriveScope(relPath);
-      const aclIdentity = resolveAclIdentity(owner);
-      if (!canWrite(acl, aclIdentity, scope)) {
-        return {
-          error: "ACL_DENIED",
-          message:
-            `Identity '${aclIdentity}' is not granted write access to scope ` +
-            `'${scope}' by vault.yaml. Hub push would reject this write. ` +
-            `Ask the hub admin to extend your write grant.`,
-        } satisfies ToolError;
-      }
-    }
+    const denied = aclDenial(loadVaultAcl(vaultRoot), owner, relPath);
+    if (denied !== null) return denied;
 
     const metadata: Record<string, unknown> = {
       title: args.title,
@@ -3260,20 +3255,8 @@ export async function add_connection(
     // #155: ACL check — mirror create_note's guard. args.source is the
     // vault-relative path; scope derivation uses the same rule as
     // pre_receive.py:derive_scope on the hub.
-    const acl = loadVaultAcl(vaultRoot);
-    if (acl !== null) {
-      const scope = deriveScope(args.source);
-      const aclIdentity = resolveAclIdentity(owner);
-      if (!canWrite(acl, aclIdentity, scope)) {
-        return {
-          error: "ACL_DENIED",
-          message:
-            `Identity '${aclIdentity}' is not granted write access to scope ` +
-            `'${scope}' by vault.yaml. Hub push would reject this write. ` +
-            `Ask the hub admin to extend your write grant.`,
-        } satisfies ToolError;
-      }
-    }
+    const denied = aclDenial(loadVaultAcl(vaultRoot), owner, args.source);
+    if (denied !== null) return denied;
 
     const conn = { target: args.target, type: args.type, context: args.context };
     const connLine = buildConnectionLine(conn);
@@ -3775,18 +3758,8 @@ export async function delete_note(
     // path; same scope derivation the hub's pre_receive uses.
     const acl = loadVaultAcl(vaultRoot);
     const aclIdentity = acl !== null ? resolveAclIdentity(owner) : "";
-    if (acl !== null) {
-      const scope = deriveScope(args.id);
-      if (!canWrite(acl, aclIdentity, scope)) {
-        return {
-          error: "ACL_DENIED",
-          message:
-            `Identity '${aclIdentity}' is not granted write access to scope ` +
-            `'${scope}' by vault.yaml. Hub push would reject this write. ` +
-            `Ask the hub admin to extend your write grant.`,
-        } satisfies ToolError;
-      }
-    }
+    const aclDenied = aclDenial(acl, owner, args.id);
+    if (aclDenied !== null) return aclDenied;
 
     // Inbound edges from the graph index. Surfaced for refusal, or repaired on
     // cascade. The index can lag a freshly-written note (see inboundEdges doc);
@@ -4172,20 +4145,8 @@ export async function update_note(
       return { error: "PATH_TRAVERSAL", message: "Note path resolves outside the vault (symlink?)" } satisfies ToolError;
     }
 
-    const acl = loadVaultAcl(vaultRoot);
-    if (acl !== null) {
-      const scope = deriveScope(args.id);
-      const aclIdentity = resolveAclIdentity(owner);
-      if (!canWrite(acl, aclIdentity, scope)) {
-        return {
-          error: "ACL_DENIED",
-          message:
-            `Identity '${aclIdentity}' is not granted write access to scope ` +
-            `'${scope}' by vault.yaml. Hub push would reject this write. ` +
-            `Ask the hub admin to extend your write grant.`,
-        } satisfies ToolError;
-      }
-    }
+    const denied = aclDenial(loadVaultAcl(vaultRoot), owner, args.id);
+    if (denied !== null) return denied;
 
     // Build the new content from the note's FRESH on-disk state, read inside
     // the write lock (see updateNote). Computing it here from `existing` (read
