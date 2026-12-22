@@ -781,6 +781,10 @@ def _load_spoke_config_or_exit(vault_path: str) -> SpokeConfig:
 
 def sync_pull(args, vault_path: str, db_path: str) -> None:
     """Pull updates from hub and rebuild SQLite index."""
+    # The index rebuild needs these after HEAD has moved. Import them first, so
+    # a missing or broken module stops the pull before it touches anything.
+    from . import ingest, sqlite_query  # noqa: F401
+
     if not is_spoke(vault_path):
         print("Error: not a spoke vault (missing .schist/spoke.yaml)", file=sys.stderr)
         sys.exit(1)
