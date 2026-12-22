@@ -2,9 +2,11 @@
 //
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
+import { execFileSync } from "child_process";
 import * as os from "os";
 import * as path from "path";
 import * as fs from "fs/promises";
+import { fileURLToPath } from "url";
 import Ajv from "ajv";
 import Database from "better-sqlite3";
 import { formatToolResult, OUTPUT_SCHEMAS } from "../src/output-contract.js";
@@ -55,7 +57,9 @@ function setStateAs(owner: string, key: string, value: unknown, ttl_hours?: numb
 }
 
 describe("memory DB permissions", () => {
-  const mode = async (file: string) => (await fs.stat(file)).mode & 0o777;
+  const mode = async (file: string) => (await fs.stat(file)).mode & 0o7777;
+  const add = () => addMemoryAs("agent-a", { entry_type: "lesson", content: "x" });
+  const cli = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../dist/cli/memory-cli.js");
   let umask: number;
   beforeEach(() => {
     umask = process.umask(0o022);
@@ -64,27 +68,75 @@ describe("memory DB permissions", () => {
     process.umask(umask);
   });
 
-  it("creates its directories 0700 and the DB 0600", async () => {
-    const dir = path.join(tempDir, "new", "memory");
-    process.env.SCHIST_MEMORY_DB = path.join(dir, "agent-state.db");
-    addMemoryAs("agent-a", { entry_type: "lesson", content: "x" });
-    expect(await mode(path.join(tempDir, "new"))).toBe(0o700);
-    expect(await mode(dir)).toBe(0o700);
-    expect(await mode(process.env.SCHIST_MEMORY_DB)).toBe(0o600);
+  // The default paths hang off os.homedir(), which a reassigned
+  // process.env.HOME does not move under jest, so these run the built CLI.
+  const addUnderHome = (home: string) => {
+    const env: NodeJS.ProcessEnv = { ...process.env, HOME: home, SCHIST_AGENT_ID: "agent-a" };
+    delete env.SCHIST_MEMORY_DB;
+    execFileSync(process.execPath, [cli, "add-memory", "--agent", "agent-a", "--type", "lesson", "x"], { env });
+  };
+
+  it("creates its directories 0700 and a new default DB 0600", async () => {
+    addUnderHome(tempDir);
+    expect(await mode(path.join(tempDir, ".schist"))).toBe(0o700);
+    expect(await mode(path.join(tempDir, ".schist", "memory"))).toBe(0o700);
+    expect(await mode(path.join(tempDir, ".schist", "memory", "agent-state.db"))).toBe(0o600);
   });
 
-  it("tightens an existing DB, -wal and -shm, and leaves an existing directory alone", async () => {
+  it.each([".schist", ".openclaw"])("makes an existing DB under ~/%s owner-only", async (top) => {
+    const dir = path.join(tempDir, top, "memory");
+    await fs.mkdir(dir, { recursive: true });
+    await fs.chmod(dir, 0o755);
+    const db = path.join(dir, "agent-state.db");
+    new Database(db).close();
+    await fs.chmod(db, 0o664);
+    addUnderHome(tempDir);
+    expect(await mode(db)).toBe(0o600);
+    expect(await mode(dir)).toBe(0o755);
+  });
+
+  it("keeps group access on a SCHIST_MEMORY_DB file, and removes access for others", async () => {
     const dbPath = process.env.SCHIST_MEMORY_DB!;
-    await fs.chmod(tempDir, 0o755);
-    const holder = new Database(dbPath);
+    await fs.chmod(tempDir, 0o2775);
+    new Database(dbPath).close();
+    for (const [before, after] of [[0o660, 0o660], [0o666, 0o660], [0o644, 0o640]]) {
+      await fs.chmod(dbPath, before);
+      add();
+      expect(await mode(dbPath)).toBe(after);
+    }
+    expect(await mode(tempDir)).toBe(0o2775);
+  });
+
+  it("creates the directories of a SCHIST_MEMORY_DB path 0700", async () => {
+    const dir = path.join(tempDir, "new", "memory");
+    process.env.SCHIST_MEMORY_DB = path.join(dir, "agent-state.db");
+    add();
+    expect(await mode(path.join(tempDir, "new"))).toBe(0o700);
+    expect(await mode(dir)).toBe(0o700);
+    expect(await mode(process.env.SCHIST_MEMORY_DB)).toBe(0o640);
+  });
+
+  it.each([0o444, 0o400])("leaves a read-only DB read-only (%s), refusing every write", async (frozen) => {
+    const dbPath = process.env.SCHIST_MEMORY_DB!;
+    add();
+    await fs.chmod(dbPath, frozen);
+    for (let call = 0; call < 3; call++) {
+      expect(add).toThrow(/readonly/);
+      expect((await mode(dbPath)) & 0o222).toBe(0);
+    }
+  });
+
+  it("tightens -wal and -shm beside the real file of a symlinked DB", async () => {
+    const real = path.join(tempDir, "real.db");
+    await fs.symlink(real, process.env.SCHIST_MEMORY_DB!);
+    const holder = new Database(real);
     try {
       holder.pragma("journal_mode = WAL");
       holder.exec("CREATE TABLE t (x); INSERT INTO t VALUES (1)");
-      const files = ["", "-wal", "-shm"].map((suffix) => dbPath + suffix);
+      const files = ["", "-wal", "-shm"].map((suffix) => real + suffix);
       for (const file of files) await fs.chmod(file, 0o644);
-      addMemoryAs("agent-a", { entry_type: "lesson", content: "x" });
-      for (const file of files) expect(await mode(file)).toBe(0o600);
-      expect(await mode(tempDir)).toBe(0o755);
+      add();
+      for (const file of files) expect(await mode(file)).toBe(0o640);
     } finally {
       holder.close();
     }

@@ -1329,11 +1329,12 @@ export function memoryDbPath(homeDir: string = os.homedir()): string {
   return canonical;
 }
 
-/** Owner-only access to a memory DB file. Best effort: a missing file or one
- * owned by someone else must not break the memory tools. */
-function restrictToOwner(file: string): void {
+/** Drop the permission bits of a memory DB file that are not in `keep`; none
+ * is ever added, so a read-only file stays read-only. Best effort: a missing
+ * file or one owned by someone else must not break the memory tools. */
+function restrictMode(file: string, keep: number): void {
   try {
-    fs.chmodSync(file, 0o600);
+    fs.chmodSync(file, fs.statSync(file).mode & keep);
   } catch {
     // Not there, or not ours to change.
   }
@@ -1346,8 +1347,18 @@ function openMemoryDb(): Database.Database {
   // shared, or chosen by the user through SCHIST_MEMORY_DB, and is left alone.
   if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
   const db = new Database(dbPath);
+  // A file named by SCHIST_MEMORY_DB may be group-shared on purpose, so only
+  // access for others is removed there; the default paths become owner-only.
+  const keep = process.env.SCHIST_MEMORY_DB?.trim() ? 0o770 : 0o600;
+  // SQLite puts -wal and -shm beside the real file, not beside a symlink to it.
+  let real = dbPath;
+  try {
+    real = fs.realpathSync(dbPath);
+  } catch {
+    // ":memory:" and the like have no real path.
+  }
   // Before the WAL pragma: SQLite gives a new -wal and -shm the DB's mode.
-  for (const suffix of ["", "-wal", "-shm"]) restrictToOwner(dbPath + suffix);
+  for (const suffix of ["", "-wal", "-shm"]) restrictMode(real + suffix, keep);
   db.pragma("journal_mode = WAL");
   db.pragma("busy_timeout = 5000");
   db.exec(MEMORY_SCHEMA);
