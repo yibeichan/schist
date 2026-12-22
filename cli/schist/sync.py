@@ -14,6 +14,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from collections.abc import Callable
 from pathlib import Path
 
 import yaml
@@ -216,6 +217,48 @@ def _warn_hooks_not_active(warning: str | None) -> None:
         print(f"Warning: {warning}", file=sys.stderr)
 
 
+def _remove_staging(staging: Path) -> None:
+    """Best-effort removal of a failed staging tree. If it fails, surface the
+    path so the user can remove it manually."""
+    try:
+        if staging.exists():
+            shutil.rmtree(staging)
+    except OSError as cleanup_err:
+        print(
+            f"Warning: could not clean up staging dir {staging}: {cleanup_err}\n"
+            f"  Manual fix: rm -rf {staging}",
+            file=sys.stderr,
+        )
+
+
+def _build_and_install(
+    target: Path, display_path: str, build: Callable[[Path], None],
+) -> None:
+    """Run `build` in a sibling staging directory, then rename it to `target`.
+
+    `target` ends up complete or untouched: on any failure only the staging
+    directory is removed, so a retry always starts clean.
+    """
+    # A sibling, so the final os.rename is atomic (same FS). The PID in the
+    # name avoids collisions with concurrent inits.
+    target.parent.mkdir(parents=True, exist_ok=True)
+    staging = target.parent / f".{target.name}.init-{os.getpid()}"
+    if staging.exists():
+        shutil.rmtree(staging)
+
+    try:
+        build(staging)
+    except (_InitError, OSError) as e:
+        # OSError catches filesystem failures (permission denied, disk full,
+        # etc.) raised by staging.mkdir() or any subsequent write so the user
+        # gets a clean "Error: ..." line instead of a raw traceback.
+        print(f"Error: {e}", file=sys.stderr)
+        _remove_staging(staging)
+        sys.exit(1)
+
+    _install_staging_tree(staging, target, display_path)
+
+
 def _install_staging_tree(staging: Path, target: Path, display_path: str) -> None:
     """Atomically install a completed staging tree, cleaning staging on failure."""
     try:
@@ -224,15 +267,7 @@ def _install_staging_tree(staging: Path, target: Path, display_path: str) -> Non
         os.rename(staging, target)
     except OSError as e:
         print(f"Error: failed to install vault at '{display_path}': {e}", file=sys.stderr)
-        try:
-            if staging.exists():
-                shutil.rmtree(staging)
-        except OSError as cleanup_err:
-            print(
-                f"Warning: could not clean up staging dir {staging}: {cleanup_err}\n"
-                f"  Manual fix: rm -rf {staging}",
-                file=sys.stderr,
-            )
+        _remove_staging(staging)
         sys.exit(1)
 
 
@@ -362,29 +397,10 @@ def init_spoke(args, vault_path: str, db_path: str) -> None:
         )
         sys.exit(1)
 
-    # Stage in a sibling so the final os.rename is atomic (same FS).
-    target.parent.mkdir(parents=True, exist_ok=True)
-    staging = target.parent / f".{target.name}.init-{os.getpid()}"
-    if staging.exists():
-        shutil.rmtree(staging)
-
-    try:
-        _build_spoke_in_staging(staging, hub, scope, identity)
-    except (_InitError, OSError) as e:
-        print(f"Error: {e}", file=sys.stderr)
-        try:
-            if staging.exists():
-                shutil.rmtree(staging)
-        except OSError as cleanup_err:
-            print(
-                f"Warning: could not clean up staging dir {staging}: {cleanup_err}\n"
-                f"  Manual fix: rm -rf {staging}",
-                file=sys.stderr,
-            )
-        sys.exit(1)
-
-    # Atomic rename: either target points at a complete spoke, or nothing.
-    _install_staging_tree(staging, target, vault_path)
+    _build_and_install(
+        target, vault_path,
+        lambda staging: _build_spoke_in_staging(staging, hub, scope, identity),
+    )
     _warn_hooks_not_active(_inactive_hooks_warning(target))
 
     # Rebuild SQLite index against the final path (best-effort post-rename).
@@ -1580,36 +1596,10 @@ def init_hub(args, hub_path: str) -> None:
         print(f"Error: generated vault.yaml failed validation: {e}", file=sys.stderr)
         sys.exit(1)
 
-    # Stage in a sibling directory so the final os.rename is atomic (same FS).
-    # The staging name uses PID to avoid collisions with concurrent inits.
-    hub.parent.mkdir(parents=True, exist_ok=True)
-    staging = hub.parent / f".{hub.name}.init-{os.getpid()}"
-    if staging.exists():
-        shutil.rmtree(staging)
-
-    try:
-        _build_hub_in_staging(staging, hub, vault_data, participants, name)
-    except (_InitError, OSError) as e:
-        # OSError catches filesystem failures (permission denied, disk full,
-        # etc.) raised by staging.mkdir() or any subsequent write so the user
-        # gets a clean "Error: ..." line instead of a raw traceback.
-        print(f"Error: {e}", file=sys.stderr)
-        # Best-effort staging cleanup. If it fails, surface the path so the
-        # user can remove it manually — but the final hub_path is untouched.
-        try:
-            if staging.exists():
-                shutil.rmtree(staging)
-        except OSError as cleanup_err:
-            print(
-                f"Warning: could not clean up staging dir {staging}: {cleanup_err}\n"
-                f"  Manual fix: rm -rf {staging}",
-                file=sys.stderr,
-            )
-        sys.exit(1)
-
-    # Atomic rename: either hub_path points at a complete bare repo, or it
-    # doesn't exist at all. No half-initialized intermediate state.
-    _install_staging_tree(staging, hub, hub_path)
+    _build_and_install(
+        hub, hub_path,
+        lambda staging: _build_hub_in_staging(staging, hub, vault_data, participants, name),
+    )
 
     print(f"Hub initialized at {hub_path}")
     print(f"  participants: {', '.join(participants)}")
@@ -1822,33 +1812,10 @@ def init_standalone(args) -> None:
         )
         sys.exit(1)
 
-    # Stage in a sibling directory so the final os.rename is atomic (same FS).
-    target.parent.mkdir(parents=True, exist_ok=True)
-    staging = target.parent / f".{target.name}.init-{os.getpid()}"
-    if staging.exists():
-        shutil.rmtree(staging)
-
-    try:
-        _build_standalone_in_staging(staging, vault_data, name)
-    except (_InitError, OSError) as e:
-        # OSError catches filesystem failures (permission denied, disk full,
-        # etc.) raised by staging.mkdir() or any subsequent write so the user
-        # gets a clean "Error: ..." line instead of a raw traceback.
-        print(f"Error: {e}", file=sys.stderr)
-        try:
-            if staging.exists():
-                shutil.rmtree(staging)
-        except OSError as cleanup_err:
-            print(
-                f"Warning: could not clean up staging dir {staging}: {cleanup_err}\n"
-                f"  Manual fix: rm -rf {staging}",
-                file=sys.stderr,
-            )
-        sys.exit(1)
-
-    # Atomic rename: either target points at a complete vault, or it doesn't
-    # exist at all.
-    _install_staging_tree(staging, target, path_arg)
+    _build_and_install(
+        target, path_arg,
+        lambda staging: _build_standalone_in_staging(staging, vault_data, name),
+    )
     _warn_hooks_not_active(_inactive_hooks_warning(target))
 
     print(f"Vault initialized at {target}")
