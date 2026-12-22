@@ -2157,15 +2157,14 @@ class TestPullTransportClassification:
         from schist import git_ops
 
         def fake_run(cmd, **kw):
-            if cmd[:2] == ["git", "pull"]:
+            if cmd[:2] == ["git", "fetch"]:
                 raise subprocess.TimeoutExpired(
                     cmd, 60, output="",
                     stderr="ssh: connect to host 192.0.2.1 port 22: Operation timed out\n")
             return MagicMock(returncode=0, stdout="", stderr="")
 
-        monkeypatch.setattr(git_ops, "current_branch", lambda _p: "main")
         monkeypatch.setattr(subprocess, "run", fake_run)
-        ok, output = git_ops.pull_rebase(str(tmp_path))
+        ok, output = git_ops.fetch_origin(str(tmp_path), "main")
         assert ok is False
         assert output.startswith(git_ops.PULL_NO_RESPONSE_PREFIX)
         assert "connect to host 192.0.2.1 port 22" in output
@@ -2227,7 +2226,7 @@ class TestPullTransportClassification:
 class TestPullFailureBranchOrdering:
     """#571: the three classification tests in sync_pull are not interchangeable.
 
-    pull_rebase aborts the rebase before returning, so after a timeout there is
+    A timed-out pull leaves no rebase behind, so after a timeout there is
     no conflict left to resolve. #567 began attaching the child's partial
     output to the timeout message, and if the pull reached a conflict before
     it hung, that text now contains "CONFLICT" — so testing conflict first
@@ -2257,8 +2256,8 @@ class TestPullFailureBranchOrdering:
         out = self._run(tmp_path, capsys)
         combined = out.out + out.err
         assert "Hub unreachable" in combined
-        # The recovery guide would tell the user to resolve conflicts in a tree
-        # pull_rebase already aborted.
+        # The recovery guide would tell the user to resolve conflicts when no
+        # rebase is in progress.
         assert "RE-CLONE" not in combined
         assert "MANUAL REBASE" not in combined
 
@@ -2344,7 +2343,7 @@ class TestPullFailureBranchOrdering:
 
         #571 taught the PULL_NO_RESPONSE_PREFIX branch to read the abort
         marker and left the conflict branch asserting a clean abort
-        unconditionally. But `pull_rebase` runs the same bounded
+        unconditionally. But the rebase step runs the same bounded
         `rebase --abort` on its ordinary `returncode != 0` path, appends the
         same marker when that stalls, and returns git's own output — which
         does NOT start with the timeout prefix, so it lands on the conflict

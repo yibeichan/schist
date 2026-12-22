@@ -810,7 +810,7 @@ def sync_pull(args, vault_path: str, db_path: str) -> None:
                 print("Hub unreachable — no changes pulled. Retry when network is "
                       "available.", file=sys.stderr)
             else:
-                # pull_rebase's abort ALSO timed out, so the rebase may be
+                # The rebase's abort ALSO timed out, so the rebase may be
                 # half-applied. Claiming "no changes pulled" here would be the
                 # same unestablished assertion this whole branch exists to
                 # remove; the next sync's cleanup_stale_git_state clears the
@@ -823,8 +823,8 @@ def sync_pull(args, vault_path: str, db_path: str) -> None:
 
         # ORDER MATTERS, and these tests are not interchangeable (#571/#652).
         #
-        # The timeout marker goes FIRST. pull_rebase aborts the rebase before
-        # returning, so after a timeout there is no conflict left to resolve —
+        # The timeout marker goes FIRST. A timed-out pull leaves no rebase
+        # behind, so after a timeout there is no conflict left to resolve —
         # but #567 started attaching the child's partial output to that
         # message, and if the pull had reached a conflict before it hung, that
         # text now contains "CONFLICT". Testing conflict first therefore
@@ -866,7 +866,7 @@ def sync_pull(args, vault_path: str, db_path: str) -> None:
             # The abort marker has to be read on THIS branch too (#613). #571
             # added that check one branch up, where the pull itself timed out,
             # and left this one asserting the abort succeeded unconditionally
-            # — but `pull_rebase` attempts the same bounded abort on its
+            # — but the rebase step attempts the same bounded abort on its
             # ordinary `returncode != 0` path, appends the same marker when it
             # stalls, and returns git's own output. That output does not start
             # with PULL_NO_RESPONSE_PREFIX, so it lands here, and a genuine
@@ -929,7 +929,7 @@ def _print_conflict_recovery(
 ) -> None:
     """Render the pull-conflict error block with concrete recovery steps.
 
-    `pull_rebase` in git_ops.py auto-aborts the failed rebase, so ORDINARILY
+    `rebase_onto_fetched` in git_ops.py auto-aborts the failed rebase, so ORDINARILY
     the local working tree is already back to pre-pull state by the time we
     land here. The user's work is NOT lost — they just couldn't automatically
     absorb the hub's changes. This message tells them that explicitly and
