@@ -1681,6 +1681,79 @@ describe("triggerIngestion — SCHIST_INGEST_BIN env override (#123)", () => {
   // schist-ingest on the dev machine.
 });
 
+describe("write tools skip ingestion the post-commit hook already did", () => {
+  let savedIngestBin: string | undefined;
+  let log: string;
+  beforeEach(async () => {
+    savedIngestBin = process.env.SCHIST_INGEST_BIN;
+    const stubDir = await fs.mkdtemp(path.join(os.tmpdir(), "stub-ingest-count-"));
+    createdDirs.add(stubDir);
+    log = path.join(stubDir, "spawns");
+    const bin = path.join(stubDir, "ingest");
+    await fs.writeFile(bin, `#!/bin/sh\necho spawned >> "${log}"\n`, { mode: 0o755 });
+    process.env.SCHIST_INGEST_BIN = bin;
+  });
+  afterEach(() => {
+    if (savedIngestBin === undefined) delete process.env.SCHIST_INGEST_BIN;
+    else process.env.SCHIST_INGEST_BIN = savedIngestBin;
+  });
+
+  /** A vault whose post-commit hook stamps HEAD the way schist-ingest does. */
+  async function makeVault(revParse?: string) {
+    const vault = await makeTempVault();
+    if (revParse !== undefined) {
+      await execFile("git", ["config", "core.hooksPath", ".git/hooks"], { cwd: vault });
+      await fs.writeFile(
+        path.join(vault, ".git", "hooks", "post-commit"),
+        `#!/bin/sh\nmkdir -p .schist && git rev-parse ${revParse} > .schist/schist.db.ingested-head\n`,
+        { mode: 0o755 },
+      );
+    }
+    const config = await loadVaultConfig(vault);
+    const create = async (title: string) =>
+      await create_note(vault, { owner: TEST_AGENT, title, body: "body", directory: "notes" }, config) as { id: string };
+    return { vault, config, create };
+  }
+
+  /** Spawns are detached: wait for the first, then give any extra one time to land. */
+  async function spawnCount(): Promise<number> {
+    const read = async () => (await fs.readFile(log, "utf-8").catch(() => "")).split("\n").filter(Boolean).length;
+    for (let i = 0; i < 100 && (await read()) === 0; i++) await new Promise((r) => setTimeout(r, 50));
+    await new Promise((r) => setTimeout(r, 500));
+    return read();
+  }
+
+  test("skips when the stamp equals the commit, and only then", async () => {
+    const { vault, create } = await makeVault("HEAD");
+    await create("Stamped");
+    await fs.rm(path.join(vault, ".git", "hooks", "post-commit"));
+    await create("Stale stamp");
+    // One spawn, from the second write: the first left none.
+    expect(await spawnCount()).toBe(1);
+  }, 30000);
+
+  test("spawns when there is no stamp", async () => {
+    const { create } = await makeVault();
+    await create("Unstamped");
+    expect(await spawnCount()).toBe(1);
+  }, 30000);
+
+  test("spawns when the stamp differs from the full commit SHA", async () => {
+    const { create } = await makeVault("--short HEAD");
+    await create("Abbreviated");
+    expect(await spawnCount()).toBe(1);
+  }, 30000);
+
+  test("spawns on a write that committed nothing", async () => {
+    const { vault, config, create } = await makeVault("HEAD");
+    const { id } = await create("Dedup");
+    await update_note(vault, { owner: TEST_AGENT, id, body: "same body" }, config);
+    const again = await update_note(vault, { owner: TEST_AGENT, id, body: "same body" }, config) as { updated: boolean };
+    expect(again.updated).toBe(false);
+    expect(await spawnCount()).toBe(1);
+  }, 30000);
+});
+
 describe("maybeSpokePull", () => {
   test("returns quickly when spoke.yaml missing", async () => {
     const vault = await makeTempVault();

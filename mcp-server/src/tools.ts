@@ -461,6 +461,27 @@ export function triggerIngestion(vaultRoot: string): void {
   });
 }
 
+/**
+ * triggerIngestion after a write tool, unless the post-commit hook already
+ * indexed this write's commit. schist-ingest stamps the HEAD it indexed, only
+ * once the index is complete. Anything short of that exact SHA (no hook, a
+ * failed hook, nothing committed, a commit warning) spawns.
+ */
+async function ingestUnlessIndexed(
+  vaultRoot: string,
+  write: { committed: boolean; commitSha: string; commitWarning?: string },
+): Promise<void> {
+  if (write.committed && !write.commitWarning) {
+    try {
+      const stamp = await fs.readFile(path.join(vaultRoot, ".schist", "schist.db.ingested-head"), "utf-8");
+      if (stamp.trim() === write.commitSha) return;
+    } catch {
+      // No readable stamp: index it here.
+    }
+  }
+  triggerIngestion(vaultRoot);
+}
+
 const SYNC_ERROR_SENTINEL = ".schist/last-sync-error";
 const SYNC_RETRY_TIMEOUT_MS = 30_000;
 const SYNC_STATUS_TIMEOUT_MS = 10_000;
@@ -3020,10 +3041,9 @@ export async function create_note(
     // Always-fire even on dedup'd writes: triggerSpokePush is the SOLE spoke→hub
     // mechanism (no git hook handles it), so gating it on `committed` would
     // silently strand any catch-up push for previously-failed sync attempts.
-    // triggerIngestion follows suit for symmetry; cost is negligible and the
-    // alternative (stale SQLite if an external editor mutated the vault between
-    // commits) is worse than a redundant spawn.
-    triggerIngestion(vaultRoot);
+    // Ingestion is skipped only when the post-commit hook has already indexed
+    // this commit (see ingestUnlessIndexed).
+    await ingestUnlessIndexed(vaultRoot, result);
     triggerSpokePush(vaultRoot);
 
     // Surface any pending sync-failure sentinel. Typically catches PRIOR
@@ -3153,7 +3173,7 @@ export async function create_concept(
       throw e;
     }
 
-    triggerIngestion(vaultRoot);
+    await ingestUnlessIndexed(vaultRoot, result);
     triggerSpokePush(vaultRoot);
 
     const syncWarning = await readSyncWarning(vaultRoot);
@@ -3254,7 +3274,7 @@ export async function add_connection(
       (current) => insertConnectionLine(current, connLine),
     );
 
-    triggerIngestion(vaultRoot);
+    await ingestUnlessIndexed(vaultRoot, result);
     triggerSpokePush(vaultRoot);
 
     // Surface pending sync-failure sentinel — see create_note for the
@@ -3954,7 +3974,7 @@ export async function delete_note(
       } : undefined,
     );
 
-    triggerIngestion(vaultRoot);
+    await ingestUnlessIndexed(vaultRoot, result);
     triggerSpokePush(vaultRoot);
 
     const syncWarning = await readSyncWarning(vaultRoot);
@@ -4172,7 +4192,7 @@ export async function update_note(
       (parseNote(current).metadata.title as string) || args.id;
     const result = await updateNote(vaultRoot, args.id, commitTitle, owner, transform);
 
-    triggerIngestion(vaultRoot);
+    await ingestUnlessIndexed(vaultRoot, result);
     triggerSpokePush(vaultRoot);
 
     const syncWarning = await readSyncWarning(vaultRoot);
