@@ -3251,6 +3251,24 @@ class TestScopedHistory:
         log = (hub / "hooks" / "rejected-pushes.log").read_text(encoding="utf-8")
         assert "REF_REJECTED identity=alpha" in log and "may only fast-forward it" in log
 
+    def test_a_refused_rewrite_prints_no_scope_advice(self, tmp_path, monkeypatch):
+        """The rewrite also drops a file outside the pusher's scope; only the
+        history rule is reported."""
+        hub, git, commit, tip = _history_hub(tmp_path, monkeypatch)
+        (tmp_path / "work" / "other.md").write_text("root\n", encoding="utf-8")
+        assert git("add", "--", "other.md").returncode == 0
+        assert git("commit", "-qm", "other").returncode == 0
+        assert git("push", "origin", "main", identity="admin").returncode == 0
+        before = tip()
+        assert git("reset", "-q", "--hard", "HEAD~1").returncode == 0
+        commit("c.md")
+        r = git("push", "-f", "origin", "main", identity="alpha")
+        assert r.returncode != 0 and tip() == before
+        assert "may only fast-forward it" in r.stderr
+        assert "out-of-scope" not in r.stderr and "vault.yaml" not in r.stderr
+        log = (hub / "hooks" / "rejected-pushes.log").read_text(encoding="utf-8")
+        assert "REF_REJECTED identity=alpha" in log and " REJECTED identity" not in log
+
     def test_a_wildcard_writer_may_still_rewrite_the_branch(self, tmp_path, monkeypatch):
         _hub, git, _commit, tip = _history_hub(tmp_path, monkeypatch)
         assert git("reset", "-q", "--hard", "HEAD~1").returncode == 0

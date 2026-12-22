@@ -246,6 +246,9 @@ A participant without `*` write may update the served branch only as a
 fast-forward. Run `git pull --rebase` on the spoke and push without
 `--force`. A history repair is pushed by a `*` writer.
 
+The hook runs the schist installed on the hub host, so the operator upgrades
+schist there; upgrading spokes does not change what the hub enforces.
+
 ### "REJECTED: push contains files the hub refuses for every identity"
 
 No vault.yaml change helps here: the hub refuses these files whoever pushes

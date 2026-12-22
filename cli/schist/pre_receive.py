@@ -1063,9 +1063,11 @@ def main(
     scan_totals = [0, 0]
     for oldrev, newrev, refname in updates:
         reason = ref_rejection(identity, acl, newrev, refname, branch)
+        rewrite = False
         if reason is None and not wildcard and ZERO_SHA not in (oldrev, newrev):
             try:
                 reason = history_rejection(identity, oldrev, newrev, refname)
+                rewrite = reason is not None
             except (subprocess.TimeoutExpired, OSError, subprocess.CalledProcessError) as e:
                 # As for vault.yaml: only a fault a retry may clear is worded
                 # as one. Either way the push is refused.
@@ -1081,7 +1083,9 @@ def main(
             # Still scan what the ref carries (a deletion carries nothing):
             # the pusher would otherwise move the commits to the served
             # branch and be refused again for the files (#790).
-            if newrev == ZERO_SHA:
+            # Not for a rewrite: its listing holds what the hub has and the
+            # push lacks, and scope advice for those would mislead.
+            if newrev == ZERO_SHA or rewrite:
                 continue
 
         try:
