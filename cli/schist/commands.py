@@ -66,7 +66,8 @@ def _reject_escaping_relpath(value: str, what: str):
 
 
 def _assert_resolves_inside_vault(vault_path: str, candidate_path: str, what: str):
-    """Fail unless candidate_path physically resolves inside the vault (#411).
+    """Fail unless candidate_path physically resolves inside the vault (#411)
+    and outside its .git and .schist.
 
     The textual pre-check above catches `..`/absolute escapes; this catches
     the physical one — a symlink inside the vault pointing outside it, which
@@ -87,6 +88,9 @@ def _assert_resolves_inside_vault(vault_path: str, candidate_path: str, what: st
             f'Error: {what} resolves outside the vault (symlink?)',
             file=sys.stderr,
         )
+        sys.exit(1)
+    if in_skipped_dir(Path(os.path.relpath(real_candidate, real_root))):
+        print(f'Error: {what} resolves into .git or .schist', file=sys.stderr)
         sys.exit(1)
 
 
@@ -809,12 +813,8 @@ def link(args, vault_path: str, db_path: str):
             print(f'Error: source is a symlink; refusing to write through it: {args.source}',
                   file=sys.stderr)
             sys.exit(1)
-        # Nor may the path, directly or through a symlinked directory, lead
-        # into git's or schist's own directory (the rule MCP writers apply).
-        real = os.path.relpath(os.path.realpath(source_path), os.path.realpath(vault_path))
-        if in_skipped_dir(Path(real)):
-            print(f'Error: source resolves into .git or .schist: {args.source}', file=sys.stderr)
-            sys.exit(1)
+        # A parent directory may have been swapped since the check above.
+        _assert_resolves_inside_vault(vault_path, source_path, 'source')
         git_ops.require_clean_write_path(vault_path, source_rel)
         try:
             markdown_io.append_connection(source_path, args.link_type, args.target, args.context,

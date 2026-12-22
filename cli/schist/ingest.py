@@ -106,8 +106,15 @@ SKIP_DIRS = {'.git', '.schist'}
 
 def in_skipped_dir(rel: Path) -> bool:
     """True when a RESOLVED vault-relative path lies in .git or .schist, in any
-    case: on a case-insensitive filesystem `.GIT` names `.git`."""
+    case: on a case-insensitive filesystem `.GIT` names `.git`. MCP's
+    inReservedDir is pinned to it by schema/reserved-dir-parity.json."""
     return any(part.casefold() in SKIP_DIRS for part in rel.parts)
+
+
+def link_reaches_skipped_dir(rel: Path, resolved_rel: Path) -> bool:
+    """True when a symlink led `rel` into .git or .schist. A path reached
+    without a link is left to the filter on its own spelling."""
+    return resolved_rel != rel and in_skipped_dir(resolved_rel)
 
 
 ROOT_SUPPORT_DOCS = {'readme.md', 'schema.md', 'tags.md', 'conventions.md'}
@@ -1351,9 +1358,7 @@ def _ingest_into(conn: sqlite3.Connection, vault: Path, schema_path: Path) -> in
         # symlink like notes/leak.md -> ../.git/config would pass both it and
         # the containment check while exposing excluded content (e.g. remote
         # URLs with credentials) to the index — re-check the RESOLVED path.
-        # Only for a path a symlink led elsewhere; the rest was filtered above.
-        target = resolved.relative_to(vault_real)
-        if target != rel and in_skipped_dir(target):
+        if link_reaches_skipped_dir(rel, resolved.relative_to(vault_real)):
             print(f'  WARN: skipping {rel} — resolves into an excluded directory (symlink)', file=sys.stderr)
             skipped_count += 1
             continue

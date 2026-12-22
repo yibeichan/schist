@@ -438,7 +438,9 @@ def check_schist_yaml(vault_path: Optional[str]) -> CheckResult:
 
 def check_note_readability(vault_path: Optional[str]) -> CheckResult:
     """Read the indexed content on disk, including files ingest already skipped."""
-    from .ingest import SKIP_DIRS, _configured_content_roots, in_skipped_dir, is_indexed_path
+    from .ingest import (
+        SKIP_DIRS, _configured_content_roots, is_indexed_path, link_reaches_skipped_dir,
+    )
 
     label = "Note readability"
     if not vault_path or not Path(vault_path).is_dir():
@@ -461,9 +463,8 @@ def check_note_readability(vault_path: Optional[str]) -> CheckResult:
                     continue
                 try:
                     resolved = file.resolve()
-                    if not resolved.is_relative_to(vault) or (
-                        resolved.relative_to(vault) != rel
-                        and in_skipped_dir(resolved.relative_to(vault))
+                    if not resolved.is_relative_to(vault) or link_reaches_skipped_dir(
+                        rel, resolved.relative_to(vault)
                     ):
                         continue
                     if not _stat.S_ISREG(resolved.stat().st_mode):
@@ -1045,7 +1046,7 @@ def check_paper_citation_metadata(vault_path: Optional[str]) -> CheckResult:
         return CheckResult("SKIP", label, "skipped (no vault)")
     import frontmatter
     from .ingest import (
-        PAPER_FIELDS, SchemaConfigError, _configured_content_roots, in_skipped_dir,
+        PAPER_FIELDS, SchemaConfigError, _configured_content_roots, link_reaches_skipped_dir,
         connection_body, is_indexed_path, patch_frontmatter_flow_hashtags,
     )
 
@@ -1083,8 +1084,7 @@ def check_paper_citation_metadata(vault_path: Optional[str]) -> CheckResult:
             resolved = path.resolve()
             if (
                 not resolved.is_relative_to(vault)
-                or (resolved.relative_to(vault) != rel
-                    and in_skipped_dir(resolved.relative_to(vault)))
+                or link_reaches_skipped_dir(rel, resolved.relative_to(vault))
                 or not resolved.is_file()
             ):
                 continue

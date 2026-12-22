@@ -479,7 +479,9 @@ function assertPathSafe(vaultRoot: string, relPath: string): void {
  */
 export function inReservedDir(realRoot: string, realTarget: string): boolean {
   return path.relative(realRoot, realTarget).split(path.sep)
-    .some((segment) => [".git", ".schist"].includes(segment.toLowerCase()));
+    // U+017F (long s) is the one non-ASCII letter Python's casefold maps into
+    // these names; toLowerCase leaves it.
+    .some((segment) => [".git", ".schist"].includes(segment.toLowerCase().replaceAll("\u017f", "s")));
 }
 
 function refuseReservedDir(realRoot: string, realTarget: string): void {
@@ -1211,14 +1213,6 @@ export async function deleteNote(
 
       // Nothing is staged yet, so a lost lock propagates without a rollback.
       vlock.assertStillHeld();
-      // `git rm` does not pass through assertResolvesInside, so refuse here,
-      // before anything is removed or repaired. A missing path is left to the
-      // steps below.
-      const realRoot = await fs.realpath(vaultRoot);
-      for (const p of [relPath, ...repairs.map(r => r.relPath)]) {
-        const real = await fs.realpath(path.resolve(vaultRoot, p)).catch(() => null);
-        if (real !== null) refuseReservedDir(realRoot, real);
-      }
       // Only the paths this call staged or wrote: rolling back a skipped repair
       // would restore a linker someone deleted, or fail on one HEAD never had.
       await assertCleanWritePaths(vaultRoot, [relPath, ...repairs.map(r => r.relPath)]);

@@ -24,6 +24,7 @@ behavior without spawning real git or its hooks.
 """
 
 import contextlib
+import shutil
 import subprocess
 from argparse import Namespace
 from pathlib import Path
@@ -1626,3 +1627,66 @@ class TestLinkReservedSource:
         self._link(alias, "notes/src.md")
         for note in ("other/o.md", "notes/src.md"):
             assert "- extends: notes/dst.md" in (vault / note).read_text(encoding="utf-8")
+
+
+class TestReservedDestination:
+    """`add` and `add-concept` create nothing in .git or .schist."""
+
+    def _vault(self, tmp_path, concepts=None):
+        _vault_with_types(tmp_path)
+        for directory in (".git", ".schist"):
+            (tmp_path / directory).mkdir(exist_ok=True)
+            (tmp_path / "notes" / f"to{directory}").symlink_to(tmp_path / directory)
+        if concepts:
+            (tmp_path / "concepts").symlink_to(tmp_path / concepts)
+
+    @pytest.mark.parametrize("directory, made", [
+        ("notes/to.git/sub", ".git/sub"),
+        ("notes/to.schist/sub", ".schist/sub"),
+        (".git/hooks", ".git/hooks"),
+    ])
+    def test_add_refuses_before_creating_a_directory(self, tmp_path, capsys, directory, made):
+        self._vault(tmp_path)
+        with patch("schist.commands.git_ops.commit", return_value=(True, "")), \
+                pytest.raises(SystemExit):
+            commands.add(_add_args("T", directory=directory), str(tmp_path),
+                         str(tmp_path / ".schist" / "schist.db"))
+        assert "resolves into .git or .schist" in capsys.readouterr().err
+        assert not (tmp_path / made).exists()
+
+    @pytest.mark.parametrize("target", [".git", ".schist"])
+    def test_add_concept_refuses_a_linked_concepts_directory(self, tmp_path, capsys, target):
+        self._vault(tmp_path, concepts=target)
+        args = Namespace(slug="c", title="C", body="b", tags=None)
+        with patch("schist.commands._directories", return_value=["notes", "concepts"]), \
+                patch("schist.commands.git_ops.commit", return_value=(True, "")), \
+                pytest.raises(SystemExit):
+            commands.add_concept(args, str(tmp_path), str(tmp_path / ".schist" / "schist.db"))
+        assert "resolves into .git or .schist" in capsys.readouterr().err
+        assert not (tmp_path / target / "c.md").exists()
+
+
+def test_link_refuses_a_directory_swapped_to_outside_the_vault_at_the_lock(tmp_path, capsys):
+    vault = tmp_path / "vault"
+    outside = tmp_path / "outside"
+    vault.mkdir()
+    outside.mkdir()
+    _vault_with_types(vault)
+    note = "---\ntitle: S\n---\n\nBody\n"
+    (vault / "notes" / "sub").mkdir()
+    (vault / "notes" / "sub" / "s.md").write_text(note, encoding="utf-8")
+    (outside / "s.md").write_text(note, encoding="utf-8")
+
+    @contextlib.contextmanager
+    def lock(_vault):
+        shutil.rmtree(vault / "notes" / "sub")
+        (vault / "notes" / "sub").symlink_to(outside)
+        yield
+
+    with patch("schist.commands._vault_write_lock", lock), \
+            patch("schist.commands.git_ops.commit", return_value=(True, "")), \
+            pytest.raises(SystemExit):
+        commands.link(_link_args("notes/sub/s.md", "notes/dst.md", "extends"),
+                      str(vault), str(vault / ".schist" / "schist.db"))
+    assert "resolves outside the vault" in capsys.readouterr().err
+    assert (outside / "s.md").read_text(encoding="utf-8") == note

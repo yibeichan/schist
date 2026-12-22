@@ -2984,3 +2984,12 @@ def test_schema_is_read_as_utf8_under_an_ascii_locale(tmp_path):
     )
     assert result.returncode == 0, result.stderr
     assert db.exists()
+
+
+@pytest.mark.parametrize("case", json.loads(
+    (Path(__file__).resolve().parents[2] / "schema" / "reserved-dir-parity.json")
+    .read_text(encoding="utf-8")), ids=lambda c: ascii(c["path"]))
+def test_in_skipped_dir_matches_the_shared_parity_cases(case: dict) -> None:
+    from schist.ingest import in_skipped_dir
+
+    assert in_skipped_dir(Path(case["path"])) is case["reserved"]

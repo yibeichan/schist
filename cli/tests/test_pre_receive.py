@@ -65,14 +65,14 @@ def _placeholder_revs_fast_forward(monkeypatch):
     """Many tests drive main() with placeholder revs ("aaa bbb") and a patched
     file listing; git cannot answer ancestry for those. Full revs go to the
     real check."""
-    real = getattr(pre_receive, "history_rejection", None)
+    real = pre_receive.history_rejection
 
     def check(identity, oldrev, newrev, refname):
         if len(oldrev) < 40:
             return None
         return real(identity, oldrev, newrev, refname)
 
-    monkeypatch.setattr(pre_receive, "history_rejection", check, raising=False)
+    monkeypatch.setattr(pre_receive, "history_rejection", check)
 
 
 # ---------------------------------------------------------------------------

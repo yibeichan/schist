@@ -1,0 +1,16 @@
+[
+  {"path": ".git", "reserved": true},
+  {"path": ".schist", "reserved": true},
+  {"path": ".GIT/config", "reserved": true},
+  {"path": ".Schist/spoke.yaml", "reserved": true},
+  {"path": "notes/.git/x.md", "reserved": true},
+  {"path": "notes/a/.schist", "reserved": true},
+  {"path": ".\u017fchist/x.md", "reserved": true},
+  {"path": "notes/a.md", "reserved": false},
+  {"path": ".gitignore", "reserved": false},
+  {"path": ".github/workflows/x.md", "reserved": false},
+  {"path": "git/a.md", "reserved": false},
+  {"path": "notes/schist/a.md", "reserved": false},
+  {"path": "notes/x.git/a.md", "reserved": false},
+  {"path": ".", "reserved": false}
+]
