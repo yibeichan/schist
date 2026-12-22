@@ -1329,11 +1329,25 @@ export function memoryDbPath(homeDir: string = os.homedir()): string {
   return canonical;
 }
 
+/** Owner-only access to a memory DB file. Best effort: a missing file or one
+ * owned by someone else must not break the memory tools. */
+function restrictToOwner(file: string): void {
+  try {
+    fs.chmodSync(file, 0o600);
+  } catch {
+    // Not there, or not ours to change.
+  }
+}
+
 function openMemoryDb(): Database.Database {
   const dbPath = memoryDbPath();
   const dir = path.dirname(dbPath);
-  if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+  // The mode applies only to directories created here. An existing one may be
+  // shared, or chosen by the user through SCHIST_MEMORY_DB, and is left alone.
+  if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
   const db = new Database(dbPath);
+  // Before the WAL pragma: SQLite gives a new -wal and -shm the DB's mode.
+  for (const suffix of ["", "-wal", "-shm"]) restrictToOwner(dbPath + suffix);
   db.pragma("journal_mode = WAL");
   db.pragma("busy_timeout = 5000");
   db.exec(MEMORY_SCHEMA);

@@ -54,6 +54,43 @@ function setStateAs(owner: string, key: string, value: unknown, ttl_hours?: numb
   }
 }
 
+describe("memory DB permissions", () => {
+  const mode = async (file: string) => (await fs.stat(file)).mode & 0o777;
+  let umask: number;
+  beforeEach(() => {
+    umask = process.umask(0o022);
+  });
+  afterEach(() => {
+    process.umask(umask);
+  });
+
+  it("creates its directories 0700 and the DB 0600", async () => {
+    const dir = path.join(tempDir, "new", "memory");
+    process.env.SCHIST_MEMORY_DB = path.join(dir, "agent-state.db");
+    addMemoryAs("agent-a", { entry_type: "lesson", content: "x" });
+    expect(await mode(path.join(tempDir, "new"))).toBe(0o700);
+    expect(await mode(dir)).toBe(0o700);
+    expect(await mode(process.env.SCHIST_MEMORY_DB)).toBe(0o600);
+  });
+
+  it("tightens an existing DB, -wal and -shm, and leaves an existing directory alone", async () => {
+    const dbPath = process.env.SCHIST_MEMORY_DB!;
+    await fs.chmod(tempDir, 0o755);
+    const holder = new Database(dbPath);
+    try {
+      holder.pragma("journal_mode = WAL");
+      holder.exec("CREATE TABLE t (x); INSERT INTO t VALUES (1)");
+      const files = ["", "-wal", "-shm"].map((suffix) => dbPath + suffix);
+      for (const file of files) await fs.chmod(file, 0o644);
+      addMemoryAs("agent-a", { entry_type: "lesson", content: "x" });
+      for (const file of files) expect(await mode(file)).toBe(0o600);
+      expect(await mode(tempDir)).toBe(0o755);
+    } finally {
+      holder.close();
+    }
+  });
+});
+
 // ---------------------------------------------------------------------------
 // add_memory — owner enforcement
 // ---------------------------------------------------------------------------
