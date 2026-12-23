@@ -689,6 +689,11 @@ def add_concept(args, vault_path: str, db_path: str):
         fm['tags'] = concept_tags
 
     rel_path = f'{directory}/{slug}.md'
+    from .writable import refused_agent_files
+    if refused_agent_files(vault_path, [rel_path]):
+        print(f"Error: coding agents load '{rel_path}' as instructions, in any letter case, so "
+              "the hub accepts it only from a '*' writer; use another slug", file=sys.stderr)
+        sys.exit(1)
     filepath = os.path.join(vault_path, rel_path)
     with git_ops.vault_write_lock(vault_path):
         if not os.path.lexists(filepath):

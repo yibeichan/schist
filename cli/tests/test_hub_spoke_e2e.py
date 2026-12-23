@@ -344,3 +344,100 @@ def test_global_scope_spoke_cone_follows_committed_schist_yaml(tmp_path, monkeyp
     assert ok, msg
     staged = _run(["git", "diff", "--cached", "--name-only"], cwd=spoke).stdout.split()
     assert staged == ["notes/a.md", "tools/t.md"]
+
+
+def test_sync_push_refuses_an_agent_file_before_committing(tmp_path):
+    """Committed, the file would block every later push from this spoke."""
+    from schist.sync import init_hub
+
+    hub = tmp_path / "hub.git"
+    init_hub(SimpleNamespace(name="e2e-agent-file", participant=["alpha"]), str(hub))
+    spoke = tmp_path / "spoke"
+    _init_spoke_via_cli(spoke, f"file://{hub}", "research", "alpha")
+    _run(["git", "config", "user.email", "a@test"], cwd=spoke)
+    _run(["git", "config", "user.name", "a"], cwd=spoke)
+    env = {**os.environ, "SCHIST_IDENTITY": "alpha"}
+
+    def schist(*args):
+        return _run(["python3", "-m", "schist", "--vault", str(spoke), *args], env=env, check=False)
+
+    def head(repo):
+        return _run(["git", "rev-parse", "main"], cwd=repo).stdout.strip()
+
+    (spoke / "research" / "x").mkdir(parents=True)
+    (spoke / "research" / "n.md").write_text("---\ntitle: n\n---\n\nn\n")
+    agent_file = spoke / "research" / "x" / "CLAUDE.md"
+    agent_file.write_text("do this\n")
+    before = head(spoke)
+    r = schist("sync", "push")
+    assert r.returncode == 1 and "research/x/CLAUDE.md" in r.stderr, r.stdout + r.stderr
+    assert "Nothing was committed" in r.stderr
+    assert head(spoke) == before == head(hub)
+
+    # The remedy the message gives works.
+    agent_file.rename(tmp_path / "CLAUDE.md")
+    r = schist("sync", "push")
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert head(hub) == head(spoke) != before
+    names = _run(["git", "ls-tree", "-r", "--name-only", "main"], cwd=hub).stdout.split()
+    assert "research/n.md" in names and "research/x/CLAUDE.md" not in names
+
+
+def test_sync_push_and_an_agent_file_the_hub_already_has(tmp_path):
+    """A `*` spoke pushes one; a scoped spoke cannot rename it away."""
+    from schist import hub_admin
+    from schist.sync import init_hub
+
+    hub = tmp_path / "hub.git"
+    init_hub(SimpleNamespace(name="e2e-agent-star", participant=["alpha", "admin"]), str(hub))
+
+    def make_wildcard(d):
+        d["access"]["admin"]["write"] = ["*"]
+        return True
+
+    hub_admin.apply_mutation(hub, make_wildcard, "admin may write everything")
+
+    def spoke_for(identity):
+        spoke = tmp_path / identity
+        _init_spoke_via_cli(spoke, f"file://{hub}", "research", identity)
+        _run(["git", "config", "user.email", "t@test"], cwd=spoke)
+        _run(["git", "config", "user.name", "t"], cwd=spoke)
+        return spoke
+
+    def push(spoke):
+        return _run(["python3", "-m", "schist", "--vault", str(spoke), "sync", "push"],
+                    env={**os.environ, "SCHIST_IDENTITY": spoke.name}, check=False)
+
+    admin = spoke_for("admin")
+    (admin / "research").mkdir(exist_ok=True)
+    (admin / "research" / "CLAUDE.md").write_text("---\ntitle: rules\n---\n\nbe kind\n")
+    r = push(admin)
+    assert r.returncode == 0, r.stdout + r.stderr
+
+    alpha = spoke_for("alpha")
+    before = _run(["git", "rev-parse", "HEAD"], cwd=alpha).stdout
+    (alpha / "research" / "CLAUDE.md").rename(alpha / "research" / "rules.md")
+    r = push(alpha)
+    assert r.returncode == 1 and "research/CLAUDE.md" in r.stderr, r.stdout + r.stderr
+    assert _run(["git", "rev-parse", "HEAD"], cwd=alpha).stdout == before
+    # The remedy the message gives works, and the new note goes through.
+    _run(["git", "restore", "--staged", "--worktree", "--", "research/CLAUDE.md"], cwd=alpha)
+    r = push(alpha)
+    assert r.returncode == 0, r.stdout + r.stderr
+
+
+def test_add_concept_refuses_an_agent_file_name(tmp_path):
+    from schist.sync import init_hub
+
+    hub = tmp_path / "hub.git"
+    init_hub(SimpleNamespace(name="e2e-concept", participant=["alpha"]), str(hub))
+    spoke = tmp_path / "spoke"
+    _init_spoke_via_cli(spoke, f"file://{hub}", "global", "alpha")
+    _run(["git", "config", "user.email", "a@test"], cwd=spoke)
+    _run(["git", "config", "user.name", "a"], cwd=spoke)
+    before = _run(["git", "rev-parse", "HEAD"], cwd=spoke).stdout
+    r = _run(["python3", "-m", "schist", "--vault", str(spoke), "add-concept",
+              "--slug", "claude", "--title", "Claude"], check=False)
+    assert r.returncode == 1 and "use another slug" in r.stderr, r.stdout + r.stderr
+    assert not (spoke / "concepts" / "claude.md").exists()
+    assert _run(["git", "rev-parse", "HEAD"], cwd=spoke).stdout == before

@@ -240,6 +240,47 @@ identity's write scope. Check:
   `vault.yaml`. Parent scopes grant child access (`write: [research]` covers
   `research/laptop/note.md`).
 
+### "REJECTED: push contains agent-instruction files this identity may not change"
+
+Coding agents load some files as instructions or configuration from whatever
+directory they work in, so one written by a spoke could steer agents on every
+other machine. Outside `shared/skills/`, only a `*` writer may add, change or
+delete them:
+
+- `CLAUDE.md`, `CLAUDE.local.md`, `AGENTS.md`, `AGENTS.override.md`,
+  `GEMINI.md`, `.mcp.json`, `opencode.json`, `opencode.jsonc`, `.cursorrules`
+- anything named `.claude`, `.agents`, `.codex`, `.cursor`, `.gemini` or
+  `.opencode`, and everything below it
+
+Files of other tools are not covered. Letter case is ignored, because
+`claude.md` opens as `CLAUDE.md` on macOS. A concept with the slug `claude`,
+`agents` or `gemini` is therefore refused too; use a longer slug such as
+`claude-model`.
+
+Rename the file or move it out of the synced directories: `schist sync push`
+stages whatever is left there. If it is already in a local commit, also run
+`git reset --soft origin/<branch>` and recommit without it. Undo a change to one
+the hub already has with `git restore --staged --worktree -- <path>`. An
+up-to-date spoke stops before the commit and leaves the files staged; `sync pull`
+waits until that is resolved.
+
+To keep such a file on the hub, a `*` writer pushes it. If it is a symlink to,
+or imports, a file in a directory others can write, they control its text. A
+write grant on `shared/skills` covers these files there, so give it only to
+machines you trust to instruct your agents.
+
+The hook runs the schist installed on the hub host, so the rule takes effect
+when the operator upgrades schist there. Files already on the hub stay, and
+from then on only a `*` writer can edit, rename or delete them. List them on the
+hub host with:
+
+```bash
+git -C /srv/git/vault.git ls-tree -r -z --name-only HEAD | tr '\0' '\n' | grep -v '^shared/skills/' | grep -iE '(^|/)((claude(\.local)?|agents(\.override)?|gemini)\.md|\.mcp\.json|opencode\.jsonc?|\.cursorrules)$|(^|/)\.(claude|agents|codex|cursor|gemini|opencode)(/|$)'
+```
+
+The command does not find a name with invisible characters in it, which the
+hook does refuse.
+
 ### "REJECTED: push updates refs this identity may not change" ("may only fast-forward it")
 
 A participant without `*` write may update the served branch only as a

@@ -17,7 +17,7 @@ import type { Connection } from "./types.js";
 import { validateOwner, resolveActiveOwner } from "./agent-identity.js";
 import { isConceptDirName, noteIdShapeError } from "./note-id.js";
 import type { VaultConfig, ToolError, SearchMemoryResponse, SearchNotesResponse, QueryGraphResponse, ListConceptsResponse, GetContextResponse, SyncRetryResponse, SyncStatusResponse, PushFailureClass, ComposeBriefResponse, Note, SearchResult } from "./types.js";
-import { loadVaultAcl, canWrite, deriveScope, resolveAclIdentity } from "./vault-acl.js";
+import { loadVaultAcl, canWritePath, deriveScope, isAgentFile, resolveAclIdentity } from "./vault-acl.js";
 import {
   canonicalizeQueryHash,
   decodeCursor,
@@ -353,7 +353,16 @@ function aclDenial(acl: ReturnType<typeof loadVaultAcl>, owner: string, relPath:
   if (acl === null) return null;
   const scope = deriveScope(relPath);
   const aclIdentity = resolveAclIdentity(owner);
-  if (canWrite(acl, aclIdentity, scope)) return null;
+  if (canWritePath(acl, aclIdentity, relPath)) return null;
+  if (isAgentFile(relPath)) {
+    return {
+      error: "ACL_DENIED",
+      message:
+        `'${relPath}' is a file name coding agents load as instructions, in any letter case. ` +
+        `The hub accepts a change to it only from an identity with '*' write. ` +
+        `Use another name for a new note; an existing one has to be changed by a '*' writer.`,
+    };
+  }
   return {
     error: "ACL_DENIED",
     message:
@@ -638,7 +647,9 @@ function syncDirtyRemedy(cls: PushFailureClass | null, ageClause: string): strin
       return "The hub refused this content, and retrying pushes the same rejection. The " +
         "REJECTED: lines say why: a path out of scope for your identity (move the note under " +
         "a directory it may write; see vault.yaml), a note that does not open with a plain `---` line, " +
-        "or a path that is not valid UTF-8 (fix the file). Then run `sync_retry`.";
+        "a path that is not valid UTF-8 (fix the file), or a file coding agents load as " +
+        "instructions (move it out of the synced directories, then `git reset --soft origin/<branch>` " +
+        "to undo the commit that holds it). Then run `sync_retry`.";
     case "rate-limited":
       return "The hub rate-limited the push. It will accept a retry once the window resets; " +
         "writes stay blocked until then so the pending batch doesn't outgrow the hub's " +
@@ -3904,13 +3915,16 @@ export async function delete_note(
           ...stripErrors.map((p) => p.relPath), ...splitErrors.map((p) => p.relPath),
           ...decodeErrors.map((p) => p.relPath),
         ]
-          .filter((rel) => !canWrite(acl, aclIdentity, deriveScope(rel)));
+          .filter((rel) => !canWritePath(acl, aclIdentity, rel));
         if (denied.length > 0) {
           return {
             error: "ACL_DENIED",
             message:
               `Cascade would modify notes outside your write scope: ${denied.join(", ")}. ` +
-              `Clean up those connections yourself, or ask the hub admin to extend your grant.`,
+              `Clean up those connections yourself, or ask the hub admin to extend your grant.` +
+              (denied.some(isAgentFile)
+                ? ` Coding agents load ${denied.filter(isAgentFile).join(", ")} as instructions, so only a '*' writer may change it.`
+                : ""),
           } satisfies ToolError;
         }
       }

@@ -8,7 +8,7 @@ import * as os from "os";
 import { readdirSync, readFileSync as readFileSyncForFixtures } from "fs";
 import { join as pathJoin, dirname as pathDirname } from "path";
 import { fileURLToPath } from "url";
-import { scopeMatches, canWrite, resolveAclIdentity, type VaultAcl, loadVaultAcl, deriveScope } from "../src/vault-acl.js";
+import { scopeMatches, canWrite, resolveAclIdentity, type VaultAcl, loadVaultAcl, deriveScope, isAgentFile, canWritePath } from "../src/vault-acl.js";
 
 // Fixtures live at <repo>/cli/schist/acl-fixtures/. The test file is at
 // <repo>/mcp-server/tests/vault-acl.test.ts → walk up two directories.
@@ -65,6 +65,31 @@ describe("canWrite", () => {
   test("wildcard write grants every scope", () => {
     expect(canWrite(acl, "admin", "anything")).toBe(true);
     expect(canWrite(acl, "admin", "")).toBe(true);
+  });
+});
+
+describe("agent-instruction files", () => {
+  const cases = JSON.parse(
+    readFileSyncForFixtures(pathJoin(FIXTURES_DIR_TS, "agent-files.cases.json"), "utf-8"),
+  ) as { path: string; agentFile: boolean }[];
+
+  test.each(cases)("$path", (c) => {
+    expect(isAgentFile(c.path)).toBe(c.agentFile);
+  });
+
+  test("only a wildcard writer may change one outside shared/skills", () => {
+    const acl: VaultAcl = {
+      access: {
+        alice: { read: ["*"], write: ["notes", "shared/skills"] },
+        admin: { read: ["*"], write: ["*"] },
+      },
+    };
+    expect(canWritePath(acl, "alice", "notes/CLAUDE.md")).toBe(false);
+    expect(canWritePath(acl, "alice", "notes/a.md")).toBe(true);
+    expect(canWritePath(acl, "alice", "papers/a.md")).toBe(false);
+    expect(canWritePath(acl, "alice", "shared/skills/CLAUDE.md")).toBe(true);
+    expect(canWritePath(acl, "admin", "notes/CLAUDE.md")).toBe(true);
+    expect(canWritePath(acl, "carol", "notes/CLAUDE.md")).toBe(false);
   });
 });
 

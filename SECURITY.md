@@ -53,6 +53,13 @@ parseable. The hub pre-receive hook is the authoritative enforcement point for
 git pushes; the MCP-side ACL check is an early local guard for the note-write
 path.
 
+The hub accepts files that coding agents load as instructions (`CLAUDE.md`,
+`AGENTS.md`, `.claude/`, `.mcp.json` and others listed in
+`docs/hub-spoke-setup.md`) only from an identity with `*`
+write, except under `shared/skills/`, where the ordinary grant applies. The rule
+goes by file name: the text of an ordinary note can still try to instruct an
+agent that reads it.
+
 On hub-and-spoke deployments, the pre-receive hook's identity input
 (`SCHIST_IDENTITY`) is client-asserted unless the hub pins identities to SSH
 keys. Pin every spoke key with `schist hub key add` (which installs a

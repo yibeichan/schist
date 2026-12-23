@@ -3310,3 +3310,104 @@ class TestScopedHistory:
         monkeypatch.setenv("GIT_DIR", str(tmp_path))
         with patch("schist.pre_receive.history_rejection", side_effect=AssertionError):
             assert self._main(acl, tmp_path, "0" * 40) == 0
+
+
+# ── Agent-instruction files need `*` write outside shared/skills ─────────────
+
+_AGENT_VAULT = _HISTORY_VAULT.replace(b"write: [research]", b"write: [research, shared/skills]")
+
+
+@pytest.fixture
+def agent_hub(tmp_path, monkeypatch):
+    """The hub of _history_hub with `alpha` also granted shared/skills, and
+    `put(path, identity)`, which commits one file change and pushes it."""
+    monkeypatch.setattr(sys.modules[__name__], "_HISTORY_VAULT", _AGENT_VAULT)
+    hub, git, _commit, tip = _history_hub(tmp_path, monkeypatch)
+    work = tmp_path / "work"
+
+    def put(path, identity="alpha", text="x\n", push=True):
+        target = work / path
+        if text is None:
+            target.unlink()
+        else:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(text, encoding="utf-8")
+        assert git("add", "-f", "--", path).returncode == 0
+        assert git("commit", "-qm", "change").returncode == 0
+        return git("push", "origin", "main", identity=identity) if push else None
+
+    return hub, work, git, tip, put
+
+
+class TestAgentFiles:
+    @pytest.mark.parametrize("path", ["research/CLAUDE.md", "research/claude.md",
+                                      "research/x/.claude/settings.json", "research/.mcp.json"])
+    def test_a_scoped_identity_cannot_push_one_in_its_scope(self, agent_hub, path):
+        from schist.sync import classify_push_failure
+        hub, _work, _git, tip, put = agent_hub
+        before = tip()
+        r = put(path)
+        assert r.returncode != 0 and tip() == before
+        assert "REJECTED: push contains agent-instruction files" in r.stderr
+        assert path in r.stderr and "Check vault.yaml" not in r.stderr
+        assert "only a '*' writer may add" in r.stderr and "recommit without it" in r.stderr
+        assert classify_push_failure(r.stdout + r.stderr) == "acl"
+        log = (hub / "hooks" / "rejected-pushes.log").read_text(encoding="utf-8")
+        assert path in log
+
+    def test_shared_skills_stays_writable(self, agent_hub):
+        _hub, _work, _git, _tip, put = agent_hub
+        r = put("shared/skills/CLAUDE.md")
+        assert r.returncode == 0, r.stderr
+
+    def test_one_removed_again_before_the_tip_is_refused(self, agent_hub):
+        _hub, _work, _git, tip, put = agent_hub
+        before = tip()
+        put("research/AGENTS.md", push=False)
+        r = put("research/AGENTS.md", text=None)
+        assert r.returncode != 0 and tip() == before
+
+    def test_a_symlink_named_like_the_directory_is_refused(self, agent_hub):
+        _hub, work, git, tip, _put = agent_hub
+        before = tip()
+        (work / "research" / ".claude").symlink_to("../shared/skills")
+        assert git("add", "-f", "--", "research/.claude").returncode == 0
+        assert git("commit", "-qm", "link").returncode == 0
+        r = git("push", "origin", "main", identity="alpha")
+        assert r.returncode != 0 and tip() == before
+
+    def test_only_a_wildcard_writer_adds_edits_or_deletes_one(self, agent_hub):
+        _hub, _work, git, tip, put = agent_hub
+        r = put("research/CLAUDE.md", identity="admin")
+        assert r.returncode == 0, r.stderr
+        for text in ("changed\n", None):
+            before = tip()
+            assert put("research/CLAUDE.md", text=text).returncode != 0
+            assert tip() == before
+            assert git("reset", "-q", "--hard", "origin/main").returncode == 0
+        # Its presence does not block a scoped identity's own notes.
+        assert put("research/c.md").returncode == 0
+        assert put("research/CLAUDE.md", identity="admin", text=None).returncode == 0
+
+    def test_a_merge_that_brings_in_the_hubs_own_one_is_accepted(self, agent_hub):
+        _hub, _work, git, _tip, put = agent_hub
+        assert put("research/CLAUDE.md", identity="admin").returncode == 0
+        assert git("checkout", "-qb", "side", "HEAD~1").returncode == 0
+        put("research/side.md", push=False)
+        assert git("merge", "-q", "--no-ff", "-m", "merge", "main").returncode == 0
+        r = git("push", "origin", "side:main", identity="alpha")
+        assert r.returncode == 0, r.stderr
+
+    def test_one_beside_a_bad_opener_claims_no_scope_problem(self, agent_hub):
+        _hub, _work, _git, _tip, put = agent_hub
+        put("research/CLAUDE.md", push=False)
+        r = put("research/js.md", text="---js\n{}\n---\n")
+        assert "REJECTED: push contains agent-instruction files" in r.stderr
+        assert "plain `---` line" in r.stderr and "Check vault.yaml" not in r.stderr
+
+    def test_a_mixed_push_reports_both_reasons(self, agent_hub):
+        _hub, _work, _git, _tip, put = agent_hub
+        put("research/CLAUDE.md", push=False)
+        r = put("other/x.md")
+        assert "REJECTED: push contains out-of-scope writes" in r.stderr
+        assert "agent-instruction file" in r.stderr and "Check vault.yaml" in r.stderr

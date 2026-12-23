@@ -11,10 +11,11 @@ from pathlib import Path
 
 import pytest
 
-from schist.acl import parse_vault_yaml, ACLError
+from schist.acl import parse_vault_yaml, ACLError, is_agent_file
 from schist.pre_receive import resolve_identity
 
 FIXTURES_DIR = Path(__file__).parent.parent / "schist" / "acl-fixtures"
+AGENT_FILE_CASES = json.loads((FIXTURES_DIR / "agent-files.cases.json").read_text(encoding="utf-8"))
 IDENTITY_CASES = json.loads((FIXTURES_DIR / "identity-resolution.cases.json").read_text())
 
 
@@ -67,3 +68,8 @@ def test_hub_identity_resolution_matches_fixture(case, monkeypatch) -> None:
         monkeypatch.setenv(key, value)
 
     assert resolve_identity() == case["hubIdentity"]
+
+
+@pytest.mark.parametrize("case", AGENT_FILE_CASES, ids=[ascii(c["path"]) for c in AGENT_FILE_CASES])
+def test_agent_file_names_match_fixture(case) -> None:
+    assert is_agent_file(case["path"]) is case["agentFile"]
