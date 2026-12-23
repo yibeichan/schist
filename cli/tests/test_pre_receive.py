@@ -1438,9 +1438,11 @@ def _own_peak_rss_mb(stdout: str, platform: str = sys.platform) -> float:
 @pytest.fixture(autouse=True)
 def _skip_blob_reads(request, monkeypatch):
     """Most tests here feed main() made-up revisions with a patched file list;
-    the frontmatter check reads real blobs, so it runs only where marked."""
+    the frontmatter and checkout checks read real objects, so they run only
+    where marked."""
     if request.node.get_closest_marker("reads_blobs") is None:
         monkeypatch.setattr("schist.pre_receive.find_bad_frontmatter", lambda *a, **k: [])
+        monkeypatch.setattr("schist.pre_receive.find_uncheckoutable", lambda *a, **k: [])
 
 
 SEED = {"research/mario/seed.md": b"---\ntitle: seed\n---\n"}
@@ -3411,3 +3413,390 @@ class TestAgentFiles:
         r = put("other/x.md")
         assert "REJECTED: push contains out-of-scope writes" in r.stderr
         assert "agent-instruction file" in r.stderr and "Check vault.yaml" in r.stderr
+
+
+# ── The pushed tip must be one every spoke can check out ─────────────────────
+
+def _tree_with(git_in, extra):
+    """A commit on `main` whose research/ holds a.md plus the raw `extra`
+    entries (mode, name, object id), written without git's own checks."""
+    def write(entries, order=True):
+        if order:
+            entries = sorted(entries, key=lambda e: e[1] + (b"/" if e[0] == "40000" else b""))
+        raw = b"".join(m.encode() + b" " + n + b"\0" + bytes.fromhex(o) for m, n, o in entries)
+        return git_in("hash-object", "-t", "tree", "-w", "--literally", "--stdin", data=raw)
+
+    def blob(data):
+        return git_in("hash-object", "-w", "--stdin", data=data)
+
+    note = ("100644", b"a.md", blob(b"a\n"))
+    entries, order = extra(write, blob)
+    root = write([("40000", b"research", write([note, *entries], order)),
+                  ("100644", b"vault.yaml", blob(_HISTORY_VAULT))])
+    return git_in("commit-tree", root, "-p", "main", "-m", "x")
+
+
+def _named(name, mode="100644"):
+    if mode == "40000":
+        return lambda tree, blob: ([(mode, name, tree([("100644", b"x", blob(b"x"))]))], True)
+    return lambda tree, blob: ([(mode, name, blob(b"x"))], True)
+
+
+def _in_subdir(name, mode="100644"):
+    # One level down, so the path stays inside research/ once `..` is resolved.
+    def extra(tree, blob):
+        entries, _ = _named(name, mode)(tree, blob)
+        return [("40000", b"sub", tree(entries))], True
+    return extra
+
+
+def _link(target, name=b"link"):
+    return lambda tree, blob: ([("120000", name, blob(target))], True)
+
+
+_UNCHECKOUTABLE = {
+    "dotdot-dir": _in_subdir(b"..", "40000"),
+    "dot-dir": _named(b".", "40000"),
+    "dotgit": _named(b".git", "40000"),
+    "dotgit-case": _named(b".GiT"),
+    "dotgit-hfs": _named(".g\u200cit".encode()),
+    "dotgit-ntfs": _named(b"git~1"),
+    "slash-dotdot": _in_subdir(b"../up.md"),
+    "gitmodules-link": _link(b"a.md", b".gitmodules"),
+    "name-256": _named(b"n" * 256),
+    "link-empty": _link(b""),
+    "link-long": _link(b"t" * 1024),
+    "link-nul": _link(b"a\0b"),
+    "tree-as-file": lambda tree, blob: ([("100644", b"z", tree([("100644", b"q", blob(b"q"))]))], True),
+    "same-name": lambda tree, blob: ([("100644", b"a.md", blob(b"b"))], True),
+    "file-and-dir": lambda tree, blob: (
+        [("100644", b"d", blob(b"d")), ("100644", b"d-e", blob(b"d")),
+         ("40000", b"d", tree([("100644", b"x", blob(b"x"))]))], True),
+    "out-of-order": lambda tree, blob: ([("100644", b"Z.md", blob(b"z"))], False),
+    # The rest do not show in `ls-tree -r`, or look well formed there.
+    "slash-name": _named(b"x/y.md"),
+    "slash-name-beside-dir": lambda tree, blob: (
+        [("40000", b"x", tree([("100644", b"a", blob(b"x"))])), ("100644", b"x/y.md", blob(b"y"))], True),
+    "empty-dir": lambda tree, blob: ([("40000", b"e", tree([]))], True),
+    "empty-dir-out-of-order": lambda tree, blob: ([("40000", b"A", tree([]))], False),
+    "empty-dir-named-as-file": lambda tree, blob: ([("40000", b"a.md", tree([]))], True),
+    "dir-entered-twice": lambda tree, blob: (
+        [("40000", b"d", tree([("100644", b"1", blob(b"1"))])),
+         ("40000", b"d", tree([("100644", b"2", blob(b"2"))]))], True),
+    "dir-named-as-existing-file": lambda tree, blob: (
+        [("40000", b"a.md", tree([("100644", b"x", blob(b"x"))]))], True),
+    "link-to-tree": lambda tree, blob: ([("120000", b"l", tree([("100644", b"q", blob(b"q"))]))], True),
+    "gitlink-zero-id": lambda tree, blob: ([("160000", b"sub", "0" * 40)], True),
+    "odd-mode": _named(b"m", "0"),
+    "dotgit-in-legacy-dir": lambda tree, blob: (
+        [("040000", b"old", tree([("100644", b".git", blob(b"x"))]))], True),
+}
+_CHECKOUTABLE = {
+    "name-255": _named(b"n" * 255),
+    "link": _link(b"a.md"),
+    "link-1023": _link(b"t" * 1023),
+    "gitignore": _named(b".gitignore"),
+    "github-dir": _named(b".github", "40000"),
+    "line-break": _named(b"b\nc"),
+    "dir-beside-longer-names": lambda tree, blob: (
+        [("40000", n, tree([("100644", b"x", blob(b"x"))])) for n in (b"d", b"d-e", b"d.f", b"d0")]
+        + [("100644", b"d.md", blob(b"d"))], True),
+    "legacy-file-mode": _named(b"old.md", "100664"),
+    "private-file-mode": _named(b"old.md", "100600"),
+    "legacy-dir-mode": lambda tree, blob: (
+        [("040000", b"old", tree([("100644", b"x", blob(b"x"))]))], True),
+    "gitlink": lambda tree, blob: ([("160000", b"sub", "1" * 40)], True),
+    "prefix-names": lambda tree, blob: (
+        [("100644", b"d", blob(b"d")), ("40000", b"d-e", tree([("100644", b"x", blob(b"x"))]))], True),
+}
+
+
+@pytest.fixture
+def raw_hub(tmp_path, monkeypatch):
+    """_history_hub, plus `push(commit, identity)` from its clone and
+    `git_in`, which runs git there and returns stdout."""
+    _hub, git, commit, tip = _history_hub(tmp_path, monkeypatch)
+    work = tmp_path / "work"
+
+    def git_in(*args, data=None):
+        env = {**os.environ, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.com",
+               "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.com"}
+        return subprocess.run(["git", *args], cwd=work, input=data, env=env, check=True,
+                              capture_output=True).stdout.decode().strip()
+
+    def push(sha, identity="alpha"):
+        return git("push", "origin", f"{sha}:refs/heads/main", identity=identity)
+
+    return _hub, git_in, push, tip
+
+
+class TestUncheckoutable:
+    @pytest.mark.parametrize("case", _UNCHECKOUTABLE)
+    def test_a_tip_git_cannot_check_out_is_refused(self, raw_hub, case):
+        from schist.sync import classify_push_failure
+        _hub, git_in, push, tip = raw_hub
+        before = tip()
+        r = push(_tree_with(git_in, _UNCHECKOUTABLE[case]))
+        assert r.returncode != 0 and tip() == before
+        assert "REJECTED: push contains files the hub refuses for every identity" in r.stderr
+        assert "git could not check this path out" in r.stderr
+        assert "Check vault.yaml" not in r.stderr
+        assert classify_push_failure(r.stdout + r.stderr) == "acl"
+
+    @pytest.mark.parametrize("case", _CHECKOUTABLE)
+    def test_an_ordinary_tip_is_accepted_and_clones_clean(self, raw_hub, case, tmp_path):
+        hub, git_in, push, _tip = raw_hub
+        r = push(_tree_with(git_in, _CHECKOUTABLE[case]))
+        assert r.returncode == 0, r.stderr
+        clone = tmp_path / "fresh"
+        subprocess.run(["git", "clone", "-q", str(hub), str(clone)], check=True)
+        status = subprocess.run(["git", "status", "--porcelain"], cwd=clone, check=True,
+                                capture_output=True).stdout
+        assert status == b""
+
+    def test_a_wildcard_writer_is_refused_too(self, raw_hub):
+        _hub, git_in, push, tip = raw_hub
+        before = tip()
+        assert push(_tree_with(git_in, _UNCHECKOUTABLE["dotgit"]), "admin").returncode != 0
+        assert tip() == before
+
+    def test_one_already_on_the_hub_can_be_removed_and_blocks_nothing_else(self, raw_hub):
+        hub, git_in, push, _tip = raw_hub
+        bad = _tree_with(git_in, _UNCHECKOUTABLE["dotdot-dir"])
+        # Landed before the hub had the check.
+        hook = hub / "hooks" / "pre-receive"
+        hook.chmod(0o644)
+        assert push(bad).returncode == 0
+        hook.chmod(0o755)
+        # An unrelated change on top of it, then its removal.
+        root = git_in("rev-parse", f"{bad}^{{tree}}")
+        research = git_in("rev-parse", f"{bad}:research")
+        raw = subprocess.run(["git", "cat-file", "tree", research], cwd=hub, check=True,
+                             capture_output=True).stdout
+        blob = git_in("hash-object", "-w", "--stdin", data=b"new\n")
+        tree = git_in("hash-object", "-t", "tree", "-w", "--literally", "--stdin",
+                      data=raw + b"100644 t.md\0" + bytes.fromhex(blob))
+        vault = git_in("rev-parse", f"{root}:vault.yaml")
+        root = git_in("hash-object", "-t", "tree", "-w", "--literally", "--stdin", data=(
+            b"40000 research\0" + bytes.fromhex(tree) + b"100644 vault.yaml\0" + bytes.fromhex(vault)))
+        unrelated = git_in("commit-tree", root, "-p", bad, "-m", "unrelated")
+        r = push(unrelated)
+        assert r.returncode == 0, r.stderr
+        clean = git_in("commit-tree", git_in("rev-parse", "main^{tree}"), "-p", unrelated, "-m", "fix")
+        r = push(clean)
+        assert r.returncode == 0, r.stderr
+
+    @pytest.mark.reads_blobs
+    def test_a_malformed_directory_already_on_the_hub_blocks_nothing_beside_it(self, raw_hub):
+        from schist.pre_receive import find_uncheckoutable
+        _hub, git_in, _push, _tip = raw_hub
+        order = _tree_with(git_in, _UNCHECKOUTABLE["out-of-order"])
+
+        def and_more(tree, blob):
+            entries, _ = _UNCHECKOUTABLE["out-of-order"](tree, blob)
+            return [*entries, ("100644", b"b.md", blob(b"b")), ("100644", b"B.md", blob(b"b"))], False
+
+        more = _tree_with(git_in, and_more)
+        cwd = os.getcwd()
+        os.chdir(_hub.parent / "work")
+        try:
+            assert find_uncheckoutable("0" * 40, order) == ["research/Z.md"]
+            assert find_uncheckoutable(order, more) == ["research/B.md"]
+        finally:
+            os.chdir(cwd)
+
+    @pytest.fixture
+    def check(self, raw_hub, monkeypatch):
+        """find_uncheckoutable on the tip an `extra` makes, as a new branch."""
+        from schist import pre_receive
+        hub, git_in, _push, _tip = raw_hub
+        monkeypatch.chdir(hub.parent / "work")
+        return lambda extra: pre_receive.find_uncheckoutable("0" * 40, _tree_with(git_in, extra))
+
+    @pytest.mark.reads_blobs
+    @pytest.mark.parametrize("cap,value", [("SCAN_ENTRY_LIMIT", 40), ("SCAN_BYTE_LIMIT", 4000)])
+    def test_directories_the_listings_leave_out_are_counted(self, check, monkeypatch, cap, value):
+        from schist.pre_receive import ScanLimitExceeded
+
+        def empties(n):
+            return lambda tree, blob: ([("40000", b"%03d" % i + b"e" * 90, tree([])) for i in range(n)], True)
+
+        def spread(tree, blob):
+            # Six trees of ten entries: each under either cap, and small as
+            # stored, but over it as paths.
+            dirs = [("40000", b"%d" % d + b"d" * 90,
+                     tree([("40000", b"%d%d" % (d, i), tree([("100644", b"x", blob(b"x"))]))
+                           for i in range(10)])) for d in range(6)]
+            return dirs, True
+
+        monkeypatch.setattr(f"schist.pre_receive.{cap}", value)
+        assert len(check(empties(5))) == 1
+        with pytest.raises(ScanLimitExceeded, match="too large"):
+            check(spread)
+
+    @pytest.mark.reads_blobs
+    def test_one_tree_of_too_many_entries_is_refused_before_it_is_kept(self, monkeypatch):
+        from schist.pre_receive import ScanLimitExceeded, _tree_entries
+        monkeypatch.setattr("schist.pre_receive.SCAN_ENTRY_LIMIT", 3)
+        entry = b"40000 a\0" + b"\1" * 20
+        assert len(_tree_entries(entry * 3, 20)) == 3
+        with pytest.raises(ScanLimitExceeded):
+            _tree_entries(entry * 4, 20)
+
+    @pytest.mark.reads_blobs
+    @pytest.mark.parametrize("batch", [1, 2, 3, 100])
+    def test_names_are_all_checked_whatever_the_batch(self, check, monkeypatch, batch):
+        monkeypatch.setattr("schist.pre_receive.NAME_BATCH", batch)
+
+        def several(tree, blob):
+            return [("100644", n, blob(b"x")) for n in (b".git", b"b.md", b"c.md", b"git~1")], True
+
+        assert sorted(check(several)) == ["research/.git", "research/git~1"]
+
+    @pytest.mark.reads_blobs
+    def test_a_tree_used_in_many_places_is_read_once(self, check, monkeypatch):
+        from schist import pre_receive
+        reads = []
+        real = pre_receive._Objects.read
+        monkeypatch.setattr(pre_receive._Objects, "read", lambda s, n: reads.append(n) or real(s, n))
+
+        def shared(tree, blob):
+            node = tree([("100644", b"x", blob(b"x"))])
+            for _ in range(4):
+                node = tree([("40000", b"%d" % i, node) for i in range(8)])
+            return [("40000", b"top", node)], True
+
+        assert check(shared) == []
+        assert len(reads) == 7          # the root, research, top and four below it
+
+    @pytest.mark.reads_blobs
+    def test_a_long_path_of_empty_directories_is_refused(self, check):
+        from schist.pre_receive import ScanLimitExceeded
+
+        def deep(tree, blob):
+            node = tree([])
+            for _ in range(5):
+                node = tree([("40000", b"p" * 200, node)])
+            return [("40000", b"p" * 200, node)], True
+
+        with pytest.raises(ScanLimitExceeded, match="path longer than"):
+            check(deep)
+
+    def test_a_git_that_hangs_behind_a_wrapper_is_timed_out(self, tmp_path, monkeypatch):
+        import time
+        from schist.pre_receive import _Objects
+        (tmp_path / "git").write_text("#!/bin/sh\nsleep 20\n")
+        (tmp_path / "git").chmod(0o755)
+        monkeypatch.setenv("PATH", f"{tmp_path}:{os.environ['PATH']}")
+        start = time.monotonic()
+        with pytest.raises(subprocess.TimeoutExpired), _Objects(0.5) as objects:
+            objects.read("HEAD")
+        assert time.monotonic() - start < 10
+
+    def test_a_replace_ref_on_the_hub_does_not_hide_the_pushed_tree(self, raw_hub):
+        hub, git_in, push, tip = raw_hub
+        before = tip()
+        bad = _tree_with(git_in, _UNCHECKOUTABLE["dotgit"])
+        clean = git_in("rev-parse", "main:research")
+        subprocess.run(["git", "push", "-q", str(hub),
+                        f"{clean}:refs/replace/{git_in('rev-parse', bad + ':research')}"],
+                       cwd=hub.parent / "work", env={**os.environ, "SCHIST_IDENTITY": "admin"}, check=True)
+        assert push(bad).returncode != 0
+        assert tip() == before
+
+    def test_doctor_reads_the_same_vault_yaml_when_one_is_replaced(self, raw_hub):
+        from schist.pre_receive import extract_vault_yaml_from_git
+        hub, git_in, _push, _tip = raw_hub
+        real = git_in("rev-parse", "main:vault.yaml")
+        other = git_in("hash-object", "-w", "--stdin", data=b"name: other\n")
+        subprocess.run(["git", "push", "-q", str(hub), f"{other}:refs/replace/{real}"],
+                       cwd=hub.parent / "work", env={**os.environ, "SCHIST_IDENTITY": "admin"}, check=True)
+        assert extract_vault_yaml_from_git(git_dir=str(hub)) == _HISTORY_VAULT.decode()
+
+    def test_the_check_leaves_no_index_in_the_hub(self, raw_hub):
+        hub, git_in, push, _tip = raw_hub
+        subprocess.run(["git", "config", "core.splitIndex", "true"], cwd=hub, check=True)
+        assert push(_tree_with(git_in, _named(b"new.md"))).returncode == 0
+        assert not [p.name for p in hub.iterdir() if "index" in p.name]
+
+    def test_only_the_served_branch_is_checked(self, raw_hub):
+        hub, git_in, _push, _tip = raw_hub
+        bad = _tree_with(git_in, _UNCHECKOUTABLE["dotgit"])
+        r = subprocess.run(["git", "push", str(hub), f"{bad}:refs/heads/side"], cwd=hub.parent / "work",
+                           env={**os.environ, "SCHIST_IDENTITY": "admin"}, capture_output=True, text=True)
+        assert r.returncode == 0, r.stderr
+
+    def test_no_temporary_directory_asks_for_a_retry(self, tmp_path, monkeypatch, capsys):
+        from schist.acl import parse_vault_yaml
+        from schist.pre_receive import main
+        monkeypatch.setattr("schist.pre_receive.served_branch", lambda: "refs/heads/main")
+        monkeypatch.setattr("schist.pre_receive.history_rejection", lambda *a: None)
+        monkeypatch.setattr("schist.pre_receive.get_changed_files", lambda *a, **k: ["research/a.md"])
+
+        def fail(*_a):
+            raise FileNotFoundError("/srv/hub/tmp")
+
+        monkeypatch.setattr("schist.pre_receive.find_uncheckoutable", fail)
+        (tmp_path / "vault.yaml").write_bytes(_HISTORY_VAULT)
+        acl = parse_vault_yaml(tmp_path / "vault.yaml")
+        rc = main([f"{'1' * 40} {'2' * 40} refs/heads/main"], acl=acl, identity="alpha")
+        err = capsys.readouterr().err
+        assert rc == 1
+        assert "ERROR: the hub could not read this push (FileNotFoundError); please retry" in err
+        assert "/srv" not in err
+        from schist.sync import classify_push_failure
+        assert classify_push_failure(f"remote: {err}") == "hub-transient"
+
+    @pytest.mark.parametrize("code,line,verdict", [
+        (-9, "ERROR: the hub could not read this push (git was killed by signal 9)", "hub-transient"),
+        (128, "ERROR: failed to diff ", "hub-inspection")])
+    def test_only_a_fault_a_retry_may_clear_is_worded_as_one(self, raw_hub, monkeypatch, capsys,
+                                                             tmp_path, code, line, verdict):
+        from schist.acl import parse_vault_yaml
+        from schist.pre_receive import main
+        from schist.sync import classify_push_failure
+        monkeypatch.setattr("schist.pre_receive.served_branch", lambda: "refs/heads/main")
+        monkeypatch.setattr("schist.pre_receive.history_rejection", lambda *a: None)
+        monkeypatch.setattr("schist.pre_receive.get_changed_files", lambda *a, **k: ["research/a.md"])
+
+        def fail(*_a):
+            raise subprocess.CalledProcessError(code, ["git", "cat-file"])
+
+        monkeypatch.setattr("schist.pre_receive.find_uncheckoutable", fail)
+        (tmp_path / "vault.yaml").write_bytes(_HISTORY_VAULT)
+        rc = main([f"{'1' * 40} {'2' * 40} refs/heads/main"],
+                  acl=parse_vault_yaml(tmp_path / "vault.yaml"), identity="alpha")
+        err = capsys.readouterr().err
+        assert rc == 1 and line in err
+        assert classify_push_failure(f"remote: {err}") == verdict
+
+    def test_one_object_at_fault_in_two_places_says_there_may_be_more(self, raw_hub):
+        _hub, git_in, push, _tip = raw_hub
+        r = push(_tree_with(git_in, lambda tree, blob: (
+            [("120000", b"A", blob(b"")), ("120000", b"CLAUDE.md", blob(b""))], True)))
+        assert r.returncode != 0
+        assert "Other paths may have the same fault" in r.stderr
+        assert "A '*' writer can push it" not in r.stderr
+
+    def test_a_star_writer_is_not_offered_for_a_file_nobody_may_push(self, raw_hub):
+        _hub, git_in, push, _tip = raw_hub
+        r = push(_tree_with(git_in, _link(b"", b"CLAUDE.md")))
+        assert r.returncode != 0
+        assert "git could not check this path out" in r.stderr
+        assert "Only a '*' writer" in r.stderr or "only a '*' writer" in r.stderr
+        assert "A '*' writer can push it" not in r.stderr
+        assert "git reset --soft origin/main" in r.stderr
+
+    def test_a_path_no_macos_spoke_can_hold_is_refused(self, raw_hub):
+        _hub, git_in, push, tip = raw_hub
+        before = tip()
+
+        def deep(tree, blob):
+            node = tree([("100644", b"x", blob(b"x"))])
+            for _ in range(5):
+                node = tree([("40000", b"p" * 200, node)])
+            return [("40000", b"p" * 200, node)], True
+
+        r = push(_tree_with(git_in, deep))
+        assert r.returncode != 0 and tip() == before
+        assert "path longer than 1023 bytes" in r.stderr

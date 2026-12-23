@@ -89,7 +89,7 @@ describe("hub vocabulary drift guard (#543)", () => {
     // qualifies for the transport grace period.
     const KNOWN_NOT_TRANSIENT = ["ERROR: failed to diff "];
     const errors = literalsStartingWith(PRE_RECEIVE, "ERROR: ");
-    expect(errors).toHaveLength(6);
+    expect(errors).toHaveLength(7);
     const unclassified: string[] = [];
     for (const line of errors) {
       for (const wrapper of [true, false]) {

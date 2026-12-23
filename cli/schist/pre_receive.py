@@ -21,7 +21,9 @@ import re
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
+from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -61,10 +63,17 @@ SCAN_ENTRY_LIMIT = 1_000_000
 # Memory grows with entries x path length, and nested directories make each
 # path kilobytes long while every tree object stays small (about 2 MB pushed
 # held gigabytes), so the listings also stop at a total of path bytes, and a
-# path longer than Linux's PATH_MAX, which no spoke could check out, is
-# refused outright.
+# path longer than macOS's PATH_MAX (1024 with the closing NUL; Linux allows
+# 4096), which not every spoke could check out, is refused outright.
 SCAN_BYTE_LIMIT = 128 << 20
-MAX_PATH_BYTES = 4096
+MAX_PATH_BYTES = 1023
+
+# The longest file name Linux and macOS take, and the longest symlink target
+# macOS does. Past either, `git checkout` fails.
+MAX_NAME_BYTES = 255
+MAX_LINK_BYTES = 1023
+# Names given to git at a time to check, so that memory stays small.
+NAME_BATCH = 50_000
 
 # The caps above hold for the whole push: main() keeps one running total for
 # the scope listings and one for the frontmatter listings across every ref
@@ -82,8 +91,8 @@ class ScanLimitExceeded(Exception):
 
 def _too_large() -> ScanLimitExceeded:
     return ScanLimitExceeded(
-        f"push is too large for the hub to check: its commits list more than "
-        f"{SCAN_ENTRY_LIMIT} file versions or {SCAN_BYTE_LIMIT >> 20} MB of paths. "
+        f"push is too large for the hub to check: it holds more than "
+        f"{SCAN_ENTRY_LIMIT} file versions or directory entries, or {SCAN_BYTE_LIMIT >> 20} MB of paths. "
         f"Push fewer commits at a time, or split a commit that changes very many files")
 
 
@@ -166,6 +175,8 @@ def _git_nul_tokens(cmd: list[str], timeout: float):
 NON_UTF8_SCOPE = "(path is not valid UTF-8)"
 # Violation.scope for an agent-instruction file from an identity without `*`
 AGENT_FILE_SCOPE = "(agent-instruction file; needs '*' write)"
+# Violation.scope for a path that would make `git checkout` fail on a spoke
+CHECKOUT_SCOPE = "(git could not check this path out)"
 
 
 @dataclass
@@ -356,7 +367,7 @@ def get_changed_files(oldrev: str, newrev: str, totals: list[int] | None = None)
 def _refuse_long_paths(newrev: str, paths: list[bytes],
                        totals: list[int] | None = None) -> None:
     """Refuse the push if any of `paths` (each over MAX_PATH_BYTES) is in the
-    pushed tip, where no spoke could check it out. One the push deletes, or
+    pushed tip, where not every spoke could check it out. One the push deletes, or
     that only an intermediate commit held, passes, so a long path that landed
     before the hook refused them can still be pushed away."""
     if not paths:
@@ -623,6 +634,254 @@ def find_bad_frontmatter(oldrev: str, newrev: str, changed_files: list[str],
     return list(dict.fromkeys(bad))
 
 
+class _Objects:
+    """One `cat-file --batch` process, asked for an object at a time and
+    killed after `timeout` seconds. The bytes it has returned count against
+    SCAN_BYTE_LIMIT."""
+
+    _CMD = ["git", "cat-file", "--batch"]
+
+    def __init__(self, timeout: float):
+        self._timeout = timeout
+        self._expired = threading.Event()
+        self._bytes = 0
+
+    def __enter__(self):
+        self._proc = subprocess.Popen(self._CMD, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                      stderr=subprocess.DEVNULL, start_new_session=True)
+        self._timer = threading.Timer(self._timeout, self._expire)
+        self._timer.start()
+        return self
+
+    def _kill(self):
+        # The whole group, as in _git_nul_tokens: git may be a wrapper.
+        try:
+            os.killpg(self._proc.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
+
+    def _expire(self):
+        self._expired.set()
+        self._kill()
+
+    def __exit__(self, *exc):
+        self._timer.cancel()
+        self._kill()
+        self._proc.wait()
+        self._proc.stdout.close()
+        try:
+            self._proc.stdin.close()
+        except OSError:
+            pass                        # an unsent request, to a dead process
+
+    def read(self, name: str) -> tuple[bytes, bytes]:
+        """(type, content) of the object `name`."""
+        try:
+            self._proc.stdin.write(name.encode("ascii") + b"\n")
+            self._proc.stdin.flush()
+        except OSError:
+            self._fail()
+        fields = self._proc.stdout.readline().split()
+        if len(fields) != 3:
+            self._fail()                # missing, or the process is gone
+        size = int(fields[2])
+        self._bytes += size
+        if self._bytes > SCAN_BYTE_LIMIT:
+            raise _too_large()
+        data = self._proc.stdout.read(size + 1)
+        if len(data) != size + 1:
+            self._fail()
+        return fields[1], data[:-1]
+
+    def _fail(self):
+        if self._expired.is_set():
+            raise subprocess.TimeoutExpired(self._CMD, self._timeout)
+        try:
+            code = self._proc.wait(timeout=1)
+        except subprocess.TimeoutExpired:
+            code = 128                  # still running: it answered "missing"
+        raise subprocess.CalledProcessError(code or 128, self._CMD)
+
+
+# Git writes 100644 and 100755; old histories hold other permission bits, and
+# directories as 040000, and git checks those out.
+_FILE_MODE_RE = re.compile(rb"0?100[0-7]{3}")
+_DIR_MODES = (b"40000", b"040000")
+_LINK_MODE = b"120000"
+_GITLINK_MODE = b"160000"
+
+
+def _tree_entries(raw: bytes, id_bytes: int) -> list[tuple[bytes, bytes, bytes]]:
+    """(mode, name, object id) for each entry of a tree object, as stored. A
+    tree of more than SCAN_ENTRY_LIMIT entries is refused: a few KB of pack
+    can hold millions of repeated ones."""
+    entries = []
+    modes: dict[bytes, bytes] = {}      # one object per mode, not per entry
+    at = 0
+    while at < len(raw):
+        space = raw.find(b" ", at)
+        nul = raw.find(b"\0", space)
+        end = nul + 1 + id_bytes
+        if space < 0 or nul < 0 or end > len(raw):
+            raise subprocess.CalledProcessError(128, ["git", "cat-file", "--batch"])
+        if len(entries) == SCAN_ENTRY_LIMIT:
+            raise _too_large()
+        mode = raw[at:space]
+        entries.append((modes.setdefault(mode, mode), raw[space + 1:nul], raw[nul + 1:end]))
+        at = end
+    return entries
+
+
+def _misplaced(entries: list[tuple[bytes, bytes, bytes]]) -> set[bytes]:
+    """Names that repeat an earlier one, as file or directory, or that are out
+    of git's order, in which a directory sorts as if its name ended in `/`."""
+    bad: set[bytes] = set()
+    seen: set[bytes] = set()
+    last = b""
+    for mode, name, _id in entries:
+        key = name + b"/" if mode in _DIR_MODES else name
+        if name in seen or key <= last:
+            bad.add(name)
+        seen.add(name)
+        last = max(last, key)
+    return bad
+
+
+def find_uncheckoutable(oldrev: str, newrev: str) -> list[str]:
+    """Paths in `newrev` that break a checkout or a later pull on a Linux or
+    macOS spoke: names git or the filesystem will not take, entries that are
+    not what their mode says, and malformed directories. Git accepts all of
+    these in a push, and one is enough to stop every spoke. Names that only
+    collide on a case-insensitive filesystem are not looked for.
+
+    Tree objects are read as stored. `ls-tree -r` cannot stand in for that: it
+    omits an empty directory, and shows an entry named `a/b` as a file in `a`.
+
+    Only the tip is checked, since that is what a spoke checks out, and only
+    what differs from `oldrev`, so a push can still remove such a path, or
+    change others, on a hub that already holds one. Where one object or name
+    is at fault in several places, one of them is returned.
+    """
+    if newrev == ZERO_SHA:
+        return []
+    bad: dict[bytes, None] = {}
+    # One path that uses it, for each file object, link object and name.
+    files: dict[str, bytes] = {}
+    links: dict[str, bytes] = {}
+    names: dict[tuple[bool, bytes], bytes] = {}
+    # What is kept is counted here too: the listings leave out directories.
+    totals = [0, 0]
+    with _Objects(60) as objects:
+        new_root, old_root = f"{newrev}^{{tree}}", None
+        if oldrev != ZERO_SHA:
+            old_root = f"{oldrev}^{{tree}}"
+        id_bytes = len(newrev) // 2
+        # Directories to compare, as (new tree, old tree at that path, path).
+        # Nearest the root first, and each pair once: a tree used in many
+        # places would otherwise be read again for each.
+        queue = deque([(new_root, old_root, b"")])
+        visited = {(new_root, old_root)}
+        while queue and len(bad) < MAX_REPORTED_VIOLATIONS:
+            new_id, old_id, prefix = queue.popleft()
+            kind, raw = objects.read(new_id)
+            if kind != b"tree" or (not raw and prefix):
+                # Git never writes an empty directory; pulling one can delete
+                # a file of the same name, or leave the index unusable.
+                bad[prefix[:-1]] = None
+                continue
+            entries = _tree_entries(raw, id_bytes)
+            old_entries = _tree_entries(objects.read(old_id)[1], id_bytes) if old_id else []
+            old_dirs = {name: i for mode, name, i in old_entries if mode in _DIR_MODES}
+            for name in _misplaced(entries) - _misplaced(old_entries):
+                _count_listed(prefix + name, totals)
+                bad[prefix + name] = None
+            unchanged = set(old_entries)
+            for entry in entries:
+                if entry in unchanged:
+                    continue
+                mode, name, raw_id = entry
+                path = prefix + name
+                _count_listed(path, totals)
+                if len(path) > MAX_PATH_BYTES:
+                    raise ScanLimitExceeded(
+                        f"push contains a path longer than {MAX_PATH_BYTES} bytes; shorten it")
+                if not name or b"/" in name or len(name) > MAX_NAME_BYTES or not any(raw_id):
+                    bad[path] = None
+                    continue
+                names.setdefault((mode == _LINK_MODE, name), path)
+                if len(names) >= NAME_BATCH:
+                    bad.update((names[n], None) for n in _names_git_refuses(names, len(newrev)))
+                    names.clear()
+                if mode in _DIR_MODES:
+                    old = old_dirs.get(name)
+                    pair = (raw_id.hex(), old.hex() if old else None)
+                    if pair not in visited:
+                        visited.add(pair)
+                        queue.append((*pair, path + b"/"))
+                elif _FILE_MODE_RE.fullmatch(mode):
+                    files.setdefault(raw_id.hex(), path)
+                elif mode == _LINK_MODE:
+                    links.setdefault(raw_id.hex(), path)
+                elif mode != _GITLINK_MODE:
+                    bad[path] = None
+        if not bad:
+            # The mode says file or symlink; the object may be something else.
+            targets = []
+            for object_id, kind, size in _kinds([*files, *links]):
+                if kind != "blob":
+                    bad[files.get(object_id) or links[object_id]] = None
+                elif object_id in links:
+                    if 0 < size <= MAX_LINK_BYTES:
+                        targets.append(object_id)
+                    else:
+                        bad[links[object_id]] = None
+            for object_id in targets:
+                if b"\0" in objects.read(object_id)[1]:
+                    bad[links[object_id]] = None
+    bad.update((names[n], None) for n in _names_git_refuses(names, len(newrev)))
+    return [path.decode("utf-8", "surrogateescape") for path in bad]
+
+
+def _kinds(ids: list[str]):
+    """(id, type, size) of each object."""
+    if not ids:
+        return
+    cmd = ["git", "cat-file", "--batch-check=%(objectname) %(objecttype) %(objectsize)"]
+    listed = subprocess.run(cmd, input="".join(f"{i}\n" for i in ids).encode("ascii"),
+                            capture_output=True, timeout=60, check=True).stdout
+    for line in listed.decode("ascii").splitlines():
+        object_id, kind, size = (line.split(" ") + [""])[:3]
+        if not size:                    # "<id> missing"
+            raise subprocess.CalledProcessError(128, cmd)
+        yield object_id, kind, int(size)
+
+
+def _names_git_refuses(names, id_length: int) -> list[tuple[bool, bytes]]:
+    """Those of `names`, given as (is a symlink, name), that git will not put
+    in an index: `..`, `.git` in any spelling, a `.gitmodules` symlink. Asked
+    of git, with the macOS and Windows rules on, rather than listed here: a
+    throwaway index applies the check a checkout does. `update-index` skips
+    such a name with exit 0, so the index is read back and compared. Links and
+    files go under separate directories, so no two names conflict, and in
+    sorted order, since each insertion before the end moves the rest."""
+    if not names:
+        return []
+    paths = {(b"l/" if link else b"f/") + name: (link, name) for link, name in names}
+    object_id = b"1" * id_length        # never looked up
+    lines = b"".join((b"120000 " if path[:1] == b"l" else b"100644 ") + object_id + b"\t" + path
+                     + b"\0" for path in sorted(paths))
+    with tempfile.TemporaryDirectory(prefix="schist-index-") as tmp:
+        env = {**os.environ, "GIT_INDEX_FILE": os.path.join(tmp, "index")}
+        subprocess.run(
+            ["git", "-c", "core.protectHFS=true", "-c", "core.protectNTFS=true",
+             "-c", "core.ignoreCase=false", "-c", "core.splitIndex=false",
+             "update-index", "-z", "--index-info"],
+            input=lines, capture_output=True, timeout=60, check=True, env=env)
+        kept = set(subprocess.run(["git", "ls-files", "-z"], capture_output=True, timeout=60,
+                                  check=True, env=env).stdout.split(b"\0"))
+    return [name for path, name in paths.items() if path not in kept]
+
+
 def check_push(
     identity: str,
     changed_files: list[str],
@@ -684,7 +943,7 @@ def check_push(
 def format_rejection(violations: list[Violation], branch: str = "refs/heads/main") -> str:
     """Format a human-readable rejection message. `branch` is the served
     branch, which the frontmatter hint tells the pusher to reset to."""
-    content_only = (NON_UTF8_SCOPE, FRONTMATTER_SCOPE)
+    content_only = (NON_UTF8_SCOPE, FRONTMATTER_SCOPE, CHECKOUT_SCOPE)
     # Both spoke-side classifiers key on the `REJECTED:` prefix, not on the
     # words after it, so the header may say what was refused (#795).
     if all(v.scope in content_only for v in violations):
@@ -710,6 +969,17 @@ def format_rejection(violations: list[Violation], branch: str = "refs/heads/main
             "vault.yaml change helps: rename the file (bytes are shown as \\xNN), "
             "then `git reset --soft` the unpushed commit and recommit."
         )
+    if any(v.scope == CHECKOUT_SCOPE for v in violations):
+        lines.append(
+            "A path git could not check out would stop every spoke's next pull, so it is "
+            "refused for every identity: a name git reserves (`..`, `.git`), a name over "
+            f"{MAX_NAME_BYTES} bytes, a symlink whose target is empty or over {MAX_LINK_BYTES} "
+            "bytes, or a malformed directory (empty, a name used twice or out of order, an "
+            "entry that is not what its mode says). Other paths may have the same fault: only one "
+            "may be listed for each file, directory or name. Rename or remove them, then "
+            f"`git reset --soft origin/{_sanitize_log_field(branch.removeprefix('refs/heads/'))}` "
+            "and recommit."
+        )
     bad_refs = {v.refname for v in violations if v.scope == FRONTMATTER_SCOPE}
     if bad_refs:
         # Reset to the ref that carried the note, so the hint never squashes
@@ -723,14 +993,19 @@ def format_rejection(violations: list[Violation], branch: str = "refs/heads/main
             f"`git reset --soft origin/{_sanitize_log_field(ref.removeprefix('refs/heads/'))}` and "
             "recommit, so no unpushed commit keeps the old version."
         )
-    if any(v.scope == AGENT_FILE_SCOPE for v in violations):
+    agent_files = {v.filepath for v in violations if v.scope == AGENT_FILE_SCOPE}
+    if agent_files:
+        # A checkout fault is listed for one path of several, so any counts.
+        refused_for_all = any(v.scope == CHECKOUT_SCOPE
+                              or v.scope in content_only and v.filepath in agent_files
+                              for v in violations)
         lines.append(
             "Outside " + AGENT_FILE_EXEMPT_DIR + "/, only a '*' writer may add, change or "
             "delete files that coding agents load as instructions (CLAUDE.md, AGENTS.md, "
             ".claude/, .mcp.json and others, in any letter case). Rename the file or move it out "
             "of the synced directories (`schist sync push` commits what is left there), then "
-            "`git reset --soft` the unpushed commits and recommit without it. A '*' writer can "
-            "push it."
+            "`git reset --soft` the unpushed commits and recommit without it."
+            + ("" if refused_for_all else " A '*' writer can push it.")
         )
     if any(v.scope not in (*content_only, AGENT_FILE_SCOPE) for v in violations):
         lines.append("Check vault.yaml access rules for your identity.")
@@ -881,7 +1156,8 @@ def extract_vault_yaml_from_git(git_dir: str | None = None) -> str | None:
 
     `git_dir` reads another repository, as `schist doctor --hub-path` does;
     the hook reads the one git runs it in."""
-    pre = ["--git-dir", git_dir] if git_dir else []
+    # refs/replace/ is ignored here as main() has it ignored for the hook.
+    pre = ["--no-replace-objects", "--git-dir", git_dir] if git_dir else []
     # HEAD naming a branch with no ref is "no vault.yaml" only on a hub that
     # has no refs at all. With other refs present (the served branch was
     # deleted or renamed, or HEAD names `master` while spokes push `main`)
@@ -972,6 +1248,10 @@ def main(
     Returns:
         0 if push is allowed, 1 if rejected.
     """
+    # Read the objects that were pushed, which are what a spoke fetches, not
+    # what a refs/replace/ entry on the hub puts in their place.
+    os.environ["GIT_NO_REPLACE_OBJECTS"] = "1"
+
     # Resolve identity
     if identity is None:
         identity = resolve_identity()
@@ -1115,6 +1395,8 @@ def main(
             changed_files = get_changed_files(oldrev, newrev, totals=scope_totals)
             bad_frontmatter = find_bad_frontmatter(oldrev, newrev, changed_files,
                                                    totals=scan_totals)
+            uncheckoutable = (find_uncheckoutable(oldrev, newrev)
+                              if refname == branch else [])
         except ScanLimitExceeded as e:
             _report_ref_reasons(identity, ref_reasons, log_path)
             print(f"REJECTED: {e}.", file=sys.stderr)
@@ -1136,10 +1418,16 @@ def main(
                     file=sys.stderr,
                 )
             return 1
-        except subprocess.CalledProcessError as e:
+        except (OSError, subprocess.CalledProcessError) as e:
             _report_ref_reasons(identity, ref_reasons, log_path)
             if not ref_reasons:
-                print(f"ERROR: failed to diff {oldrev}..{newrev}: {e}", file=sys.stderr)
+                if isinstance(e, OSError) or _killed(e):
+                    # No temporary directory or process to spare, or git was
+                    # killed. "could not read" is what spokes retry on.
+                    print(f"ERROR: the hub could not read this push ({_git_failure(e)}); please "
+                          "retry the push.", file=sys.stderr)
+                else:
+                    print(f"ERROR: failed to diff {oldrev}..{newrev}: {e}", file=sys.stderr)
             return 1
 
         all_changed_files.extend(changed_files)
@@ -1148,6 +1436,9 @@ def main(
         all_violations.extend(Violation(identity=identity, filepath=path,
                                         scope=FRONTMATTER_SCOPE, refname=refname)
                               for path in bad_frontmatter)
+        all_violations.extend(Violation(identity=identity, filepath=path,
+                                        scope=CHECKOUT_SCOPE, refname=refname)
+                              for path in uncheckoutable)
 
     _report_ref_reasons(identity, ref_reasons, log_path)
 
