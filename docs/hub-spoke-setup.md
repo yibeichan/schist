@@ -302,6 +302,16 @@ them. Each violation says why:
   recommit, so no unpushed commit keeps the old first line.
 - `(path is not valid UTF-8)`: rename the file, then reset and recommit the
   same way.
+- `(git could not check this path out)`: a checkout would fail on, or be left
+  modified by, a name git reserves (`..`, `.git` and its macOS and Windows
+  spellings, a `.gitmodules` symlink), a name over 255 bytes, a symlink whose
+  target is empty or over 1023 bytes, or a malformed directory (empty, with a
+  name used twice or out of order, or with an entry that is not what its mode
+  says), which ordinary git commands never write. Rename or remove the path,
+  then reset and recommit the same way. Only what the push changes on the
+  served branch is checked, so such a path already on the hub can still be
+  removed. Names that differ only in letter case or Unicode form are not refused,
+  though they collide on a default macOS disk.
 
 A push can also be refused for its refs and its files at once, including
 files on the refused ref itself; the message then lists both, under
@@ -390,10 +400,10 @@ push rather than accept one unchecked. The rest of the message says why:
   a branch these two commands delete its whole history: a bare repository
   keeps no reflog to recover it from.
 
-### "ERROR: the hub could not read vault.yaml" or "...the branch it serves"
+### "ERROR: the hub could not read vault.yaml", "...the branch it serves" or "...this push"
 
-The hub's own git timed out (or could not be started) reading `vault.yaml`
-or `HEAD`, so it refused the push without checking it. This is the hub's
+The hub's own git timed out, was killed or could not be started, or the hub
+has no usable temporary directory, so it refused the push without checking it. This is the hub's
 fault, not the push's: on a loaded hub a later push may succeed, and the CLI
 and the MCP server treat it as transient. If it keeps happening, look at the
 hub's load and at `git --git-dir <hub> fsck`.
@@ -402,11 +412,14 @@ hub's load and at `git --git-dir <hub> fsck`.
 
 A listing the hub reads for the push has more than 1,000,000 file versions
 (each changed file counted for each commit against each parent, plus the
-change from the branch's old tip) or more than 128 MB of paths. Push fewer
+change from the branch's old tip), as many changed directory entries, or more
+than 128 MB of paths. A change inside one directory of more than 1,000,000
+entries is refused as well, however small the push, so keep directories below
+that. Push fewer
 commits at a time, for example a range of the history at a time with
 `git push origin <commit>:refs/heads/main`, or split a commit that changes
-very many files. A single path longer than 4096 bytes is refused with
-"push contains a path longer than 4096 bytes"; no checkout could hold it.
+very many files. A single path longer than 1023 bytes is refused with
+"push contains a path longer than 1023 bytes"; macOS cannot hold a longer one.
 
 ### "REJECTED: rate limit exceeded"
 

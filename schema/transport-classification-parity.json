@@ -602,7 +602,7 @@
     },
     {
       "name": "hub-push-too-large",
-      "input": "remote: REJECTED: push is too large for the hub to check: its commits list more than 1000000 file versions or 128 MB of paths. Push fewer commits at a time, or split a commit that changes very many files.\nTo schist-hub:vault.git\n ! [remote rejected] main -> main (pre-receive hook declined)\nerror: failed to push some refs to 'schist-hub:vault.git'",
+      "input": "remote: REJECTED: push is too large for the hub to check: it holds more than 1000000 file versions or directory entries, or 128 MB of paths. Push fewer commits at a time, or split a commit that changes very many files.\nTo schist-hub:vault.git\n ! [remote rejected] main -> main (pre-receive hook declined)\nerror: failed to push some refs to 'schist-hub:vault.git'",
       "network": false,
       "mcp_class": "acl-rejected",
       "why": "a refusal of this push, not a hub fault: retrying the same push cannot succeed"
