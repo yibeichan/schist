@@ -23,6 +23,10 @@ fixture. Python asserts `pre_receive.resolve_identity()` returns
 `mcpIdentity`. The one intentional asymmetry is the MCP-side owner fallback
 when neither `SCHIST_IDENTITY` nor `GL_USER` is set.
 
+`agent-files.cases.json` is a standalone list of `{ path, agentFile }` pairs:
+whether only a `*` writer may change the path. Python asserts
+`acl.is_agent_file()`, TypeScript asserts `isAgentFile()`.
+
 ## Case-file shapes
 
 `<name>.cases.json` has one of two shapes:

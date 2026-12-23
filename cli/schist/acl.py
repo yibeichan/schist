@@ -6,7 +6,9 @@
 
 from __future__ import annotations
 
+import posixpath
 import re
+import unicodedata
 import warnings
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -25,6 +27,25 @@ DEFAULT_RATE_LIMITS = {
     "mcp_writes_per_hour": 100,
     "notes_per_sync": 20,
 }
+
+
+# Files and directories that coding agents load as instructions or configuration
+# from any directory they work in. mcp-server/src/vault-acl.ts holds the same
+# lists; acl-fixtures/agent-files.cases.json pins the two together.
+AGENT_FILE_NAMES = frozenset({
+    "agents.md", "agents.override.md", "claude.md", "claude.local.md", "gemini.md",
+    ".mcp.json", "opencode.json", "opencode.jsonc", ".cursorrules",
+})
+AGENT_DIR_NAMES = frozenset({
+    ".agents", ".claude", ".codex", ".cursor", ".gemini", ".opencode",
+})
+# Skills are agent instructions by purpose, so a write grant on this directory
+# covers them.
+AGENT_FILE_EXEMPT_DIR = "shared/skills"
+
+# Code points HFS+ ignores when it compares names (git's core.protectHFS list).
+_IGNORED_IN_NAMES = dict.fromkeys(
+    [*range(0x200C, 0x2010), *range(0x202A, 0x202F), *range(0x206A, 0x2070), 0xFEFF])
 
 
 class ACLError(Exception):
@@ -109,6 +130,28 @@ class VaultACL:
         if entry is None:
             return False
         return _scope_matches(entry.write, scope)
+
+    def is_wildcard_writer(self, identity: str) -> bool:
+        """Whether the identity holds the `*` write grant."""
+        entry = self.access.get(identity)
+        return entry is not None and "*" in entry.write
+
+
+def is_agent_file(filepath: str) -> bool:
+    """Whether only a `*` writer may add, change or delete this path: an agent
+    instruction or configuration file outside AGENT_FILE_EXEMPT_DIR.
+
+    Names are compared as a case-insensitive filesystem would, since a
+    `claude.md` pushed from Linux opens as `CLAUDE.md` on macOS. Any path
+    component may match a directory name, the last one included: a symlink
+    named `.claude` works like the directory.
+    """
+    normalized = posixpath.normpath(filepath)
+    if normalized.startswith(AGENT_FILE_EXEMPT_DIR + "/"):
+        return False
+    parts = [unicodedata.normalize("NFKC", part.translate(_IGNORED_IN_NAMES)).lower()
+             for part in normalized.split("/")]
+    return parts[-1] in AGENT_FILE_NAMES or any(part in AGENT_DIR_NAMES for part in parts)
 
 
 def _scope_matches(allowed: list[str], target: str) -> bool:

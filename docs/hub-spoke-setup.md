@@ -240,6 +240,30 @@ identity's write scope. Check:
   `vault.yaml`. Parent scopes grant child access (`write: [research]` covers
   `research/laptop/note.md`).
 
+### "REJECTED: push contains agent-instruction files this identity may not change"
+
+Coding agents load some files as instructions or configuration from whatever
+directory they work in, so one written by a spoke could steer agents on every
+other machine. Outside `shared/skills/`, only a `*` writer may add, change or
+delete them:
+
+- `CLAUDE.md`, `CLAUDE.local.md`, `AGENTS.md`, `AGENTS.override.md`,
+  `GEMINI.md`, `.mcp.json`, `opencode.json`, `opencode.jsonc`, `.cursorrules`
+- anything named `.claude`, `.agents`, `.codex`, `.cursor`, `.gemini` or
+  `.opencode`, and everything below it
+
+Letter case is ignored, because `claude.md` opens as `CLAUDE.md` on macOS. A
+concept with the slug `claude` is therefore refused too; use a longer slug such
+as `claude-model`.
+
+Rename the file or take it out of every unpushed commit
+(`git reset --soft origin/<branch>`, then recommit without it). To keep one on
+the hub, a `*` writer pushes it. A write grant on `shared/skills` covers these
+files there, so give it only to machines you trust to instruct your agents.
+
+The hook runs the schist installed on the hub host, so the rule takes effect
+when the operator upgrades schist there. Files already on the hub stay.
+
 ### "REJECTED: push updates refs this identity may not change" ("may only fast-forward it")
 
 A participant without `*` write may update the served branch only as a

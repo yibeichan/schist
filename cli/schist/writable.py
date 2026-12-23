@@ -21,7 +21,7 @@ from pathlib import Path
 
 import yaml
 
-from .acl import ACLError, parse_vault_yaml
+from .acl import ACLError, is_agent_file, parse_vault_yaml
 from .pre_receive import derive_scope
 from .spoke_config import is_spoke, load_spoke_config
 
@@ -45,6 +45,11 @@ def check_writable(vault: str | Path, relpath: str) -> None:
         acl = parse_vault_yaml(acl_path)
     except (OSError, KeyError, TypeError, ValueError, yaml.YAMLError, ACLError):
         return
+    if is_agent_file(relpath) and not acl.is_wildcard_writer(identity):
+        raise WritableError(
+            f"{relpath!r} is an agent-instruction file, which only a '*' writer may "
+            'change, so the hub would refuse this commit'
+        )
     # `schist edit_scope`/`pre_receive.derive_scope` rule: a root-level file
     # needs a wildcard write grant, everything else is matched by its parent
     # directory.

@@ -118,6 +118,21 @@ describe("create_concept ACL enforcement (#155)", () => {
     expect(await headOf(vault)).toBe(head);
   }, 30000);
 
+  test("a slug that names an agent-instruction file is refused before the commit", async () => {
+    const vault = await makeConceptAclVault(TEST_AGENT, ["concepts"]);
+    const config = await loadVaultConfig(vault);
+    const head = await headOf(vault);
+    const result = (await create_concept(
+      vault,
+      { owner: TEST_AGENT, slug: "claude", title: "Claude", body: "" },
+      config,
+    )) as { error: string; message: string };
+    expect(result.error).toBe("ACL_DENIED");
+    expect(result.message).toContain("concepts/claude.md");
+    expect(result.message).toContain("Use another name");
+    expect(await headOf(vault)).toBe(head);
+  }, 30000);
+
   test("an identity absent from the access map returns ACL_DENIED", async () => {
     const vault = await makeConceptAclVault("other-agent", ["concepts"]);
     const config = await loadVaultConfig(vault);

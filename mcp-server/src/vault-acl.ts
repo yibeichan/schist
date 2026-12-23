@@ -63,6 +63,36 @@ export function canWrite(acl: VaultAcl, identity: string, scope: string): boolea
   return scopeMatches(entry.write, scope);
 }
 
+// Same lists as cli/schist/acl.py; acl-fixtures/agent-files.cases.json pins them.
+const AGENT_FILE_NAMES = new Set([
+  "agents.md", "agents.override.md", "claude.md", "claude.local.md", "gemini.md",
+  ".mcp.json", "opencode.json", "opencode.jsonc", ".cursorrules",
+]);
+const AGENT_DIR_NAMES = new Set([
+  ".agents", ".claude", ".codex", ".cursor", ".gemini", ".opencode",
+]);
+const AGENT_FILE_EXEMPT_DIR = "shared/skills";
+const IGNORED_IN_NAMES = /[\u200c-\u200f\u202a-\u202e\u206a-\u206f\ufeff]/g;
+
+/**
+ * Whether only a `*` writer may change this path: an agent instruction or
+ * configuration file outside shared/skills. Mirrors acl.py:is_agent_file.
+ */
+export function isAgentFile(filepath: string): boolean {
+  const normalized = path.posix.normalize(filepath);
+  if (normalized.startsWith(AGENT_FILE_EXEMPT_DIR + "/")) return false;
+  const parts = normalized
+    .split("/")
+    .map((part) => part.replace(IGNORED_IN_NAMES, "").normalize("NFKC").toLowerCase());
+  return AGENT_FILE_NAMES.has(parts[parts.length - 1]) || parts.some((part) => AGENT_DIR_NAMES.has(part));
+}
+
+/** Whether the hub would accept a change to this file from this identity. */
+export function canWritePath(acl: VaultAcl, identity: string, filepath: string): boolean {
+  if (isAgentFile(filepath) && !acl.access[identity]?.write.includes("*")) return false;
+  return canWrite(acl, identity, deriveScope(filepath));
+}
+
 /**
  * Resolve the identity used for the vault.yaml ACL lookup — the SAME identity
  * the hub's pre-receive resolves (cli/schist/pre_receive.py:resolve_identity):

@@ -25,7 +25,7 @@ import threading
 from dataclasses import dataclass
 from pathlib import Path
 
-from schist.acl import VaultACL, parse_vault_yaml
+from schist.acl import AGENT_FILE_EXEMPT_DIR, VaultACL, is_agent_file, parse_vault_yaml
 from schist.rate_limit import RateLimitResult, check_rate_limit
 from schist.rejection_log import (
     Literal,
@@ -164,6 +164,8 @@ def _git_nul_tokens(cmd: list[str], timeout: float):
 
 # Violation.scope for a path that is not valid UTF-8 (#697)
 NON_UTF8_SCOPE = "(path is not valid UTF-8)"
+# Violation.scope for an agent-instruction file from an identity without `*`
+AGENT_FILE_SCOPE = "(agent-instruction file; needs '*' write)"
 
 
 @dataclass
@@ -629,7 +631,8 @@ def check_push(
 ) -> list[Violation]:
     """Check all changed files against the identity's write ACL.
 
-    Returns a list of Violation objects for any out-of-scope writes.
+    Returns a list of Violation objects for any out-of-scope writes, and for
+    agent-instruction files unless the identity has `*` write.
     """
     violations: list[Violation] = []
 
@@ -642,6 +645,15 @@ def check_push(
                 identity=identity,
                 filepath=filepath,
                 scope=NON_UTF8_SCOPE,
+                refname=refname,
+            ))
+            continue
+        if is_agent_file(filepath) and not acl.is_wildcard_writer(identity):
+            # Whatever the scope: agents on other machines load these files.
+            violations.append(Violation(
+                identity=identity,
+                filepath=filepath,
+                scope=AGENT_FILE_SCOPE,
                 refname=refname,
             ))
             continue
@@ -677,6 +689,8 @@ def format_rejection(violations: list[Violation], branch: str = "refs/heads/main
     # words after it, so the header may say what was refused (#795).
     if all(v.scope in content_only for v in violations):
         header = "REJECTED: push contains files the hub refuses for every identity"
+    elif all(v.scope in (*content_only, AGENT_FILE_SCOPE) for v in violations):
+        header = "REJECTED: push contains agent-instruction files this identity may not change"
     else:
         header = "REJECTED: push contains out-of-scope writes"
     lines = [
@@ -709,7 +723,14 @@ def format_rejection(violations: list[Violation], branch: str = "refs/heads/main
             f"`git reset --soft origin/{_sanitize_log_field(ref.removeprefix('refs/heads/'))}` and "
             "recommit, so no unpushed commit keeps the old version."
         )
-    if any(v.scope not in content_only for v in violations):
+    if any(v.scope == AGENT_FILE_SCOPE for v in violations):
+        lines.append(
+            "Outside " + AGENT_FILE_EXEMPT_DIR + "/, only a '*' writer may add, change or "
+            "delete files that coding agents load as instructions (CLAUDE.md, AGENTS.md, "
+            ".claude/, .mcp.json and the like, in any letter case). Rename the file or leave it "
+            "out of every unpushed commit, or ask a '*' writer to push it."
+        )
+    if any(v.scope not in (*content_only, AGENT_FILE_SCOPE) for v in violations):
         lines.append("Check vault.yaml access rules for your identity.")
     return "\n".join(lines)
 

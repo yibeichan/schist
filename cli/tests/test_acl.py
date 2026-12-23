@@ -607,3 +607,25 @@ class TestSecurityBlock:
     def test_non_bool_value_rejected(self):
         with pytest.raises(ACLError, match="must be a boolean"):
             parse_vault_data(_v1(security={"require_pinned_identity": "true"}))
+
+
+def test_check_writable_refuses_agent_files_the_hub_would(tmp_path):
+    from schist.writable import WritableError, check_writable
+    (tmp_path / ".schist").mkdir()
+    (tmp_path / ".schist" / "spoke.yaml").write_text(
+        "hub: h\nidentity: alpha\nscope: research\n", encoding="utf-8")
+    vault = tmp_path / "vault.yaml"
+
+    def grant(write):
+        vault.write_text(
+            "name: t\nvault_version: 1\nscope_convention: subdirectory\n"
+            "participants: [{name: alpha, type: spoke}]\n"
+            f"access: {{alpha: {{read: ['*'], write: {write}}}}}\n", encoding="utf-8")
+
+    grant("[research, shared/skills]")
+    check_writable(tmp_path, "research/a.md")
+    check_writable(tmp_path, "shared/skills/CLAUDE.md")
+    with pytest.raises(WritableError, match="agent-instruction"):
+        check_writable(tmp_path, "research/claude.md")
+    grant("['*']")
+    check_writable(tmp_path, "research/claude.md")
