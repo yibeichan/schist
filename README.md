@@ -258,12 +258,12 @@ Agent ──MCP──▶ ┌─────────────────�
 - **MCP is the interface** — agents read and write through standard protocol
 - **Viewer is optional** — humans can browse, but agents don't need it
 
-Full architecture: [PLAN.md](./PLAN.md). Schema: [schema/SCHEMA.md](./schema/SCHEMA.md). Data-model design (two-database contract, versioning, memory): [docs/data-model.md](./docs/data-model.md). Authoring conventions: [CONVENTIONS.md](./CONVENTIONS.md).
+Full architecture: [docs/architecture.md](./docs/architecture.md). Schema: [schema/SCHEMA.md](./schema/SCHEMA.md). Data-model design (two-database contract, versioning, memory): [docs/data-model.md](./docs/data-model.md). Authoring conventions: [CONVENTIONS.md](./CONVENTIONS.md).
 
 ## Security
 
 - Hub pre-receive hook enforces vault.yaml ACLs per-scope and per-agent
-- No delete, no force-push, no history rewrite via MCP
+- No force-push and no history rewrite via MCP; `delete_note` removes a note in an ordinary commit, so git history keeps it
 - Pre-commit hook rejects commits containing secrets/API keys
 - Web viewer is static; the optional `schist serve` binds 127.0.0.1 and requires an access token on every request
   (other users of a shared host can reach 127.0.0.1) and a custom header on every POST. Its local agent reads the
