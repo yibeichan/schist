@@ -23,6 +23,9 @@ git_ops.commit is patched out so these tests exercise the pure write/validate
 behavior without spawning real git or its hooks.
 """
 
+import contextlib
+import shutil
+import subprocess
 from argparse import Namespace
 from pathlib import Path
 from unittest.mock import patch
@@ -896,6 +899,40 @@ class TestLinkSourceContainment:
         assert "resolves outside the vault" in capsys.readouterr().err
         assert outside.read_text(encoding="utf-8") == before
 
+    @pytest.mark.parametrize("planted", ["before", "at-lock"])
+    def test_rejects_symlinked_source_inside_vault(self, tmp_path, capsys, planted):
+        """`at-lock` swaps the note for a link as the write lock is taken."""
+        _vault_with_types(tmp_path)
+        target = tmp_path / "notes" / "dst.md"
+        target.write_text("---\ntitle: Dst\n---\n\nBody\n", encoding="utf-8")
+        before = target.read_text(encoding="utf-8")
+        source = tmp_path / "notes" / "src.md"
+
+        def plant():
+            source.unlink()
+            source.symlink_to("dst.md")
+
+        @contextlib.contextmanager
+        def lock(_vault):
+            if planted == "at-lock":
+                plant()
+            yield
+
+        if planted == "before":
+            plant()
+        with patch("schist.commands._vault_write_lock", lock), \
+                patch("schist.commands.git_ops.commit", return_value=(True, "")) as commit, \
+                pytest.raises(SystemExit) as exc:
+            commands.link(
+                _link_args("notes/src.md", "notes/dst.md", "extends"),
+                str(tmp_path), str(tmp_path / ".schist" / "schist.db"),
+            )
+        assert exc.value.code == 1
+        assert "source is a symlink" in capsys.readouterr().err
+        assert source.is_symlink()
+        assert target.read_text(encoding="utf-8") == before
+        commit.assert_not_called()
+
 
 class TestLinkConcurrentAppend:
     """#412 — append_connection is read → insert → rewrite; without the vault
@@ -1528,3 +1565,128 @@ class TestConnectionWriteErrorIsACleanRefusal:
                           str(tmp_path), str(tmp_path / ".schist" / "schist.db"))
         self._assert_refused(exc, capsys, commit)
         assert "dst.md" not in (tmp_path / "notes" / "src.md").read_text(encoding="utf-8")
+
+
+def _git_in(vault, *args):
+    subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.com", *args],
+                   cwd=vault, check=True, capture_output=True)
+
+
+class TestLinkReservedSource:
+    """`link` writes only a .md note that does not resolve into .git or .schist."""
+
+    NOTE = "---\ntitle: S\n---\n\nBody\n"
+
+    def _link(self, vault, source):
+        with patch("schist.commands.git_ops.commit", return_value=(True, "")):
+            commands.link(_link_args(source, "notes/dst.md", "extends"),
+                          str(vault), str(vault / ".schist" / "schist.db"))
+
+    def _vault(self, tmp_path):
+        vault = tmp_path / ".schist" / "vault"    # the vault's own location is not checked
+        vault.mkdir(parents=True)
+        _vault_with_types(vault)
+        _git_in(vault, "init", "-q")
+        for directory in (".git", ".schist", ".GIT"):
+            (vault / directory).mkdir(exist_ok=True)
+            (vault / directory / "g.md").write_text(self.NOTE, encoding="utf-8")
+            (vault / "notes" / f"to{directory}").symlink_to(vault / directory)
+        _git_in(vault, "add", "schist.yaml", "notes")
+        _git_in(vault, "commit", "-qm", "init")
+        return vault
+
+    @pytest.mark.parametrize("source", [
+        ".git/g.md", ".schist/g.md", ".GIT/g.md",
+        "notes/to.git/g.md", "notes/to.schist/g.md", "notes/to.GIT/g.md",
+    ])
+    def test_refuses_a_source_in_a_reserved_directory(self, tmp_path, capsys, source):
+        vault = self._vault(tmp_path)
+        with pytest.raises(SystemExit):
+            self._link(vault, source)
+        assert "resolves into .git or .schist" in capsys.readouterr().err
+        assert (vault / source).read_text(encoding="utf-8") == self.NOTE
+
+    def test_refuses_a_source_that_is_not_markdown(self, tmp_path, capsys):
+        vault = self._vault(tmp_path)
+        (vault / "notes" / "data.json").write_text("{}", encoding="utf-8")
+        with pytest.raises(SystemExit):
+            self._link(vault, "notes/data.json")
+        assert "must be a .md note" in capsys.readouterr().err
+        assert (vault / "notes" / "data.json").read_text(encoding="utf-8") == "{}"
+
+    def test_ordinary_directory_links_and_a_linked_vault_still_work(self, tmp_path):
+        vault = self._vault(tmp_path)
+        (vault / "other").mkdir()
+        (vault / "other" / "o.md").write_text(self.NOTE, encoding="utf-8")
+        (vault / "notes" / "hop").symlink_to(vault / "other")
+        _git_in(vault, "add", "other", "notes/hop")
+        _git_in(vault, "commit", "-qm", "linked directory")
+        alias = tmp_path / "alias"
+        alias.symlink_to(vault)
+        self._link(vault, "notes/hop/o.md")
+        self._link(alias, "notes/src.md")
+        for note in ("other/o.md", "notes/src.md"):
+            assert "- extends: notes/dst.md" in (vault / note).read_text(encoding="utf-8")
+
+
+class TestReservedDestination:
+    """`add` and `add-concept` create nothing in .git or .schist."""
+
+    def _vault(self, tmp_path, concepts=None):
+        _vault_with_types(tmp_path)
+        for directory in (".git", ".schist"):
+            (tmp_path / directory).mkdir(exist_ok=True)
+            (tmp_path / "notes" / f"to{directory}").symlink_to(tmp_path / directory)
+        if concepts:
+            (tmp_path / "concepts").symlink_to(tmp_path / concepts)
+
+    @pytest.mark.parametrize("directory, made", [
+        ("notes/to.git/sub", ".git/sub"),
+        ("notes/to.schist/sub", ".schist/sub"),
+        (".git/hooks", ".git/hooks"),
+    ])
+    def test_add_refuses_before_creating_a_directory(self, tmp_path, capsys, directory, made):
+        self._vault(tmp_path)
+        with patch("schist.commands.git_ops.commit", return_value=(True, "")), \
+                pytest.raises(SystemExit):
+            commands.add(_add_args("T", directory=directory), str(tmp_path),
+                         str(tmp_path / ".schist" / "schist.db"))
+        assert "resolves into .git or .schist" in capsys.readouterr().err
+        assert not (tmp_path / made).exists()
+
+    @pytest.mark.parametrize("target", [".git", ".schist"])
+    def test_add_concept_refuses_a_linked_concepts_directory(self, tmp_path, capsys, target):
+        self._vault(tmp_path, concepts=target)
+        args = Namespace(slug="c", title="C", body="b", tags=None)
+        with patch("schist.commands._directories", return_value=["notes", "concepts"]), \
+                patch("schist.commands.git_ops.commit", return_value=(True, "")), \
+                pytest.raises(SystemExit):
+            commands.add_concept(args, str(tmp_path), str(tmp_path / ".schist" / "schist.db"))
+        assert "resolves into .git or .schist" in capsys.readouterr().err
+        assert not (tmp_path / target / "c.md").exists()
+
+
+def test_link_refuses_a_directory_swapped_to_outside_the_vault_at_the_lock(tmp_path, capsys):
+    vault = tmp_path / "vault"
+    outside = tmp_path / "outside"
+    vault.mkdir()
+    outside.mkdir()
+    _vault_with_types(vault)
+    note = "---\ntitle: S\n---\n\nBody\n"
+    (vault / "notes" / "sub").mkdir()
+    (vault / "notes" / "sub" / "s.md").write_text(note, encoding="utf-8")
+    (outside / "s.md").write_text(note, encoding="utf-8")
+
+    @contextlib.contextmanager
+    def lock(_vault):
+        shutil.rmtree(vault / "notes" / "sub")
+        (vault / "notes" / "sub").symlink_to(outside)
+        yield
+
+    with patch("schist.commands._vault_write_lock", lock), \
+            patch("schist.commands.git_ops.commit", return_value=(True, "")), \
+            pytest.raises(SystemExit):
+        commands.link(_link_args("notes/sub/s.md", "notes/dst.md", "extends"),
+                      str(vault), str(vault / ".schist" / "schist.db"))
+    assert "resolves outside the vault" in capsys.readouterr().err
+    assert (outside / "s.md").read_text(encoding="utf-8") == note

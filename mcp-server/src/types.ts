@@ -211,11 +211,6 @@ export interface ToolError {
   details?: unknown;
 }
 
-export interface GitWriteResult {
-  path: string;
-  commitSha: string;
-}
-
 // ── Memory V2 types ────────────────────────────────────────────────────────
 
 export interface MemoryEntry {

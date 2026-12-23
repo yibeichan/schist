@@ -14,8 +14,8 @@ and by ``mcp-server/src/sqlite-reader.ts``. Duplicated per-language
 constants drift (#339: the TS mirror dropped ``docs`` from its required
 set); see #130 D3.
 
-Versioning model: ``user_version = 0`` while an ingest is in flight (and on
-pre-marker DBs, #244), ``user_version = INDEX_SCHEMA_VERSION`` stamped
+Versioning model: ``user_version = 0`` on a DB no ingest has completed
+(pre-marker DBs included, #244), ``user_version = INDEX_SCHEMA_VERSION`` stamped
 atomically with the data commit. ``INDEX_SCHEMA_VERSION`` is bumped only on
 DDL changes to ``schema.sql``; a reader finding a non-zero ``user_version``
 different from ``INDEX_SCHEMA_VERSION`` treats the DB as stale and forces a
@@ -34,8 +34,7 @@ neither ``sqlite_`` nor ``docs_fts_``, sort the strings
 UTF-8 bytes. The parity test in each suite recomputes it the same way.
 
 ``rebuildSurvivors`` is declarative: it is enforced against schema.sql's
-DROP/CREATE structure and against sync.py's ``_SIDE_TABLE_COLUMNS`` by
-tests, not consumed at runtime. Changing a SURVIVOR table's DDL needs an
+DROP/CREATE structure by tests, not consumed at runtime. Changing a SURVIVOR table's DDL needs an
 explicit copy-forward migration — a version bump alone rebuilds every
 dropped table but silently keeps the survivor's old shape (its CREATE is
 ``IF NOT EXISTS``) while stamping the new version.

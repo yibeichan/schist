@@ -189,17 +189,6 @@ def test_doctor_textual_parsers_match_the_real_mcp_source() -> None:
     assert int(version.group(1)) == contract["schemaVersion"]
 
 
-def test_sync_side_table_preservation_covers_exactly_the_rebuild_survivors() -> None:
-    """rebuildSurvivors is declarative; the runtime that actually carries
-    survivor rows across a spoke-pull rebuild is sync.py's
-    _preserve_side_tables, keyed off its own _SIDE_TABLE_COLUMNS. A survivor
-    declared in the contract but absent there would be silently dropped on
-    the next spoke pull."""
-    from schist.sync import _SIDE_TABLE_COLUMNS
-
-    assert set(_SIDE_TABLE_COLUMNS) == set(_contract()["rebuildSurvivors"])
-
-
 def test_rebuild_survivors_match_schema_sql_drop_create_structure() -> None:
     """A survivor must be created with IF NOT EXISTS and must NOT appear in
     the DROP list; every other contract table must be dropped, or a

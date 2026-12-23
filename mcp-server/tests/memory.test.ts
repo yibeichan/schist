@@ -2,9 +2,11 @@
 //
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
+import { execFileSync } from "child_process";
 import * as os from "os";
 import * as path from "path";
 import * as fs from "fs/promises";
+import { fileURLToPath } from "url";
 import Ajv from "ajv";
 import Database from "better-sqlite3";
 import { formatToolResult, OUTPUT_SCHEMAS } from "../src/output-contract.js";
@@ -53,6 +55,125 @@ function setStateAs(owner: string, key: string, value: unknown, ttl_hours?: numb
     else process.env.SCHIST_AGENT_ID = prev;
   }
 }
+
+describe("memory DB permissions", () => {
+  // Permission bits only: a setgid TMPDIR passes its setgid bit to new directories.
+  const mode = async (file: string) => (await fs.stat(file)).mode & 0o777;
+  const add = () => addMemoryAs("agent-a", { entry_type: "lesson", content: "x" });
+  const cli = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../dist/cli/memory-cli.js");
+  let umask: number;
+  beforeEach(() => {
+    umask = process.umask(0o022);
+  });
+  afterEach(() => {
+    process.umask(umask);
+  });
+
+  // The default paths hang off os.homedir(), which a reassigned
+  // process.env.HOME does not move under jest, so these run the built CLI.
+  const addUnderHome = (home: string, override?: string) => {
+    const env: NodeJS.ProcessEnv = { ...process.env, HOME: home, SCHIST_AGENT_ID: "agent-a" };
+    delete env.SCHIST_MEMORY_DB;
+    if (override !== undefined) env.SCHIST_MEMORY_DB = override;
+    execFileSync(process.execPath, [cli, "add-memory", "--agent", "agent-a", "--type", "lesson", "x"], { env });
+  };
+
+  it("creates its directories 0700 and a new default DB 0600", async () => {
+    addUnderHome(tempDir);
+    expect(await mode(path.join(tempDir, ".schist"))).toBe(0o700);
+    expect(await mode(path.join(tempDir, ".schist", "memory"))).toBe(0o700);
+    expect(await mode(path.join(tempDir, ".schist", "memory", "agent-state.db"))).toBe(0o600);
+  });
+
+  it.each([".schist", ".openclaw"])("makes an existing DB under ~/%s owner-only", async (top) => {
+    const dir = path.join(tempDir, top, "memory");
+    await fs.mkdir(dir, { recursive: true });
+    await fs.chmod(dir, 0o755);
+    const db = path.join(dir, "agent-state.db");
+    new Database(db).close();
+    await fs.chmod(db, 0o664);
+    addUnderHome(tempDir);
+    expect(await mode(db)).toBe(0o600);
+    expect(await mode(dir)).toBe(0o755);
+  });
+
+  const seed = async (file: string, perms: number) => {
+    await fs.mkdir(path.dirname(file), { recursive: true });
+    new Database(file).close();
+    await fs.chmod(file, perms);
+  };
+
+  it.each([
+    ["through the home symlink", "alias", "alias"],
+    ["spelled by its real path", "alias", "home"],
+    ["spelled through a symlink to home", "home", "alias"],
+  ])("makes the default DB owner-only when SCHIST_MEMORY_DB names it, %s", async (_name, homeAs, envAs) => {
+    const home = path.join(tempDir, "home");
+    const db = path.join(home, ".schist", "memory", "agent-state.db");
+    await seed(db, 0o644);
+    await fs.symlink(home, path.join(tempDir, "alias"));
+    const spelled = (name: string) => path.join(tempDir, name);
+    addUnderHome(spelled(homeAs), path.join(spelled(envAs), ".schist", "memory", "agent-state.db"));
+    expect(await mode(db)).toBe(0o600);
+  });
+
+  it("keeps group access on a shared file the default path links to", async () => {
+    const shared = path.join(tempDir, "shared", "team.db");
+    await seed(shared, 0o660);
+    const link = path.join(tempDir, ".schist", "memory", "agent-state.db");
+    await fs.mkdir(path.dirname(link), { recursive: true });
+    await fs.symlink(shared, link);
+    addUnderHome(tempDir);
+    expect(await mode(shared)).toBe(0o660);
+  });
+
+  it("creates group-usable directories for a shared path under a setgid directory", async () => {
+    process.umask(0o002);
+    await fs.chmod(tempDir, 0o2775);
+    process.env.SCHIST_MEMORY_DB = path.join(tempDir, "newdir", "team.db");
+    add();
+    expect((await fs.stat(path.join(tempDir, "newdir"))).mode & 0o7777).toBe(0o2770);
+    expect(await mode(process.env.SCHIST_MEMORY_DB)).toBe(0o640);
+  });
+
+  it("keeps group access on a SCHIST_MEMORY_DB file, and removes access for others", async () => {
+    const dbPath = process.env.SCHIST_MEMORY_DB!;
+    await fs.chmod(tempDir, 0o2775);
+    new Database(dbPath).close();
+    for (const [before, after] of [[0o660, 0o660], [0o666, 0o660], [0o644, 0o640]]) {
+      await fs.chmod(dbPath, before);
+      add();
+      expect(await mode(dbPath)).toBe(after);
+    }
+    expect((await fs.stat(tempDir)).mode & 0o7777).toBe(0o2775);
+  });
+
+  it.each([0o444, 0o400])("leaves a read-only DB read-only (%s), refusing every write", async (frozen) => {
+    const dbPath = process.env.SCHIST_MEMORY_DB!;
+    add();
+    await fs.chmod(dbPath, frozen);
+    for (let call = 0; call < 3; call++) {
+      expect(add).toThrow(/readonly/);
+      expect((await mode(dbPath)) & 0o222).toBe(0);
+    }
+  });
+
+  it("tightens -wal and -shm beside the real file of a symlinked DB", async () => {
+    const real = path.join(tempDir, "real.db");
+    await fs.symlink(real, process.env.SCHIST_MEMORY_DB!);
+    const holder = new Database(real);
+    try {
+      holder.pragma("journal_mode = WAL");
+      holder.exec("CREATE TABLE t (x); INSERT INTO t VALUES (1)");
+      const files = ["", "-wal", "-shm"].map((suffix) => real + suffix);
+      for (const file of files) await fs.chmod(file, 0o644);
+      add();
+      for (const file of files) expect(await mode(file)).toBe(0o640);
+    } finally {
+      holder.close();
+    }
+  });
+});
 
 // ---------------------------------------------------------------------------
 // add_memory — owner enforcement
@@ -391,6 +512,38 @@ describe("get_agent_state through the tool layer (#678)", () => {
 
     expect(structured).toEqual({ state: null });
     expect(validate(structured)).toEqual({ ok: true, errors: null });
+  });
+});
+
+describe("an expired agent_state row", () => {
+  function expire(key: string) {
+    const db = new Database(process.env.SCHIST_MEMORY_DB!);
+    db.prepare("UPDATE agent_state SET updated_at = datetime('now', '-2 hours') WHERE key = ?").run(key);
+    db.close();
+  }
+
+  it("does not stop a new SCHIST_TEAM_OWNER from setting the key", () => {
+    process.env.SCHIST_TEAM_OWNER = "old-lead";
+    setStateAs("old-lead", "team.focus", "a", 1);
+    expire("team.focus");
+    process.env.SCHIST_TEAM_OWNER = "new-lead";
+    setStateAs("new-lead", "team.focus", "b");
+    expect(getAgentState("team.focus")).toMatchObject({ owner: "new-lead", value: "b" });
+  });
+
+  it("still blocks a new SCHIST_TEAM_OWNER while unexpired", () => {
+    process.env.SCHIST_TEAM_OWNER = "old-lead";
+    setStateAs("old-lead", "team.focus", "a", 1);
+    process.env.SCHIST_TEAM_OWNER = "new-lead";
+    expect(() => setStateAs("new-lead", "team.focus", "b")).toThrow(/owned by another agent/);
+  });
+
+  it("is reported as not deleted", () => {
+    setStateAs("sansan", "sansan.temp", "x", 1);
+    expire("sansan.temp");
+    // The file's afterEach clears it.
+    process.env.SCHIST_AGENT_ID = "sansan";
+    expect(deleteAgentState("sansan.temp", "sansan")).toEqual({ deleted: false });
   });
 });
 

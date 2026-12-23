@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-import { writeNote, appendToNote, updateNote, deleteNote, writeMutex, vaultLockWaitMs } from "../src/git-writer.js";
+import { writeNote, updateNote, deleteNote, writeMutex, vaultLockWaitMs } from "../src/git-writer.js";
 import * as fs from "fs/promises";
 import * as path from "path";
 import * as os from "os";
@@ -177,17 +177,6 @@ describe("git-writer", () => {
     await fs.rm(outside, { force: true });
   }, 30000);
 
-  test("appendToNote refuses to append through a symlink that exists only on the write branch (#323)", async () => {
-    const vault = await makeTempVault();
-    const outside = await plantWriteBranchSymlink(vault);
-
-    await expect(appendToNote(vault, "notes/x.md", "pwned")).rejects.toMatchObject({
-      error: "PATH_TRAVERSAL",
-    });
-    expect(await fs.readFile(outside, "utf-8")).toBe("SECRET"); // never read or written through
-    await fs.rm(outside, { force: true });
-  }, 30000);
-
   test("writeNote to a brand-new subdirectory still succeeds (guard runs after mkdir, #323)", async () => {
     const vault = await makeTempVault();
     const result = await writeNote(vault, "notes/newdir/fresh.md", "---\ntitle: Fresh\n---\nBody");
@@ -294,17 +283,15 @@ describe("git-writer", () => {
   // correct, the temp is staged under .schist/tmp/, and no `.tmp` scratch file
   // is left in the note dir. (Per-function routing is asserted in
   // git-writer-hardening.test.ts "#433"; this keeps the end-to-end triple.)
-  test("ATOMIC: writeNote/updateNote/appendToNote route temps through .schist/tmp", async () => {
+  test("ATOMIC: writeNote/updateNote route temps through .schist/tmp", async () => {
     const vault = await makeTempVault();
     const rel = "notes/atomic.md";
 
     await writeNote(vault, rel, "---\ntitle: Atomic\n---\nv1");
     await updateNote(vault, rel, "Atomic", undefined, () => "---\ntitle: Atomic\n---\nv2");
-    await appendToNote(vault, rel, "appended line");
 
     const content = await fs.readFile(path.join(vault, rel), "utf-8");
     expect(content).toContain("v2");
-    expect(content).toContain("appended line");
 
     // Temp staging happened under the gitignored .schist/ runtime dir…
     await expect(fs.stat(path.join(vault, ".schist", "tmp"))).resolves.toBeTruthy();
