@@ -34,12 +34,11 @@ import subprocess
 from pathlib import Path, PurePosixPath
 
 from . import git_ops, markdown_io, writable
+from .cli_constants import GRADES, STATES
 
-GRADES: tuple[str, ...] = ("taught", "good", "partial", "missed", "busy", "known")
 # `taught` is the first-teach move; it stays agent-only, so the page may not
 # claim a card was taught when nobody taught it.
 PAGE_GRADES: tuple[str, ...] = ("missed", "partial", "good", "busy", "known")
-STATES: tuple[str, ...] = ("new", "learning", "known", "retired")
 RETIRE_AFTER = 180   # days; an interval past this is retired
 KNOWN_SPOT_CHECK = 90   # days until the one spot check of a card marked known
 DEFAULT_LOCK_TIMEOUT = 30.0

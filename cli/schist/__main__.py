@@ -12,6 +12,7 @@ import os
 import sys
 
 from ._stdio import escape_unencodable_output
+from .cli_constants import GRADES, SCOPE_PREFIX_LEGACY_DEFAULT, STATES
 
 
 def _seconds(value: str) -> float:
@@ -30,8 +31,8 @@ def _lock_hold_args(argv: list) -> "tuple[str, float, float] | None":
     """(vault, timeout, max_hold) when argv is exactly a well-formed
     `[--vault V] [--db D] lock hold [--timeout T] [--max-hold M]`, else None.
 
-    The MCP server spawns `lock hold` for every write, so this skips the
-    command modules' imports (about 0.1 s). Anything else, including --help,
+    The MCP server spawns `lock hold` for every write, so this skips
+    building the full parser. Anything else, including --help,
     a bad value, an unknown option or a missing vault, returns None, and the
     full parser below then handles it, usage errors included.
     """
@@ -102,8 +103,8 @@ def main():
         from . import lock_cmd
         sys.exit(lock_cmd.hold(*fast))
 
-    from . import commands, doctor as doctor_mod, study as study_mod, sync
-
+    # The command modules are imported in the branch that runs them: `sync`
+    # runs after writes and before reads, and should not pay for the rest.
     parser = argparse.ArgumentParser(prog='schist', description='Agent-first knowledge graph CLI')
     # default None, then SCHIST_VAULT_PATH after parsing: `init` must tell a
     # typed --vault (its target) from the environment (which it ignores).
@@ -163,13 +164,13 @@ def main():
     _p = study_sub.add_parser('lint', help='Check cards against the card standard (sections, links, detail)')
     _p.add_argument('--strict', action='store_true', help='Exit 1 if any card has a warning')
     _p = study_sub.add_parser('next', help='Compute the next review for one grade, write nothing')
-    _p.add_argument('--state', required=True, choices=study_mod.STATES)
+    _p.add_argument('--state', required=True, choices=STATES)
     _p.add_argument('--interval', required=True, type=int)
-    _p.add_argument('--grade', required=True, choices=study_mod.GRADES)
+    _p.add_argument('--grade', required=True, choices=GRADES)
     _p.add_argument('--today', default=None, help='YYYY-MM-DD (default: today)')
     _p = study_sub.add_parser('grade', help='Grade one card and commit the review fields')
     _p.add_argument('card', help='Card id, e.g. notes/<file>.md (a bare file name means notes/)')
-    _p.add_argument('grade', choices=study_mod.GRADES)
+    _p.add_argument('grade', choices=GRADES)
     _p.add_argument('--body-sha', dest='body_sha', default=None,
                     help='Refuse with a conflict if the card no longer has this sha256')
     _p.add_argument('--source', default='session', choices=['session', 'page'],
@@ -243,7 +244,7 @@ def main():
     p_init.add_argument('--name', help='(hub/standalone) Vault name for vault.yaml')
     p_init.add_argument('--participant', action='append',
                         help='(hub) Participant name (repeatable)')
-    p_init.add_argument('--scope-prefix', default=sync._SCOPE_PREFIX_LEGACY_DEFAULT,
+    p_init.add_argument('--scope-prefix', default=SCOPE_PREFIX_LEGACY_DEFAULT,
                         help='(deprecated, ignored) Retained for backward-compat; flat-convention hubs do not use a per-participant scope prefix')
     p_init.add_argument('--print-mcp-config', action='store_true', dest='print_mcp_config',
                         help='Print MCP server config and exit (no vault creation)')
@@ -277,7 +278,7 @@ def main():
     p_sync_pull.add_argument(
         '--autostash', action='store_true', default=False,
         help='Set uncommitted edits to tracked files aside, pull, and put them '
-             'back (git pull --rebase --autostash). Without it a dirty tree '
+             'back (git rebase --autostash). Without it a dirty tree '
              'refuses to pull.',
     )
     p_sync_push = sync_sub.add_parser('push', help='Push local changes to hub')
@@ -404,11 +405,13 @@ def main():
     # init: all modes (hub, spoke, standalone) routed through one helper so
     # the conflict matrix lives in one place.
     if args.command == 'init':
+        from . import sync
         sync._dispatch_init(args)
         sys.exit(0)
 
     # doctor: tolerates missing vault, runs before vault-required check
     if args.command == 'cleanup-temps':
+        from . import doctor as doctor_mod
         from .stale_temps import cleanup_temps
         if not args.vault:
             parser.error('cleanup-temps requires --vault or SCHIST_VAULT_PATH')
@@ -420,6 +423,7 @@ def main():
         return
 
     if args.command == 'doctor':
+        from . import doctor as doctor_mod
         doctor_mod.doctor(args)
         sys.exit(0)
 
@@ -471,6 +475,7 @@ def main():
 
     # sync sub-dispatch
     if args.command == 'sync':
+        from . import sync
         if args.sync_action == 'pull':
             sync.sync_pull(args, vault_path, db_path)
         elif args.sync_action == 'push':
@@ -487,6 +492,7 @@ def main():
     # hooks sub-dispatch
     if args.command == 'hooks':
         if args.hooks_action == 'reinstall':
+            from . import sync
             sync.hooks_reinstall(args, vault_path, db_path)
         else:
             print('Usage: schist hooks reinstall', file=sys.stderr)
@@ -501,9 +507,11 @@ def main():
         sys.exit(lock_cmd.hold(vault_path, args.timeout, args.max_hold))
 
     if args.command == 'study':
+        from . import study as study_mod
         study_mod.command(args, vault_path)
         sys.exit(0)
 
+    from . import commands
     dispatch = {
         'add': commands.add,
         'add-concept': commands.add_concept,

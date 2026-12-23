@@ -14,20 +14,17 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from collections.abc import Callable
 from pathlib import Path
 
 import yaml
 
 from . import git_ops
 from .acl import ACLError, NAME_RE, parse_vault_data
+from .cli_constants import SCOPE_PREFIX_LEGACY_DEFAULT
 from .spoke_config import (
     SpokeConfig, SpokeConfigError, is_spoke, load_spoke_config, save_spoke_config,
 )
-
-# Historical default for the now-deprecated --scope-prefix flag. Retained
-# only so init_hub can detect a user-supplied custom value and warn. Keep
-# in sync with the argparse default in __main__.py (which imports it).
-_SCOPE_PREFIX_LEGACY_DEFAULT = "research"
 
 # The init-path seed `git push` executes the just-installed pre-receive hook
 # (cold python3 + `import schist` + ACL machinery) — the same legitimately-
@@ -220,6 +217,48 @@ def _warn_hooks_not_active(warning: str | None) -> None:
         print(f"Warning: {warning}", file=sys.stderr)
 
 
+def _remove_staging(staging: Path) -> None:
+    """Best-effort removal of a failed staging tree. If it fails, surface the
+    path so the user can remove it manually."""
+    try:
+        if staging.exists():
+            shutil.rmtree(staging)
+    except OSError as cleanup_err:
+        print(
+            f"Warning: could not clean up staging dir {staging}: {cleanup_err}\n"
+            f"  Manual fix: rm -rf {staging}",
+            file=sys.stderr,
+        )
+
+
+def _build_and_install(
+    target: Path, display_path: str, build: Callable[[Path], None],
+) -> None:
+    """Run `build` in a sibling staging directory, then rename it to `target`.
+
+    `target` ends up complete or untouched: on any failure only the staging
+    directory is removed, so a retry always starts clean.
+    """
+    # A sibling, so the final os.rename is atomic (same FS). The PID in the
+    # name avoids collisions with concurrent inits.
+    target.parent.mkdir(parents=True, exist_ok=True)
+    staging = target.parent / f".{target.name}.init-{os.getpid()}"
+    if staging.exists():
+        shutil.rmtree(staging)
+
+    try:
+        build(staging)
+    except (_InitError, OSError) as e:
+        # OSError catches filesystem failures (permission denied, disk full,
+        # etc.) raised by staging.mkdir() or any subsequent write so the user
+        # gets a clean "Error: ..." line instead of a raw traceback.
+        print(f"Error: {e}", file=sys.stderr)
+        _remove_staging(staging)
+        sys.exit(1)
+
+    _install_staging_tree(staging, target, display_path)
+
+
 def _install_staging_tree(staging: Path, target: Path, display_path: str) -> None:
     """Atomically install a completed staging tree, cleaning staging on failure."""
     try:
@@ -228,15 +267,7 @@ def _install_staging_tree(staging: Path, target: Path, display_path: str) -> Non
         os.rename(staging, target)
     except OSError as e:
         print(f"Error: failed to install vault at '{display_path}': {e}", file=sys.stderr)
-        try:
-            if staging.exists():
-                shutil.rmtree(staging)
-        except OSError as cleanup_err:
-            print(
-                f"Warning: could not clean up staging dir {staging}: {cleanup_err}\n"
-                f"  Manual fix: rm -rf {staging}",
-                file=sys.stderr,
-            )
+        _remove_staging(staging)
         sys.exit(1)
 
 
@@ -366,29 +397,10 @@ def init_spoke(args, vault_path: str, db_path: str) -> None:
         )
         sys.exit(1)
 
-    # Stage in a sibling so the final os.rename is atomic (same FS).
-    target.parent.mkdir(parents=True, exist_ok=True)
-    staging = target.parent / f".{target.name}.init-{os.getpid()}"
-    if staging.exists():
-        shutil.rmtree(staging)
-
-    try:
-        _build_spoke_in_staging(staging, hub, scope, identity)
-    except (_InitError, OSError) as e:
-        print(f"Error: {e}", file=sys.stderr)
-        try:
-            if staging.exists():
-                shutil.rmtree(staging)
-        except OSError as cleanup_err:
-            print(
-                f"Warning: could not clean up staging dir {staging}: {cleanup_err}\n"
-                f"  Manual fix: rm -rf {staging}",
-                file=sys.stderr,
-            )
-        sys.exit(1)
-
-    # Atomic rename: either target points at a complete spoke, or nothing.
-    _install_staging_tree(staging, target, vault_path)
+    _build_and_install(
+        target, vault_path,
+        lambda staging: _build_spoke_in_staging(staging, hub, scope, identity),
+    )
     _warn_hooks_not_active(_inactive_hooks_warning(target))
 
     # Rebuild SQLite index against the final path (best-effort post-rename).
@@ -769,6 +781,10 @@ def _load_spoke_config_or_exit(vault_path: str) -> SpokeConfig:
 
 def sync_pull(args, vault_path: str, db_path: str) -> None:
     """Pull updates from hub and rebuild SQLite index."""
+    # The index rebuild needs these after HEAD has moved. Import them first, so
+    # a missing or broken module stops the pull before it touches anything.
+    from . import ingest, sqlite_query  # noqa: F401
+
     if not is_spoke(vault_path):
         print("Error: not a spoke vault (missing .schist/spoke.yaml)", file=sys.stderr)
         sys.exit(1)
@@ -802,7 +818,7 @@ def sync_pull(args, vault_path: str, db_path: str) -> None:
                 ok, output = git_ops.rebase_onto_fetched(
                     vault_path, fetched_branch=fetched_branch)
     if not ok:
-        def _unreachable(*, tree_certain: bool = True) -> None:
+        def _unreachable() -> None:
             # Parity with sync_push (#567): pull had no network branch at all,
             # so an unreachable hub printed a generic "pull failed" and every
             # downstream consumer — the launchd daily-health classifier
@@ -810,25 +826,14 @@ def sync_pull(args, vault_path: str, db_path: str) -> None:
             # rebase conflict", which sent the user hunting a conflict that
             # never existed. Refused vs unreachable is the axis that matters:
             # the hub never answered, so there is nothing to resolve.
-            if tree_certain:
-                print("Hub unreachable — no changes pulled. Retry when network is "
-                      "available.", file=sys.stderr)
-            else:
-                # pull_rebase's abort ALSO timed out, so the rebase may be
-                # half-applied. Claiming "no changes pulled" here would be the
-                # same unestablished assertion this whole branch exists to
-                # remove; the next sync's cleanup_stale_git_state clears the
-                # leftover state before retrying.
-                print("Hub unreachable, and the rebase could not be aborted — the "
-                      "working tree may be mid-rebase. Re-run `schist sync pull` "
-                      "when the network is back; it clears leftover rebase state "
-                      "first.", file=sys.stderr)
+            print("Hub unreachable — no changes pulled. Retry when network is "
+                  "available.", file=sys.stderr)
             print(f"  Detail: {output}", file=sys.stderr)
 
         # ORDER MATTERS, and these tests are not interchangeable (#571/#652).
         #
-        # The timeout marker goes FIRST. pull_rebase aborts the rebase before
-        # returning, so after a timeout there is no conflict left to resolve —
+        # The timeout marker goes FIRST. A timed-out pull leaves no rebase
+        # behind, so after a timeout there is no conflict left to resolve —
         # but #567 started attaching the child's partial output to that
         # message, and if the pull had reached a conflict before it hung, that
         # text now contains "CONFLICT". Testing conflict first therefore
@@ -864,23 +869,12 @@ def sync_pull(args, vault_path: str, db_path: str) -> None:
             print(f"Error: {output}", file=sys.stderr)
             sys.exit(1)
         if branch == "timeout":
-            _unreachable(
-                tree_certain=git_ops.PULL_ABORT_FAILED_MARKER not in output)
+            _unreachable()
         elif branch == "conflict":
-            # The abort marker has to be read on THIS branch too (#613). #571
-            # added that check one branch up, where the pull itself timed out,
-            # and left this one asserting the abort succeeded unconditionally
-            # — but `pull_rebase` attempts the same bounded abort on its
-            # ordinary `returncode != 0` path, appends the same marker when it
-            # stalls, and returns git's own output. That output does not start
-            # with PULL_NO_RESPONSE_PREFIX, so it lands here, and a genuine
-            # conflict whose abort hit an NFS stall or a stale lock was told
-            # "Local state is unchanged".
-            #
-            # It stays on THIS branch rather than being routed to
-            # `_unreachable`: the hub answered, so nothing here is unreachable,
-            # and the conflict is real and has a recovery procedure the user
-            # still needs. Only the claim about the tree changes.
+            # The rebase step bounds its `rebase --abort`, and appends the
+            # abort marker to git's own output when that stalls (#613). A
+            # conflict is still a conflict then, with a recovery procedure the
+            # user needs; only the claim about the tree changes.
             _print_conflict_recovery(
                 vault_path, config, output,
                 tree_restored=git_ops.PULL_ABORT_FAILED_MARKER not in output)
@@ -933,7 +927,7 @@ def _print_conflict_recovery(
 ) -> None:
     """Render the pull-conflict error block with concrete recovery steps.
 
-    `pull_rebase` in git_ops.py auto-aborts the failed rebase, so ORDINARILY
+    `rebase_onto_fetched` in git_ops.py auto-aborts the failed rebase, so ORDINARILY
     the local working tree is already back to pre-pull state by the time we
     land here. The user's work is NOT lost — they just couldn't automatically
     absorb the hub's changes. This message tells them that explicitly and
@@ -1236,25 +1230,6 @@ def _is_non_fast_forward(output: str) -> bool:
     return bool(_NON_FAST_FORWARD_RE.search(output))
 
 
-# The branch ORDER, as a value rather than as control flow, so the shared
-# parity corpus can assert it (#617).
-#
-# The individual predicates above are each steerable on their own, and
-# `_is_network_error` provably is: the hub echoes the offending FILEPATH onto
-# its `remote:` lines, `remote` is a transport producer prefix, so a note
-# committed as `notes/broken pipe.md` makes `_is_network_error` return True on
-# a pure ACL refusal. What makes the user's answer correct anyway is that this
-# order tests the refusal branches FIRST — ordering is the only guard, which
-# is precisely why it has to be pinned rather than assumed.
-#
-# schema/transport-classification-parity.json asserted the two sides at
-# different altitudes before this existed: `mcp_class` against MCP's whole
-# `classifyPushFailure`, but `network` against this module's bare
-# `_is_network_error`. So no case could express "the predicate matches and the
-# verdict is still ACL", and the ordering the correctness depends on had no
-# test on this side at all.
-_PUSH_FAILURE_BRANCHES = ("non-fast-forward", "hub-transient", "hub-inspection", "acl", "network", "other")
-
 # The hub's own ERROR lines (pre_receive.py): it timed out diffing the push,
 # or could not read its vault.yaml or the branch it serves. It refuses the
 # push but says the fault is on the hub and a retry may land it, unlike a
@@ -1286,10 +1261,15 @@ HUB_TRANSIENT_HEADER = ("The hub could not finish checking the push and asks for
 def classify_push_failure(output: str) -> str:
     """Which branch `sync_push` takes for a failed push.
 
-    Returns one of `_PUSH_FAILURE_BRANCHES`. Mirrors the CLASS taxonomy of
-    classifyPushFailure in mcp-server/src/tools.ts (`acl` is its
-    `acl-rejected`, `network` its `transport`). The order here is
-    non-fast-forward, hub-transient, hub-inspection, acl, network. Both sides test
+    Returns non-fast-forward, hub-transient, hub-inspection, acl, network or
+    other. Mirrors the CLASS taxonomy of classifyPushFailure in
+    mcp-server/src/tools.ts (`acl` is its `acl-rejected`, `network` its
+    `transport`).
+
+    The order is the only guard against a forged network verdict: the hub
+    echoes filepaths onto its `remote:` lines, so a note committed as
+    `notes/broken pipe.md` makes `_is_network_error` match a pure ACL refusal.
+    The refusal branches are therefore tested first (#617). Both sides test
     non-fast-forward and hub-transient before acl; the MCP server tests
     hub-transient (its `transport` for the hub's ERROR lines) before
     non-fast-forward, the reverse of this order. That difference cannot
@@ -1584,36 +1564,10 @@ def init_hub(args, hub_path: str) -> None:
         print(f"Error: generated vault.yaml failed validation: {e}", file=sys.stderr)
         sys.exit(1)
 
-    # Stage in a sibling directory so the final os.rename is atomic (same FS).
-    # The staging name uses PID to avoid collisions with concurrent inits.
-    hub.parent.mkdir(parents=True, exist_ok=True)
-    staging = hub.parent / f".{hub.name}.init-{os.getpid()}"
-    if staging.exists():
-        shutil.rmtree(staging)
-
-    try:
-        _build_hub_in_staging(staging, hub, vault_data, participants, name)
-    except (_InitError, OSError) as e:
-        # OSError catches filesystem failures (permission denied, disk full,
-        # etc.) raised by staging.mkdir() or any subsequent write so the user
-        # gets a clean "Error: ..." line instead of a raw traceback.
-        print(f"Error: {e}", file=sys.stderr)
-        # Best-effort staging cleanup. If it fails, surface the path so the
-        # user can remove it manually — but the final hub_path is untouched.
-        try:
-            if staging.exists():
-                shutil.rmtree(staging)
-        except OSError as cleanup_err:
-            print(
-                f"Warning: could not clean up staging dir {staging}: {cleanup_err}\n"
-                f"  Manual fix: rm -rf {staging}",
-                file=sys.stderr,
-            )
-        sys.exit(1)
-
-    # Atomic rename: either hub_path points at a complete bare repo, or it
-    # doesn't exist at all. No half-initialized intermediate state.
-    _install_staging_tree(staging, hub, hub_path)
+    _build_and_install(
+        hub, hub_path,
+        lambda staging: _build_hub_in_staging(staging, hub, vault_data, participants, name),
+    )
 
     print(f"Hub initialized at {hub_path}")
     print(f"  participants: {', '.join(participants)}")
@@ -1826,33 +1780,10 @@ def init_standalone(args) -> None:
         )
         sys.exit(1)
 
-    # Stage in a sibling directory so the final os.rename is atomic (same FS).
-    target.parent.mkdir(parents=True, exist_ok=True)
-    staging = target.parent / f".{target.name}.init-{os.getpid()}"
-    if staging.exists():
-        shutil.rmtree(staging)
-
-    try:
-        _build_standalone_in_staging(staging, vault_data, name)
-    except (_InitError, OSError) as e:
-        # OSError catches filesystem failures (permission denied, disk full,
-        # etc.) raised by staging.mkdir() or any subsequent write so the user
-        # gets a clean "Error: ..." line instead of a raw traceback.
-        print(f"Error: {e}", file=sys.stderr)
-        try:
-            if staging.exists():
-                shutil.rmtree(staging)
-        except OSError as cleanup_err:
-            print(
-                f"Warning: could not clean up staging dir {staging}: {cleanup_err}\n"
-                f"  Manual fix: rm -rf {staging}",
-                file=sys.stderr,
-            )
-        sys.exit(1)
-
-    # Atomic rename: either target points at a complete vault, or it doesn't
-    # exist at all.
-    _install_staging_tree(staging, target, path_arg)
+    _build_and_install(
+        target, path_arg,
+        lambda staging: _build_standalone_in_staging(staging, vault_data, name),
+    )
     _warn_hooks_not_active(_inactive_hooks_warning(target))
 
     print(f"Vault initialized at {target}")
@@ -2084,7 +2015,7 @@ def _dispatch_init(args) -> None:
     # --scope-prefix is deprecated and ignored in every init mode (flat
     # convention has no per-participant scope prefix). Warn once here, before
     # dispatch, so spoke/standalone/hub all surface it consistently.
-    if getattr(args, "scope_prefix", None) not in (None, _SCOPE_PREFIX_LEGACY_DEFAULT):
+    if getattr(args, "scope_prefix", None) not in (None, SCOPE_PREFIX_LEGACY_DEFAULT):
         print(
             "Warning: --scope-prefix is deprecated and has no effect. "
             "New vaults use scope_convention: flat; authorship is recorded in "

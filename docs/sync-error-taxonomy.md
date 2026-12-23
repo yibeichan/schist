@@ -166,8 +166,8 @@ forgeable; see `order-hub-acl-echoes-*` in the parity corpus.
 
 ## Pull-side: autostash (explicit pulls only)
 
-Autostash is **opt-in**. `git_ops.pull_rebase(autostash=True)` runs
-`git pull --rebase --autostash`; only two callers ask for it:
+Autostash is **opt-in**. `git_ops.rebase_onto_fetched(autostash=True)` runs
+`git rebase --autostash` onto the fetched branch; only two callers ask for it:
 `schist sync pull --autostash` and the MCP's `sync_retry
 mode=pull-rebase-push` (`runSchistSync(..., autostash=true)`). Every implicit
 pull runs `--no-autostash` and keeps refusing on a dirty tree, so neither a
