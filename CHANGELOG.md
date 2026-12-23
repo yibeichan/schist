@@ -34,6 +34,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **SCHEMA.md describes every frontmatter block ingest recognizes.** It said the frontmatter follows python-frontmatter and opens only with `---`. Ingest also takes a JSON `{` … `}` block and a TOML `+++` block as frontmatter; without python-frontmatter's TOML handler it reads no keys from the `+++` block but still leaves it out of the stored body, where python-frontmatter alone would keep it.
 - **`docs/architecture.md` replaces `PLAN.md`.** The old file was the original build plan and described behavior that has since changed, such as notes that could not be deleted. The new page describes the current components, the write and read paths, and the hub.
 
+### Removed
+- **The unused RAG companion service (`rag/`).** Nothing in schist called it, and it served its endpoints without authentication. The plan for a retrieval tool (#74) stays open; the code is in git history.
+
 ### Security
 - **MCP tool errors no longer carry a server stack trace.** An unexpected exception was returned with its stack in `details`, which shows the client the server's absolute install paths. The error code and message are unchanged; the stack is now written to the server's stderr.
 - **The viewer loads DOMPurify 3.5.1, up from 3.4.17.** The releases in between fix further template-expression and `IN_PLACE` bypasses and an allow-list carry-over through hooks; none of those options is used by the viewer's settings, so what the viewer renders does not change. The page's script tag, its Subresource Integrity hash and its Content-Security-Policy name the new file, and the MCP server's test dependency moves with it. Rebuild a site with `schist build`, or use the viewer's Rebuild button, to load the new version.
