@@ -178,32 +178,25 @@ def _lock_is_held_elsewhere(db: Path) -> bool:
         os.close(fd)
 
 
-def test_failed_ingest_cleanup_runs_while_the_lock_is_still_held(tmp_path: Path) -> None:
-    """_run_ingest deletes the partial DB after a failed ingest. A waiter that
-    took the lock between the failure and the unlink would lose its files."""
+def test_corrupt_index_is_replaced_while_the_lock_is_still_held(tmp_path: Path) -> None:
+    """_run_ingest moves a corrupt index aside and ingests again. A waiter that
+    took the lock between the two would lose the files it had started."""
     from unittest.mock import patch
 
-    from schist.sqlite_query import _run_ingest
+    from schist.sqlite_query import _run_ingest, _set_aside_corrupt_index
 
     vault, db = _make_vault(tmp_path)
-    held_at_unlink: list[bool] = []
-    real_unlink = os.unlink
+    db.write_bytes(b"this is not a sqlite database " * 50)
+    held: list[bool] = []
 
-    def spy(path, *a, **kw):
-        if str(path) == str(db):
-            held_at_unlink.append(_lock_is_held_elsewhere(db))
-        return real_unlink(path, *a, **kw)
+    def spy(path):
+        held.append(_lock_is_held_elsewhere(db))
+        return _set_aside_corrupt_index(path)
 
-    def failing_ingest(*args, **kwargs):
-        db.write_bytes(b"partial")
-        raise RuntimeError("boom")
-
-    with patch("schist.ingest.ingest", failing_ingest), \
-         patch("schist.sqlite_query.os.unlink", spy), \
-         pytest.raises(RuntimeError):
+    with patch("schist.sqlite_query._set_aside_corrupt_index", spy):
         _run_ingest(str(vault), str(db))
-    assert held_at_unlink == [True]
-    assert not db.exists()
+    assert held == [True]
+    _assert_complete(db, 12)
 
 
 def test_reindex_lock_is_reentrant_in_process(tmp_path: Path) -> None:
@@ -296,11 +289,9 @@ def test_rebuild_index_holds_the_lock_for_the_whole_rebuild(tmp_path: Path) -> N
         seen.append(_lock_is_held_elsewhere(db))
         return real_ingest(v, d, serialize=serialize)
 
-    with patch("schist.ingest.ingest", spy_ingest), \
-         patch("schist.sync._preserve_side_tables",
-               side_effect=lambda *a: seen.append(_lock_is_held_elsewhere(db))):
+    with patch("schist.ingest.ingest", spy_ingest):
         _rebuild_index(str(vault), str(db))
-    assert seen == [True, True]
+    assert seen == [True]
     _assert_complete(db, 12)
 
 

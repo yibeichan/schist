@@ -817,7 +817,7 @@ def test_ingest_savepoint_isolates_insert_phase_failure(
     db = vault / ".schist" / "schist.db"
     db.parent.mkdir(parents=True, exist_ok=True)
 
-    # Must not raise — the caller (_run_ingest) would delete the DB.
+    # Must not raise — the caller (_run_ingest) would keep the old index.
     ingest(str(vault), str(db))
 
     assert db.exists()
@@ -2106,52 +2106,6 @@ def test_wheel_install_ships_schema_and_console_script(tmp_path: Path) -> None:
     assert set(json.loads((site / "graph.json").read_text(encoding="utf-8"))) == {"nodes", "links"}
 
 
-def test_run_ingest_deletes_partial_db_on_failure(tmp_path: Path) -> None:
-    """Unit: `_run_ingest` removes the partial DB if ingest raises.
-
-    Without this cleanup, a failure during ingest would leave a docs
-    table on disk. The next `get_db()` call would see the table exists,
-    set needs_ingest=False, and silently return that stale DB to the
-    caller. This test verifies that ANY exception from `ingest()`
-    triggers DB removal — exact failure timing within `_ingest_into`
-    isn't load-bearing, just that the cleanup is unconditional.
-    """
-    from schist.sqlite_query import _run_ingest
-
-    vault = tmp_path / "vault"
-    _write_vault(vault)
-    db = vault / ".schist" / "schist.db"
-    db.parent.mkdir(parents=True, exist_ok=True)
-
-    # Force ingest to raise after `executescript` has already committed
-    # the schema. Wrap `_ingest_into` so the original body runs (schema
-    # written, docs/concepts/edges INSERTed) and we raise just before the
-    # function returns — the exception propagates out of `ingest()` into
-    # `_run_ingest`, which must then delete the partial DB.
-    import schist.ingest as ingest_mod
-
-    original = ingest_mod._ingest_into
-
-    class _Boom(Exception):
-        pass
-
-    def _explode(*args, **kwargs):
-        original(*args, **kwargs)
-        raise _Boom("synthetic ingest failure")
-
-    ingest_mod._ingest_into = _explode
-    try:
-        with pytest.raises(_Boom):
-            _run_ingest(str(vault), str(db))
-    finally:
-        ingest_mod._ingest_into = original
-
-    assert not db.exists(), (
-        f"_run_ingest must delete the partial DB on failure but {db} still exists; "
-        "next get_db() would trust an empty schema-only DB and serve no rows."
-    )
-
-
 # ---- #69: confidence field round-trip via frontmatter --------------------
 
 
@@ -2425,13 +2379,11 @@ def test_ingest_reraises_environmental_db_error(
         ingest(str(vault), str(db))
 
 
-def test_run_ingest_unlinks_db_on_environmental_error(
+def test_failed_first_ingest_is_rebuilt_by_the_next_reader(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """#353 review blocker: the _run_ingest wrapper must delete the partial DB
-    on an environmental failure rather than leave a truncated index stamped
-    complete for readers to trust.
-    """
+    """#353 review blocker: an environmental failure on a first build must not
+    leave a truncated index that readers trust."""
     import schist.ingest as ingest_mod
     from schist.sqlite_query import _run_ingest
 
@@ -2463,8 +2415,15 @@ def test_run_ingest_unlinks_db_on_environmental_error(
     with pytest.raises(sqlite3.OperationalError):
         _run_ingest(str(vault), str(db))
 
-    # No truncated index left behind claiming to be complete.
-    assert not db.exists()
+    from schist.sqlite_query import _index_needs_ingest, get_db
+
+    assert _index_needs_ingest(str(db))
+    monkeypatch.undo()
+    conn = get_db(str(vault), str(db))
+    try:
+        assert conn.execute("SELECT count(*) FROM docs").fetchone()[0] == 2
+    finally:
+        conn.close()
 
 
 def test_ingest_huge_year_coerces_to_null(tmp_path: Path) -> None:

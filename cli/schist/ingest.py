@@ -1164,13 +1164,12 @@ def _take_flock(db_path: str, timeout: 'float | None') -> 'int | None':
 def reindex_lock(db_path: str, timeout: 'float | None' = None):
     """Hold an exclusive advisory lock on `<db>.lock` for a whole rebuild.
 
-    The schema script is not one transaction (executescript commits after
-    each statement), so two rebuilds of one file interleave their DROP and
-    CREATE statements and fail with "index ... already exists" or "no such
-    table". A second rebuilder blocks here until the first finishes; the
-    kernel drops the lock when the holder dies, so a killed ingest cannot
-    leave it held. The lock file is separate from the database because the
-    rebuild may delete and recreate the database file.
+    A rebuild holds SQLite's write lock from start to finish, longer than the
+    busy timeout, so a second one would fail as "locked". It blocks here
+    instead until the first finishes; the kernel drops the lock when the
+    holder dies, so a killed ingest cannot leave it held. The lock file is
+    separate from the database because a corrupt database file is moved
+    aside and replaced.
 
     Re-entrant within a process (a per-path depth count behind an RLock, so
     threads exclude each other too): flock on a second descriptor of one
@@ -1262,13 +1261,11 @@ def _record_ingested_head(db_path: str, head: str) -> None:
 def _ingest_into(conn: sqlite3.Connection, vault: Path, schema_path: Path) -> int:
     """Run the actual ingest against an open connection.
 
-    Split out from `ingest()` so the connection close is guaranteed via
-    try/finally even when the loop raises. The split also lets the
-    schema executescript stay outside the transaction (it commits
-    implicitly), while the data INSERTs are wrapped in a transaction
-    that rolls back on failure — `_run_ingest` then deletes the
-    schema-only DB so the next get_db() rebuilds from scratch instead
-    of trusting an empty index.
+    The schema DDL, every row and the version stamp are ONE transaction, so
+    a reader sees the previous index until the commit and the new one after
+    it, never the emptied tables in between: those answer every query with
+    zero rows and no error, which reads as "nothing matches". A failure or a
+    SIGKILL rolls back to the previous index the same way.
     """
     # WAL lets the MCP server keep reading while ingest rebuilds the tables;
     # rollback-journal mode holds an EXCLUSIVE lock through the DDL phase and
@@ -1277,30 +1274,24 @@ def _ingest_into(conn: sqlite3.Connection, vault: Path, schema_path: Path) -> in
     # using a WAL DB to be on the same host, and HPC spokes (e.g. orcd) may
     # serve the vault over NFS/Lustre to login and compute nodes at once.
     # SCHIST_NO_WAL=1 keeps the pre-#254 rollback-journal behavior there.
-    # Must run BEFORE executescript so the DROP/CREATE phase never touches
-    # WAL mode on such deployments; journal_mode requires autocommit, which
-    # holds here (fresh connection, no open transaction). See #254.
+    # journal_mode requires autocommit, which holds here (fresh connection,
+    # no open transaction). See #254.
     mode = 'DELETE' if env_flag('SCHIST_NO_WAL') else 'WAL'
     conn.execute(f'PRAGMA journal_mode={mode}')
-
-    # Completion marker AND schema version in one value (#244, #130 D3):
-    # clear it before the schema DDL commits, stamp INDEX_SCHEMA_VERSION back
-    # atomically with the data commit at the end — "complete at schema
-    # version N". A SIGKILL between the two (OOM killer, CI timeout, kill -9)
-    # leaves user_version=0 with empty committed tables, which get_db()
-    # detects and heals by re-ingesting — the on-failure unlink in
-    # _run_ingest only covers Python exceptions.
-    conn.execute('PRAGMA user_version = 0')
+    # Keep changed pages in memory (about the size of the index) until the
+    # commit. A rollback-journal writer that spills its page cache takes the
+    # EXCLUSIVE lock at that moment and blocks readers for the rest of the
+    # ingest; a WAL writer writes and rereads the same pages, which is slow
+    # when the vault is on a network filesystem.
+    conn.execute('PRAGMA cache_spill = OFF')
 
     # schema.sql has non-ASCII text; the locale codec fails under LC_ALL=C (#962).
-    conn.executescript(schema_path.read_text(encoding='utf-8'))
-
-    # All data INSERTs run in ONE explicit transaction (see the docstring
-    # above: rollback-on-failure + _run_ingest's partial-DB unlink). The
-    # explicit BEGIN matters now that each file opens a SAVEPOINT: a
-    # savepoint issued in autocommit mode starts its own transaction, so
-    # its RELEASE would COMMIT after every file instead of nesting.
-    conn.execute('BEGIN')
+    # executescript commits any open transaction before it runs, so BEGIN has
+    # to be part of the script. IMMEDIATE takes the write lock up front: a
+    # second writer then fails here as "locked", before any work is done.
+    # The explicit transaction also matters to the per-file SAVEPOINTs below:
+    # in autocommit mode each RELEASE would COMMIT instead of nesting.
+    conn.executescript('BEGIN IMMEDIATE;\n' + schema_path.read_text(encoding='utf-8'))
 
     doc_count = 0
     edge_count = 0
@@ -1367,9 +1358,8 @@ def _ingest_into(conn: sqlite3.Connection, vault: Path, schema_path: Path) -> in
         # read, YAML parse, type-guarding, sqlite binding, paper/concept/
         # edge processing — rolls back just this file's writes and the loop
         # moves on. Previously only the read+parse phase was guarded, so an
-        # INSERT-phase exception rolled back the single transaction and
-        # _run_ingest deleted the partial DB: one bad note = a vault-wide
-        # read outage (#296 family).
+        # INSERT-phase exception rolled back the whole rebuild: one bad note
+        # = a vault-wide outage (#296 family).
         conn.execute('SAVEPOINT file_sp')
         try:
             raw_text = md_file.read_text(encoding='utf-8')
@@ -1619,10 +1609,10 @@ def _ingest_into(conn: sqlite3.Connection, vault: Path, schema_path: Path) -> in
             # must fail LOUD instead: WARN-skipping them would stamp a
             # mostly-empty index as complete (user_version set), and
             # readers would serve that truncation as authoritative long
-            # after the disk recovers. Re-raising keeps the pre-existing
-            # fail-and-unlink path in _run_ingest. This also keeps
-            # SQLITE_FULL/IOERR-class errors — whose automatic rollback can
-            # destroy the savepoint — away from the ROLLBACK below.
+            # after the disk recovers. Re-raising rolls back to the previous
+            # index. This also keeps SQLITE_FULL/IOERR-class errors — whose
+            # automatic rollback can destroy the savepoint — away from the
+            # ROLLBACK below.
             if isinstance(e, sqlite3.DatabaseError) and not isinstance(
                 e, (sqlite3.IntegrityError, sqlite3.ProgrammingError)
             ):
@@ -1633,7 +1623,7 @@ def _ingest_into(conn: sqlite3.Connection, vault: Path, schema_path: Path) -> in
             except sqlite3.Error:
                 # The failure already destroyed the savepoint (automatic
                 # rollback). The transaction is gone; propagate the ORIGINAL
-                # error — not the cleanup's — so _run_ingest unlinks the DB.
+                # error — not the cleanup's.
                 raise e
             if isinstance(e, UnicodeDecodeError):
                 print(f'  WARN: skipping {rel} — invalid UTF-8: {e}', file=sys.stderr)
@@ -1699,14 +1689,14 @@ def main() -> None:
     # and this is the shape every other error path in the CLI uses. The MCP
     # server spawns this console script (tools.ts) and surfaces its stderr, so
     # a traceback here reached an agent as an internal crash (#603).
-    # A broken install or an unreadable schema config is operator-actionable,
-    # and this is the shape every other error path in the CLI uses. The MCP
-    # server spawns this console script (tools.ts) and surfaces its stderr, so
-    # a traceback here reached an agent as an internal crash (#603).
     try:
         ingest(args.vault, args.db)
     except SchemaConfigError as e:
         print(f'Error: {e}', file=sys.stderr)
+        sys.exit(1)
+    except sqlite3.DatabaseError as e:
+        # The MCP reader looks for "database is locked" in this line.
+        print(f'Error: index rebuild failed, previous index kept: {e}', file=sys.stderr)
         sys.exit(1)
 
 

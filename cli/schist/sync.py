@@ -14,20 +14,17 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from collections.abc import Callable
 from pathlib import Path
 
 import yaml
 
 from . import git_ops
 from .acl import ACLError, NAME_RE, parse_vault_data
+from .cli_constants import SCOPE_PREFIX_LEGACY_DEFAULT
 from .spoke_config import (
     SpokeConfig, SpokeConfigError, is_spoke, load_spoke_config, save_spoke_config,
 )
-
-# Historical default for the now-deprecated --scope-prefix flag. Retained
-# only so init_hub can detect a user-supplied custom value and warn. Keep
-# in sync with the argparse default in __main__.py (which imports it).
-_SCOPE_PREFIX_LEGACY_DEFAULT = "research"
 
 # The init-path seed `git push` executes the just-installed pre-receive hook
 # (cold python3 + `import schist` + ACL machinery) — the same legitimately-
@@ -220,6 +217,48 @@ def _warn_hooks_not_active(warning: str | None) -> None:
         print(f"Warning: {warning}", file=sys.stderr)
 
 
+def _remove_staging(staging: Path) -> None:
+    """Best-effort removal of a failed staging tree. If it fails, surface the
+    path so the user can remove it manually."""
+    try:
+        if staging.exists():
+            shutil.rmtree(staging)
+    except OSError as cleanup_err:
+        print(
+            f"Warning: could not clean up staging dir {staging}: {cleanup_err}\n"
+            f"  Manual fix: rm -rf {staging}",
+            file=sys.stderr,
+        )
+
+
+def _build_and_install(
+    target: Path, display_path: str, build: Callable[[Path], None],
+) -> None:
+    """Run `build` in a sibling staging directory, then rename it to `target`.
+
+    `target` ends up complete or untouched: on any failure only the staging
+    directory is removed, so a retry always starts clean.
+    """
+    # A sibling, so the final os.rename is atomic (same FS). The PID in the
+    # name avoids collisions with concurrent inits.
+    target.parent.mkdir(parents=True, exist_ok=True)
+    staging = target.parent / f".{target.name}.init-{os.getpid()}"
+    if staging.exists():
+        shutil.rmtree(staging)
+
+    try:
+        build(staging)
+    except (_InitError, OSError) as e:
+        # OSError catches filesystem failures (permission denied, disk full,
+        # etc.) raised by staging.mkdir() or any subsequent write so the user
+        # gets a clean "Error: ..." line instead of a raw traceback.
+        print(f"Error: {e}", file=sys.stderr)
+        _remove_staging(staging)
+        sys.exit(1)
+
+    _install_staging_tree(staging, target, display_path)
+
+
 def _install_staging_tree(staging: Path, target: Path, display_path: str) -> None:
     """Atomically install a completed staging tree, cleaning staging on failure."""
     try:
@@ -228,15 +267,7 @@ def _install_staging_tree(staging: Path, target: Path, display_path: str) -> Non
         os.rename(staging, target)
     except OSError as e:
         print(f"Error: failed to install vault at '{display_path}': {e}", file=sys.stderr)
-        try:
-            if staging.exists():
-                shutil.rmtree(staging)
-        except OSError as cleanup_err:
-            print(
-                f"Warning: could not clean up staging dir {staging}: {cleanup_err}\n"
-                f"  Manual fix: rm -rf {staging}",
-                file=sys.stderr,
-            )
+        _remove_staging(staging)
         sys.exit(1)
 
 
@@ -366,29 +397,10 @@ def init_spoke(args, vault_path: str, db_path: str) -> None:
         )
         sys.exit(1)
 
-    # Stage in a sibling so the final os.rename is atomic (same FS).
-    target.parent.mkdir(parents=True, exist_ok=True)
-    staging = target.parent / f".{target.name}.init-{os.getpid()}"
-    if staging.exists():
-        shutil.rmtree(staging)
-
-    try:
-        _build_spoke_in_staging(staging, hub, scope, identity)
-    except (_InitError, OSError) as e:
-        print(f"Error: {e}", file=sys.stderr)
-        try:
-            if staging.exists():
-                shutil.rmtree(staging)
-        except OSError as cleanup_err:
-            print(
-                f"Warning: could not clean up staging dir {staging}: {cleanup_err}\n"
-                f"  Manual fix: rm -rf {staging}",
-                file=sys.stderr,
-            )
-        sys.exit(1)
-
-    # Atomic rename: either target points at a complete spoke, or nothing.
-    _install_staging_tree(staging, target, vault_path)
+    _build_and_install(
+        target, vault_path,
+        lambda staging: _build_spoke_in_staging(staging, hub, scope, identity),
+    )
     _warn_hooks_not_active(_inactive_hooks_warning(target))
 
     # Rebuild SQLite index against the final path (best-effort post-rename).
@@ -769,6 +781,10 @@ def _load_spoke_config_or_exit(vault_path: str) -> SpokeConfig:
 
 def sync_pull(args, vault_path: str, db_path: str) -> None:
     """Pull updates from hub and rebuild SQLite index."""
+    # The index rebuild needs these after HEAD has moved. Import them first, so
+    # a missing or broken module stops the pull before it touches anything.
+    from . import ingest, sqlite_query  # noqa: F401
+
     if not is_spoke(vault_path):
         print("Error: not a spoke vault (missing .schist/spoke.yaml)", file=sys.stderr)
         sys.exit(1)
@@ -802,7 +818,7 @@ def sync_pull(args, vault_path: str, db_path: str) -> None:
                 ok, output = git_ops.rebase_onto_fetched(
                     vault_path, fetched_branch=fetched_branch)
     if not ok:
-        def _unreachable(*, tree_certain: bool = True) -> None:
+        def _unreachable() -> None:
             # Parity with sync_push (#567): pull had no network branch at all,
             # so an unreachable hub printed a generic "pull failed" and every
             # downstream consumer — the launchd daily-health classifier
@@ -810,25 +826,14 @@ def sync_pull(args, vault_path: str, db_path: str) -> None:
             # rebase conflict", which sent the user hunting a conflict that
             # never existed. Refused vs unreachable is the axis that matters:
             # the hub never answered, so there is nothing to resolve.
-            if tree_certain:
-                print("Hub unreachable — no changes pulled. Retry when network is "
-                      "available.", file=sys.stderr)
-            else:
-                # pull_rebase's abort ALSO timed out, so the rebase may be
-                # half-applied. Claiming "no changes pulled" here would be the
-                # same unestablished assertion this whole branch exists to
-                # remove; the next sync's cleanup_stale_git_state clears the
-                # leftover state before retrying.
-                print("Hub unreachable, and the rebase could not be aborted — the "
-                      "working tree may be mid-rebase. Re-run `schist sync pull` "
-                      "when the network is back; it clears leftover rebase state "
-                      "first.", file=sys.stderr)
+            print("Hub unreachable — no changes pulled. Retry when network is "
+                  "available.", file=sys.stderr)
             print(f"  Detail: {output}", file=sys.stderr)
 
         # ORDER MATTERS, and these tests are not interchangeable (#571/#652).
         #
-        # The timeout marker goes FIRST. pull_rebase aborts the rebase before
-        # returning, so after a timeout there is no conflict left to resolve —
+        # The timeout marker goes FIRST. A timed-out pull leaves no rebase
+        # behind, so after a timeout there is no conflict left to resolve —
         # but #567 started attaching the child's partial output to that
         # message, and if the pull had reached a conflict before it hung, that
         # text now contains "CONFLICT". Testing conflict first therefore
@@ -864,23 +869,12 @@ def sync_pull(args, vault_path: str, db_path: str) -> None:
             print(f"Error: {output}", file=sys.stderr)
             sys.exit(1)
         if branch == "timeout":
-            _unreachable(
-                tree_certain=git_ops.PULL_ABORT_FAILED_MARKER not in output)
+            _unreachable()
         elif branch == "conflict":
-            # The abort marker has to be read on THIS branch too (#613). #571
-            # added that check one branch up, where the pull itself timed out,
-            # and left this one asserting the abort succeeded unconditionally
-            # — but `pull_rebase` attempts the same bounded abort on its
-            # ordinary `returncode != 0` path, appends the same marker when it
-            # stalls, and returns git's own output. That output does not start
-            # with PULL_NO_RESPONSE_PREFIX, so it lands here, and a genuine
-            # conflict whose abort hit an NFS stall or a stale lock was told
-            # "Local state is unchanged".
-            #
-            # It stays on THIS branch rather than being routed to
-            # `_unreachable`: the hub answered, so nothing here is unreachable,
-            # and the conflict is real and has a recovery procedure the user
-            # still needs. Only the claim about the tree changes.
+            # The rebase step bounds its `rebase --abort`, and appends the
+            # abort marker to git's own output when that stalls (#613). A
+            # conflict is still a conflict then, with a recovery procedure the
+            # user needs; only the claim about the tree changes.
             _print_conflict_recovery(
                 vault_path, config, output,
                 tree_restored=git_ops.PULL_ABORT_FAILED_MARKER not in output)
@@ -933,7 +927,7 @@ def _print_conflict_recovery(
 ) -> None:
     """Render the pull-conflict error block with concrete recovery steps.
 
-    `pull_rebase` in git_ops.py auto-aborts the failed rebase, so ORDINARILY
+    `rebase_onto_fetched` in git_ops.py auto-aborts the failed rebase, so ORDINARILY
     the local working tree is already back to pre-pull state by the time we
     land here. The user's work is NOT lost — they just couldn't automatically
     absorb the hub's changes. This message tells them that explicitly and
@@ -1236,25 +1230,6 @@ def _is_non_fast_forward(output: str) -> bool:
     return bool(_NON_FAST_FORWARD_RE.search(output))
 
 
-# The branch ORDER, as a value rather than as control flow, so the shared
-# parity corpus can assert it (#617).
-#
-# The individual predicates above are each steerable on their own, and
-# `_is_network_error` provably is: the hub echoes the offending FILEPATH onto
-# its `remote:` lines, `remote` is a transport producer prefix, so a note
-# committed as `notes/broken pipe.md` makes `_is_network_error` return True on
-# a pure ACL refusal. What makes the user's answer correct anyway is that this
-# order tests the refusal branches FIRST — ordering is the only guard, which
-# is precisely why it has to be pinned rather than assumed.
-#
-# schema/transport-classification-parity.json asserted the two sides at
-# different altitudes before this existed: `mcp_class` against MCP's whole
-# `classifyPushFailure`, but `network` against this module's bare
-# `_is_network_error`. So no case could express "the predicate matches and the
-# verdict is still ACL", and the ordering the correctness depends on had no
-# test on this side at all.
-_PUSH_FAILURE_BRANCHES = ("non-fast-forward", "hub-transient", "hub-inspection", "acl", "network", "other")
-
 # The hub's own ERROR lines (pre_receive.py): it timed out diffing the push,
 # or could not read its vault.yaml or the branch it serves. It refuses the
 # push but says the fault is on the hub and a retry may land it, unlike a
@@ -1286,10 +1261,15 @@ HUB_TRANSIENT_HEADER = ("The hub could not finish checking the push and asks for
 def classify_push_failure(output: str) -> str:
     """Which branch `sync_push` takes for a failed push.
 
-    Returns one of `_PUSH_FAILURE_BRANCHES`. Mirrors the CLASS taxonomy of
-    classifyPushFailure in mcp-server/src/tools.ts (`acl` is its
-    `acl-rejected`, `network` its `transport`). The order here is
-    non-fast-forward, hub-transient, hub-inspection, acl, network. Both sides test
+    Returns non-fast-forward, hub-transient, hub-inspection, acl, network or
+    other. Mirrors the CLASS taxonomy of classifyPushFailure in
+    mcp-server/src/tools.ts (`acl` is its `acl-rejected`, `network` its
+    `transport`).
+
+    The order is the only guard against a forged network verdict: the hub
+    echoes filepaths onto its `remote:` lines, so a note committed as
+    `notes/broken pipe.md` makes `_is_network_error` match a pure ACL refusal.
+    The refusal branches are therefore tested first (#617). Both sides test
     non-fast-forward and hub-transient before acl; the MCP server tests
     hub-transient (its `transport` for the hub's ERROR lines) before
     non-fast-forward, the reverse of this order. That difference cannot
@@ -1584,36 +1564,10 @@ def init_hub(args, hub_path: str) -> None:
         print(f"Error: generated vault.yaml failed validation: {e}", file=sys.stderr)
         sys.exit(1)
 
-    # Stage in a sibling directory so the final os.rename is atomic (same FS).
-    # The staging name uses PID to avoid collisions with concurrent inits.
-    hub.parent.mkdir(parents=True, exist_ok=True)
-    staging = hub.parent / f".{hub.name}.init-{os.getpid()}"
-    if staging.exists():
-        shutil.rmtree(staging)
-
-    try:
-        _build_hub_in_staging(staging, hub, vault_data, participants, name)
-    except (_InitError, OSError) as e:
-        # OSError catches filesystem failures (permission denied, disk full,
-        # etc.) raised by staging.mkdir() or any subsequent write so the user
-        # gets a clean "Error: ..." line instead of a raw traceback.
-        print(f"Error: {e}", file=sys.stderr)
-        # Best-effort staging cleanup. If it fails, surface the path so the
-        # user can remove it manually — but the final hub_path is untouched.
-        try:
-            if staging.exists():
-                shutil.rmtree(staging)
-        except OSError as cleanup_err:
-            print(
-                f"Warning: could not clean up staging dir {staging}: {cleanup_err}\n"
-                f"  Manual fix: rm -rf {staging}",
-                file=sys.stderr,
-            )
-        sys.exit(1)
-
-    # Atomic rename: either hub_path points at a complete bare repo, or it
-    # doesn't exist at all. No half-initialized intermediate state.
-    _install_staging_tree(staging, hub, hub_path)
+    _build_and_install(
+        hub, hub_path,
+        lambda staging: _build_hub_in_staging(staging, hub, vault_data, participants, name),
+    )
 
     print(f"Hub initialized at {hub_path}")
     print(f"  participants: {', '.join(participants)}")
@@ -1826,33 +1780,10 @@ def init_standalone(args) -> None:
         )
         sys.exit(1)
 
-    # Stage in a sibling directory so the final os.rename is atomic (same FS).
-    target.parent.mkdir(parents=True, exist_ok=True)
-    staging = target.parent / f".{target.name}.init-{os.getpid()}"
-    if staging.exists():
-        shutil.rmtree(staging)
-
-    try:
-        _build_standalone_in_staging(staging, vault_data, name)
-    except (_InitError, OSError) as e:
-        # OSError catches filesystem failures (permission denied, disk full,
-        # etc.) raised by staging.mkdir() or any subsequent write so the user
-        # gets a clean "Error: ..." line instead of a raw traceback.
-        print(f"Error: {e}", file=sys.stderr)
-        try:
-            if staging.exists():
-                shutil.rmtree(staging)
-        except OSError as cleanup_err:
-            print(
-                f"Warning: could not clean up staging dir {staging}: {cleanup_err}\n"
-                f"  Manual fix: rm -rf {staging}",
-                file=sys.stderr,
-            )
-        sys.exit(1)
-
-    # Atomic rename: either target points at a complete vault, or it doesn't
-    # exist at all.
-    _install_staging_tree(staging, target, path_arg)
+    _build_and_install(
+        target, path_arg,
+        lambda staging: _build_standalone_in_staging(staging, vault_data, name),
+    )
     _warn_hooks_not_active(_inactive_hooks_warning(target))
 
     print(f"Vault initialized at {target}")
@@ -2084,7 +2015,7 @@ def _dispatch_init(args) -> None:
     # --scope-prefix is deprecated and ignored in every init mode (flat
     # convention has no per-participant scope prefix). Warn once here, before
     # dispatch, so spoke/standalone/hub all surface it consistently.
-    if getattr(args, "scope_prefix", None) not in (None, _SCOPE_PREFIX_LEGACY_DEFAULT):
+    if getattr(args, "scope_prefix", None) not in (None, SCOPE_PREFIX_LEGACY_DEFAULT):
         print(
             "Warning: --scope-prefix is deprecated and has no effect. "
             "New vaults use scope_convention: flat; authorship is recorded in "
@@ -2130,167 +2061,19 @@ def _dispatch_init(args) -> None:
     init_standalone(args)
 
 
-def _wal_siblings(db: Path) -> tuple[Path, Path]:
-    """The -wal/-shm files SQLite pairs with `db` (WAL mode, see #254)."""
-    return Path(f"{db}-wal"), Path(f"{db}-shm")
-
-
-def _unlink_db_with_wal(db: Path) -> None:
-    """Remove a SQLite DB together with any -wal/-shm siblings."""
-    for p in (db, *_wal_siblings(db)):
-        p.unlink(missing_ok=True)
-
-
-def _move_db_with_wal(src: Path, dst: Path) -> None:
-    """Rename a SQLite DB together with any -wal/-shm siblings, atomically.
-
-    SQLite derives the WAL file name from the DB file name, so moving only
-    the main file divorces it from its WAL. If a close-checkpoint was ever
-    blocked (an MCP reader open at ingest-close time), the -wal holds the
-    live data and the moved main file alone reads as EMPTY — and a stray
-    -wal left at any path is silently replayed into whatever main DB later
-    appears there. So the three names must move as a unit.
-
-    rename() is per-file atomic but the group is not: if one rename fails
-    partway (e.g. a transient NFS error on the HPC spokes this targets), a
-    naive sequence would leave a half-moved set — the exact stray-wal state
-    that causes silent corruption. So on any failure we roll every completed
-    move back to `src` and re-raise, leaving the source set intact. The main
-    file moves LAST and reverts FIRST, so a `-wal` never sits at a path whose
-    main DB is absent except transiently within this function.
-    """
-    done: list[tuple[Path, Path]] = []
-    try:
-        for s, d in zip(_wal_siblings(src), _wal_siblings(dst)):
-            if s.exists():
-                s.rename(d)
-                done.append((s, d))
-        src.rename(dst)
-    except OSError:
-        for s, d in reversed(done):
-            try:
-                d.rename(s)
-            except OSError:
-                pass
-        raise
-
-
-def _discard_staging(staging: Path) -> None:
-    """Remove a staging build and every sidecar ingest left beside it: the
-    -wal/-shm files, the ingested-head stamp and the reindex lock file."""
-    from .ingest import ingested_head_path, reindex_lock_path
-    _unlink_db_with_wal(staging)
-    for p in (ingested_head_path(str(staging)), reindex_lock_path(str(staging))):
-        p.unlink(missing_ok=True)
-
-
-def _adopt_staging_stamp(staging: Path, db: Path) -> None:
-    """Make the live index's ingested-head stamp describe the staging build.
-
-    ingest records the stamp beside the file it wrote, so it sits at
-    `<staging>.ingested-head`. No staging stamp means ingest had no HEAD to
-    record (no git, or an empty repo); the live stamp is then removed rather
-    than left describing the previous index, because a stale stamp reads as a
-    real commit and "no stamp" is the honest value. Best effort, like the
-    stamp itself.
-    """
-    from .ingest import ingested_head_path
-    src = ingested_head_path(str(staging))
-    dst = ingested_head_path(str(db))
-    try:
-        if src.exists():
-            os.replace(src, dst)
-        else:
-            dst.unlink(missing_ok=True)
-    except OSError:
-        pass
-
-
-def _live_index_is_corrupt(db: Path) -> bool:
-    """True only if `db` itself is corrupt or not a database.
-
-    Probes the live file on its own (read-only `PRAGMA quick_check`) instead
-    of trusting the exception that sent us here, which may have come from the
-    staging side. sqlite3 raises a plain DatabaseError for SQLITE_CORRUPT and
-    SQLITE_NOTADB and an OperationalError (a subclass) for I/O errors, a full
-    disk, a missing column, locks and open failures, so the class of the
-    probe's exception decides; no message matching.
-    """
-    import sqlite3
-    try:
-        conn = sqlite3.connect(
-            Path(db).resolve().as_uri() + "?mode=ro", uri=True, timeout=5
-        )
-        try:
-            rows = conn.execute("PRAGMA quick_check").fetchall()
-        finally:
-            conn.close()
-    except sqlite3.OperationalError:
-        return False
-    except sqlite3.DatabaseError:
-        return True
-    return rows != [("ok",)]
-
-
 def _rebuild_index(vault_path: str, db_path: str) -> None:
-    """Rebuild the index with `reindex_lock` held across the backup move, the
-    ingest and the restore, so no other rebuilder sees the index missing or
-    half moved (#928)."""
-    from .ingest import reindex_lock
-    with reindex_lock(db_path):
-        _rebuild_index_locked(vault_path, db_path)
+    """Re-ingest from markdown. Never fatal to the sync that asked for it.
 
-
-def _rebuild_index_locked(vault_path: str, db_path: str) -> None:
-    """Re-ingest from markdown into a staging DB, then swap it into place.
-
-    Build-then-swap, not swap-then-build. The ingest writes to
-    `schist.db.new` while the previous index stays queryable at `db_path`;
-    only the final swap takes the live name offline, and that is two group
-    renames with no I/O between them.
-
-    This is what keeps readers honest. `reindex_lock` serializes rebuilders,
-    but ordinary readers do not take it — the MCP server opens the DB
-    read-only on every call — so while an in-place ingest ran they opened
-    either a missing file or a schema-only DB. A missing file raises, but a
-    schema-only DB answers every query with zero rows and no error, which is
-    indistinguishable from "nothing matches": a vault-wide search quietly
-    returned nothing for the length of the rebuild. Building off to one side
-    removes the window rather than documenting it.
-
-    A failed ingest now needs no restore: the live index was never moved, so
-    there is nothing to put back. We drop the staging file and leave the
-    previous index exactly where it was.
-
-    `concept_aliases` is copied forward because it lives in schist.db but is
-    not rebuilt from markdown. It is copied out of the live DB into staging
-    before the swap, so the index is already complete when it becomes visible.
-
-    All file moves and removals go through the WAL-aware helpers above; with
-    the DB in WAL mode (#254) the -wal sibling can hold the entire index, so
-    the three names must travel as a unit.
+    The ingest is one transaction (see ingest._ingest_into): readers keep the
+    previous index until it commits, a failure leaves that index in place, and
+    `concept_aliases`, which only the index holds, is never copied.
     """
-    db = Path(db_path)
-    staging = db.with_suffix(".db.new")
-    backup = db.with_suffix(".db.bak")
-
-    # Clear leftovers from an earlier crashed rebuild at both names: a stray
-    # -wal is silently replayed into whatever main DB next appears beside it.
-    _discard_staging(staging)
-    _unlink_db_with_wal(backup)
-
     from .sqlite_query import _is_db_locked_error, _run_ingest
 
     try:
-        # Keyed on the staging name, so this takes a second, uncontended
-        # reindex_lock. Serialization against the commit-path ingest is
-        # unaffected: the caller holds the db_path lock across the whole
-        # rebuild, and that is the one every other writer contends for.
-        _run_ingest(vault_path, str(staging))
+        _run_ingest(vault_path, db_path)
     except Exception as e:
-        _discard_staging(staging)
         if _is_db_locked_error(e):
-            # Another writer owns the DB. Nothing of ours is in its way.
             print(
                 f"Warning: index rebuild skipped — DB busy, another writer owns it: {e}",
                 file=sys.stderr,
@@ -2300,153 +2083,3 @@ def _rebuild_index_locked(vault_path: str, db_path: str) -> None:
                 f"Warning: index rebuild failed; previous index left in place: {e}",
                 file=sys.stderr,
             )
-        return
-
-    keep_backup = False
-    if db.exists():
-        import sqlite3
-        try:
-            _preserve_side_tables(db, staging)
-        except sqlite3.DatabaseError as e:
-            if _is_db_locked_error(e):
-                # A live reader or writer holds the old index; it may be
-                # perfectly good, so leave it alone and try again next time.
-                _discard_staging(staging)
-                print(
-                    f"Warning: index rebuild skipped — previous index busy, "
-                    f"could not carry concept aliases forward: {e}",
-                    file=sys.stderr,
-                )
-                return
-            if not _live_index_is_corrupt(db):
-                # I/O error, full disk, a shape mismatch, a flaky mount: the
-                # live index is probably fine and its concept aliases exist
-                # nowhere else, so keep it and try again next time.
-                _discard_staging(staging)
-                print(
-                    f"Warning: index rebuild skipped — could not carry concept "
-                    f"aliases forward; previous index left in place: {e}",
-                    file=sys.stderr,
-                )
-                return
-            # The previous index is corrupt or not a database. Replacing it is
-            # the point of a rebuild, so swap anyway. Its aliases cannot be
-            # read; the old file is kept as .bak.<timestamp> (not removed
-            # below) in case the classification was wrong.
-            keep_backup = True
-            print(
-                f"Warning: previous index is corrupt ({e}); rebuilt without "
-                f"its concept aliases.",
-                file=sys.stderr,
-            )
-
-        try:
-            _move_db_with_wal(db, backup)
-        except OSError as e:
-            # The move rolled itself back, so the previous index is intact at
-            # db_path. Drop the staging build rather than leave it orphaned.
-            _discard_staging(staging)
-            print(f"Warning: index swap skipped (backup failed): {e}", file=sys.stderr)
-            return
-
-    try:
-        _move_db_with_wal(staging, db)
-    except OSError as e:
-        # The swap rolled itself back, so the new index is still at the
-        # staging name and db_path is empty. Put the previous one back.
-        if backup.exists():
-            try:
-                _move_db_with_wal(backup, db)
-            except OSError as restore_err:
-                print(
-                    f"Warning: index restore failed; last-good DB left at {backup}: {restore_err}",
-                    file=sys.stderr,
-                )
-        _discard_staging(staging)
-        print(f"Warning: index swap failed: {e}", file=sys.stderr)
-        return
-
-    # The stamp moves after the DB, deliberately. A crash between the two
-    # leaves the new index beside the old stamp, which only triggers a false
-    # "vault differs from recorded ingest" warning. The other order would
-    # leave the new stamp beside the old index and let a strict build pass
-    # freshness on an index that predates the stamped commit.
-    _adopt_staging_stamp(staging, db)
-    _discard_staging(staging)
-    if keep_backup:
-        import time
-        kept = backup.with_name(f"{backup.name}.{time.strftime('%Y%m%dT%H%M%S')}")
-        try:
-            _move_db_with_wal(backup, kept)
-            print(f"Previous index kept at {kept}", file=sys.stderr)
-        except OSError:
-            pass  # still at .bak; the next rebuild clears it
-    else:
-        _unlink_db_with_wal(backup)
-
-
-# Side tables that live in schist.db but are not populated by ingest.py.
-# Columns are hardcoded (rather than using `SELECT *`) so a schema evolution
-# in `cli/schist/schema.sql` cannot silently misalign columns during the copy.
-# If you add a column to any listed table, update this map too — `test_sync.py`
-# has a guard test that asserts every table column is listed here.
-_SIDE_TABLE_COLUMNS: dict[str, tuple[str, ...]] = {
-    "concept_aliases": (
-        "duplicate_slug", "canonical_slug", "reason", "created_by", "created_at",
-    ),
-}
-
-
-def _preserve_side_tables(backup: Path, new_db: Path) -> None:
-    """Copy side-table rows from `backup` into `new_db`.
-
-    Uses ATTACH DATABASE + INSERT OR IGNORE SELECT with explicit column lists
-    so schema drift between backup and new DB can't cause column-order
-    corruption. A missing table in the backup (older DB format) is skipped
-    silently; any other sqlite3 error re-raises.
-    """
-    import sqlite3
-
-    conn = sqlite3.connect(str(new_db))
-    try:
-        conn.execute("ATTACH DATABASE ? AS backup", (str(backup),))
-        for table, cols in _SIDE_TABLE_COLUMNS.items():
-            col_list = ", ".join(cols)
-            try:
-                conn.execute(
-                    f"INSERT OR IGNORE INTO main.{table} ({col_list}) "
-                    f"SELECT {col_list} FROM backup.{table}"
-                )
-            except sqlite3.OperationalError as e:
-                if "no such table" not in str(e).lower():
-                    raise
-        # Prune aliases whose endpoints no longer exist in the freshly
-        # rebuilt concepts table. The backup may carry dangling rows (e.g.
-        # written before #198 FK enforcement, or orphaned when a concept was
-        # later deleted); copying them forward unchanged would reintroduce the
-        # dangling-FK rows that ingest.py prunes on the in-place commit path.
-        # Mirror that DELETE here so the rebuild / spoke-pull path converges to
-        # the same state and existing corruption is backfilled, not propagated.
-        # See issue #213.
-        try:
-            conn.execute(
-                """
-                DELETE FROM concept_aliases
-                WHERE duplicate_slug NOT IN (SELECT slug FROM concepts)
-                   OR canonical_slug NOT IN (SELECT slug FROM concepts)
-                """
-            )
-            # Mirror ingest.py's self-row sweep too (#490/#495): ingest runs
-            # BEFORE this copy-back on the rebuild path, so pruning only there
-            # would let a legacy backup reintroduce x→x rows every spoke pull
-            # — the exact one-sided-parity ladder (#454) between the two
-            # prune sites.
-            conn.execute(
-                "DELETE FROM concept_aliases WHERE duplicate_slug = canonical_slug"
-            )
-        except sqlite3.OperationalError as e:
-            if "no such table" not in str(e).lower():
-                raise
-        conn.commit()
-    finally:
-        conn.close()
