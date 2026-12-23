@@ -160,7 +160,7 @@ const CONCEPT_SELECT_COLUMNS = [...REQUIRED_CONCEPTS_COLUMNS].map((c) => `c.${c}
 // pre-concept_aliases schema (which still have docs + paper_metadata)
 // trigger an ingest rebuild before add_concept_alias hits "no such
 // table" (#224). rebuildSurvivors is declarative — enforced by parity
-// tests against schema.sql and sync.py's _SIDE_TABLE_COLUMNS, not read at
+// tests against schema.sql, not read at
 // runtime; changing a SURVIVOR table's DDL needs an explicit copy-forward
 // migration, because a version bump alone silently keeps the survivor's
 // old shape (its CREATE is IF NOT EXISTS) while stamping the new version.
@@ -446,12 +446,11 @@ function ensureSchemaCurrent(vaultRoot: string): void {
   }
 
   if (runIngestSync(vaultRoot).transientLock) {
-    // Transient write contention, not schema drift (#354 parity). The
-    // version-0 + empty-docs shape #350 heals is ALSO exactly what a reader
-    // sees mid-ingest on a same-host WAL spoke: Python ingest commits the
-    // schema first (executescript auto-commits) and the data + version stamp
-    // only at the very end, so the committed snapshot is version-0/empty
-    // until it finishes. Our rebuild then races the live writer and the
+    // Transient write contention, not schema drift (#354 parity). While the
+    // first index is being built, or while an ingest that predates the
+    // one-transaction rebuild runs, the committed snapshot can look unfinished
+    // (no tables, or version 0 with empty docs) until the writer commits. Our
+    // rebuild then races the live writer and the
     // spawned schist-ingest fails with SQLITE_BUSY. That is self-healing —
     // the in-flight ingest will finish and restamp — so serve the existing
     // DB now (results may be incomplete) rather than misframing it as fatal

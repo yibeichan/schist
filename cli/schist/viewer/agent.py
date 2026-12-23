@@ -135,10 +135,6 @@ TOOLS = [
 _TOKEN_RE = re.compile(r'[\w-]+', re.UNICODE)
 
 
-class AgentUnavailable(Exception):
-    """Ollama is not running or the model is not pulled."""
-
-
 def _with_tag(name: str) -> str:
     """Ollama lists an untagged model as `<name>:latest`. The tag is the part
     after a colon in the last path segment, so a registry port is not one."""

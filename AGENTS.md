@@ -167,7 +167,7 @@ ACLs. Create one with `schist init --hub --hub-path /path --name X
 - Full spec: `schema/SCHEMA.md`, vault config spec: `schema/vault-yaml.md`
 
 ### SQLite tables
-Vault DB (`<vault>/.schist/schist.db`): `docs`, `concepts`, `edges`, `docs_fts` (FTS5), `concept_aliases` — defined in `cli/schist/schema.sql` (shipped as package data). `docs`/`concepts`/`edges`/`docs_fts` are dropped and rebuilt on every ingest from markdown. `concept_aliases` uses `CREATE TABLE IF NOT EXISTS` and survives commit-path rebuilds; on spoke-pull rebuilds it's copied forward from the backup by `_preserve_side_tables` in `cli/schist/sync.py`.
+Vault DB (`<vault>/.schist/schist.db`): `docs`, `concepts`, `edges`, `docs_fts` (FTS5), `concept_aliases` — defined in `cli/schist/schema.sql` (shipped as package data). `docs`/`concepts`/`edges`/`docs_fts` are dropped and rebuilt on every ingest from markdown. `concept_aliases` uses `CREATE TABLE IF NOT EXISTS` and survives rebuilds. A rebuild (schema, rows and version stamp) is one transaction on the live file, so readers keep the previous index until it commits.
 
 Memory DB (`~/.schist/memory/agent-state.db` by default — an existing pre-#565 `~/.openclaw/memory/agent-state.db` is still read until migrated; or `SCHIST_MEMORY_DB`): `agent_memory`, `agent_memory_fts`, `agent_state` — schema inlined in `mcp-server/src/sqlite-reader.ts` as `MEMORY_SCHEMA`. Separate file from the vault DB, never touched by ingestion.
 
