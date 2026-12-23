@@ -2,9 +2,9 @@ schist is licensed under two licenses, AGPL-3.0-or-later and Apache-2.0.
 Each file states its own license in an SPDX header, or through
 REUSE.toml for files that cannot carry one.
 
-  AGPL-3.0-or-later  The MCP server (mcp-server/), the RAG service (rag/), the
-                     hub's pre-receive hook (hooks/pre-receive), and the hub
-                     and server modules of the CLI:
+  AGPL-3.0-or-later  The MCP server (mcp-server/), the hub's pre-receive
+                     hook (hooks/pre-receive), and the hub and server modules
+                     of the CLI:
                        cli/schist/hub_admin.py      cli/schist/viewer/agent.py
                        cli/schist/hub_keys.py       cli/schist/viewer/proposals.py
                        cli/schist/hub_shell.py      cli/schist/viewer/serve.py

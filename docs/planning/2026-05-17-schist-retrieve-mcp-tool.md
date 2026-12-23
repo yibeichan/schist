@@ -2,7 +2,7 @@
 
 **Filed:** 2026-05-17
 **Status:** planned
-**Depends on:** `schist-rag` Python companion service (Phase 1)
+**Depends on:** `schist-rag` Python companion service (Phase 1). It was removed from the repository in 2026-12 because nothing called it; restore `rag/` from git history (commit `bff271c`) to continue this plan.
 
 ---
 
