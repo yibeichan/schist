@@ -113,8 +113,7 @@ schist/
 ├── viewer/           # build.py: shim for `python viewer/build.py`
 ├── hooks/            # Git hooks (pre-commit, post-commit)
 ├── schema/           # Markdown schema specification
-├── docs/             # Documentation
-└── PLAN.md           # Architecture document
+└── docs/             # Documentation (architecture.md is the overview)
 ```
 
 ## Architecture Overview
@@ -125,7 +124,7 @@ schist/
 - **CLI** — fallback for agents + human command line (Python)
 - **Viewer** — static HTML/JS, no server required
 
-See [PLAN.md](./PLAN.md) for the full architecture.
+See [docs/architecture.md](./docs/architecture.md) for the full architecture.
 
 ## Code Style
 

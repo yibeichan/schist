@@ -29,7 +29,7 @@ AGPL = "AGPL-3.0-or-later"
 APACHE = "Apache-2.0"
 
 CODE_SUFFIXES = {".py", ".ts", ".js", ".mjs", ".cjs", ".sh", ".html"}
-AGPL_DIRS = ("mcp-server/", "rag/")
+AGPL_DIRS = ("mcp-server/",)
 AGPL_FILES = {
     "hooks/pre-receive",
     "cli/schist/hub_admin.py",
