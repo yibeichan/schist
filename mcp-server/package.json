@@ -113,7 +113,7 @@
     "marked": "12.0.2",
     "ts-jest": "^29.4.9",
     "tsx": "^4.21.0",
-    "typescript": "^6.0.2"
+    "typescript": "^7.1.2"
   },
   "bin": {
     "schist-memory": "./dist/cli/memory-cli.js"
