@@ -383,6 +383,49 @@ def test_sync_push_refuses_an_agent_file_before_committing(tmp_path):
     assert "research/n.md" in names and "research/x/CLAUDE.md" not in names
 
 
+def test_sync_push_and_an_agent_file_the_hub_already_has(tmp_path):
+    """A `*` spoke pushes one; a scoped spoke cannot rename it away."""
+    from schist import hub_admin
+    from schist.sync import init_hub
+
+    hub = tmp_path / "hub.git"
+    init_hub(SimpleNamespace(name="e2e-agent-star", participant=["alpha", "admin"]), str(hub))
+
+    def make_wildcard(d):
+        d["access"]["admin"]["write"] = ["*"]
+        return True
+
+    hub_admin.apply_mutation(hub, make_wildcard, "admin may write everything")
+
+    def spoke_for(identity):
+        spoke = tmp_path / identity
+        _init_spoke_via_cli(spoke, f"file://{hub}", "research", identity)
+        _run(["git", "config", "user.email", "t@test"], cwd=spoke)
+        _run(["git", "config", "user.name", "t"], cwd=spoke)
+        return spoke
+
+    def push(spoke):
+        return _run(["python3", "-m", "schist", "--vault", str(spoke), "sync", "push"],
+                    env={**os.environ, "SCHIST_IDENTITY": spoke.name}, check=False)
+
+    admin = spoke_for("admin")
+    (admin / "research").mkdir(exist_ok=True)
+    (admin / "research" / "CLAUDE.md").write_text("---\ntitle: rules\n---\n\nbe kind\n")
+    r = push(admin)
+    assert r.returncode == 0, r.stdout + r.stderr
+
+    alpha = spoke_for("alpha")
+    before = _run(["git", "rev-parse", "HEAD"], cwd=alpha).stdout
+    (alpha / "research" / "CLAUDE.md").rename(alpha / "research" / "rules.md")
+    r = push(alpha)
+    assert r.returncode == 1 and "research/CLAUDE.md" in r.stderr, r.stdout + r.stderr
+    assert _run(["git", "rev-parse", "HEAD"], cwd=alpha).stdout == before
+    # The remedy the message gives works, and the new note goes through.
+    _run(["git", "restore", "--staged", "--worktree", "--", "research/CLAUDE.md"], cwd=alpha)
+    r = push(alpha)
+    assert r.returncode == 0, r.stdout + r.stderr
+
+
 def test_add_concept_refuses_an_agent_file_name(tmp_path):
     from schist.sync import init_hub
 

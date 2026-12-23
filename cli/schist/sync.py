@@ -1407,8 +1407,11 @@ def sync_push(args, vault_path: str, db_path: str) -> None:
                 # (`"research/caf\303\251.md"`, quotes included), and that
                 # string handed back to `git add --` matches nothing (#694).
                 # Bytes, so a name that is not valid UTF-8 round-trips too.
+                # --no-renames: a rename is otherwise listed by its new name
+                # only, and the checks below would miss the deleted path that
+                # the hub, which lists both, refuses.
                 result = subprocess.run(
-                    ["git", "diff", "--cached", "--name-only", "-z"],
+                    ["git", "diff", "--cached", "--name-only", "--no-renames", "-z"],
                     cwd=vault_path, capture_output=True, timeout=30,
                 )
             except subprocess.TimeoutExpired:
@@ -1451,9 +1454,11 @@ def sync_push(args, vault_path: str, db_path: str) -> None:
                     shown += f" (+{len(refused) - 10} more)"
                 print(
                     f"Error: the hub accepts agent-instruction files outside shared/skills/ only "
-                    f"from a '*' writer: {shown}. Nothing was committed. Rename the file or move "
-                    f"it out of the synced directories (or restore it, if this is an edit or a "
-                    f"deletion), then rerun sync.",
+                    f"from a '*' writer: {shown}. Nothing was committed, and the files stay "
+                    f"staged. Rename a new file or move it out of the synced directories; undo a "
+                    f"change to an existing one with `git restore --staged --worktree -- <path>`. "
+                    f"If an unpushed commit already holds it, also run `git reset --soft "
+                    f"origin/<branch>`. Then rerun sync.",
                     file=sys.stderr,
                 )
                 sys.exit(1)

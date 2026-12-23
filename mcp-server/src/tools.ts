@@ -648,7 +648,8 @@ function syncDirtyRemedy(cls: PushFailureClass | null, ageClause: string): strin
         "REJECTED: lines say why: a path out of scope for your identity (move the note under " +
         "a directory it may write; see vault.yaml), a note that does not open with a plain `---` line, " +
         "a path that is not valid UTF-8 (fix the file), or a file coding agents load as " +
-        "instructions (rename it or move it out of the synced directories). Then run `sync_retry`.";
+        "instructions (move it out of the synced directories, then `git reset --soft origin/<branch>` " +
+        "to undo the commit that holds it). Then run `sync_retry`.";
     case "rate-limited":
       return "The hub rate-limited the push. It will accept a retry once the window resets; " +
         "writes stay blocked until then so the pending batch doesn't outgrow the hub's " +

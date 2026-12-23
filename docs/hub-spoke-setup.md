@@ -259,8 +259,10 @@ Files of other tools are not covered. Letter case is ignored, because
 
 Rename the file or move it out of the synced directories: `schist sync push`
 stages whatever is left there. If it is already in a local commit, also run
-`git reset --soft origin/<branch>` and recommit without it. An up-to-date spoke
-stops before the commit with the same advice.
+`git reset --soft origin/<branch>` and recommit without it. Undo a change to one
+the hub already has with `git restore --staged --worktree -- <path>`. An
+up-to-date spoke stops before the commit and leaves the files staged; `sync pull`
+waits until that is resolved.
 
 To keep such a file on the hub, a `*` writer pushes it. If it is a symlink to,
 or imports, a file in a directory others can write, they control its text. A
@@ -273,8 +275,11 @@ from then on only a `*` writer can edit, rename or delete them. List them on the
 hub host with:
 
 ```bash
-git -C /srv/git/vault.git ls-tree -r --name-only HEAD | grep -v '^shared/skills/' | grep -iE '(^|/)((claude(\.local)?|agents(\.override)?|gemini)\.md|\.mcp\.json|opencode\.jsonc?|\.cursorrules)$|(^|/)\.(claude|agents|codex|cursor|gemini|opencode)(/|$)'
+git -C /srv/git/vault.git ls-tree -r -z --name-only HEAD | tr '\0' '\n' | grep -v '^shared/skills/' | grep -iE '(^|/)((claude(\.local)?|agents(\.override)?|gemini)\.md|\.mcp\.json|opencode\.jsonc?|\.cursorrules)$|(^|/)\.(claude|agents|codex|cursor|gemini|opencode)(/|$)'
 ```
+
+The command does not find a name with invisible characters in it, which the
+hook does refuse.
 
 ### "REJECTED: push updates refs this identity may not change" ("may only fast-forward it")
 
