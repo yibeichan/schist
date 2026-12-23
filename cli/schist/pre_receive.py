@@ -727,8 +727,10 @@ def format_rejection(violations: list[Violation], branch: str = "refs/heads/main
         lines.append(
             "Outside " + AGENT_FILE_EXEMPT_DIR + "/, only a '*' writer may add, change or "
             "delete files that coding agents load as instructions (CLAUDE.md, AGENTS.md, "
-            ".claude/, .mcp.json and the like, in any letter case). Rename the file or leave it "
-            "out of every unpushed commit, or ask a '*' writer to push it."
+            ".claude/, .mcp.json and others, in any letter case). Rename the file or move it out "
+            "of the synced directories (`schist sync push` commits what is left there), then "
+            "`git reset --soft` the unpushed commits and recommit without it. A '*' writer can "
+            "push it."
         )
     if any(v.scope not in (*content_only, AGENT_FILE_SCOPE) for v in violations):
         lines.append("Check vault.yaml access rules for your identity.")

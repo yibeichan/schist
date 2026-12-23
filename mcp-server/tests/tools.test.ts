@@ -6141,6 +6141,37 @@ describe("delete_note", () => {
     }
   }, 30000);
 
+  it("cascade refuses to rewrite an agent-instruction file inside the caller's scope", async () => {
+    const savedIdentity = process.env.SCHIST_IDENTITY;
+    delete process.env.SCHIST_IDENTITY;
+    try {
+      const vault = await makeTempVaultWithAcl(TEST_AGENT, ["notes"]);
+      const config = await loadVaultConfig(vault);
+      const target = await create_note(
+        vault, { owner: TEST_AGENT, title: "TargetAgentFile", body: "t", directory: "notes" }, config,
+      ) as { id: string };
+      const linkerId = "notes/claude.md";
+      const linkerText = `---\ntitle: linker\n---\nbody\n\n## Connections\n\n- extends: ${target.id}\n`;
+      const head = await commitOldLinker(vault, linkerId, linkerText, target.id);
+
+      const res = await delete_note(vault, { owner: TEST_AGENT, id: target.id, cascade: true }, config) as {
+        error?: string; message?: string;
+      };
+      expect(res.error).toBe("ACL_DENIED");
+      expect(res.message).toContain("only a '*' writer may change it");
+      const upd = await update_note(vault, { owner: TEST_AGENT, id: linkerId, body: "new" }, config) as {
+        error?: string; message?: string;
+      };
+      expect(upd.error).toBe("ACL_DENIED");
+      expect(upd.message).toContain("changed by a '*' writer");
+      expect(await fs.readFile(path.join(vault, linkerId), "utf-8")).toBe(linkerText);
+      expect((await execFile("git", ["rev-parse", "HEAD"], { cwd: vault })).stdout.trim()).toBe(head);
+    } finally {
+      if (savedIdentity === undefined) delete process.env.SCHIST_IDENTITY;
+      else process.env.SCHIST_IDENTITY = savedIdentity;
+    }
+  }, 30000);
+
   it("cascade strips a concepts: frontmatter reference, not just body lines (#119)", async () => {
     const vault = await makeTempVault();
     await fs.writeFile(

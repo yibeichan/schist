@@ -3350,6 +3350,7 @@ class TestAgentFiles:
         assert r.returncode != 0 and tip() == before
         assert "REJECTED: push contains agent-instruction files" in r.stderr
         assert path in r.stderr and "Check vault.yaml" not in r.stderr
+        assert "only a '*' writer may add" in r.stderr and "recommit without it" in r.stderr
         assert classify_push_failure(r.stdout + r.stderr) == "acl"
         log = (hub / "hooks" / "rejected-pushes.log").read_text(encoding="utf-8")
         assert path in log
@@ -3396,6 +3397,13 @@ class TestAgentFiles:
         assert git("merge", "-q", "--no-ff", "-m", "merge", "main").returncode == 0
         r = git("push", "origin", "side:main", identity="alpha")
         assert r.returncode == 0, r.stderr
+
+    def test_one_beside_a_bad_opener_claims_no_scope_problem(self, agent_hub):
+        _hub, _work, _git, _tip, put = agent_hub
+        put("research/CLAUDE.md", push=False)
+        r = put("research/js.md", text="---js\n{}\n---\n")
+        assert "REJECTED: push contains agent-instruction files" in r.stderr
+        assert "plain `---` line" in r.stderr and "Check vault.yaml" not in r.stderr
 
     def test_a_mixed_push_reports_both_reasons(self, agent_hub):
         _hub, _work, _git, _tip, put = agent_hub

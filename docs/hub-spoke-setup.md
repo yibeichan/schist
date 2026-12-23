@@ -252,17 +252,29 @@ delete them:
 - anything named `.claude`, `.agents`, `.codex`, `.cursor`, `.gemini` or
   `.opencode`, and everything below it
 
-Letter case is ignored, because `claude.md` opens as `CLAUDE.md` on macOS. A
-concept with the slug `claude` is therefore refused too; use a longer slug such
-as `claude-model`.
+Files of other tools are not covered. Letter case is ignored, because
+`claude.md` opens as `CLAUDE.md` on macOS. A concept with the slug `claude`,
+`agents` or `gemini` is therefore refused too; use a longer slug such as
+`claude-model`.
 
-Rename the file or take it out of every unpushed commit
-(`git reset --soft origin/<branch>`, then recommit without it). To keep one on
-the hub, a `*` writer pushes it. A write grant on `shared/skills` covers these
-files there, so give it only to machines you trust to instruct your agents.
+Rename the file or move it out of the synced directories: `schist sync push`
+stages whatever is left there. If it is already in a local commit, also run
+`git reset --soft origin/<branch>` and recommit without it. An up-to-date spoke
+stops before the commit with the same advice.
+
+To keep such a file on the hub, a `*` writer pushes it. If it is a symlink to,
+or imports, a file in a directory others can write, they control its text. A
+write grant on `shared/skills` covers these files there, so give it only to
+machines you trust to instruct your agents.
 
 The hook runs the schist installed on the hub host, so the rule takes effect
-when the operator upgrades schist there. Files already on the hub stay.
+when the operator upgrades schist there. Files already on the hub stay, and
+from then on only a `*` writer can edit, rename or delete them. List them on the
+hub host with:
+
+```bash
+git -C /srv/git/vault.git ls-tree -r --name-only HEAD | grep -v '^shared/skills/' | grep -iE '(^|/)((claude(\.local)?|agents(\.override)?|gemini)\.md|\.mcp\.json|opencode\.jsonc?|\.cursorrules)$|(^|/)\.(claude|agents|codex|cursor|gemini|opencode)(/|$)'
+```
 
 ### "REJECTED: push updates refs this identity may not change" ("may only fast-forward it")
 

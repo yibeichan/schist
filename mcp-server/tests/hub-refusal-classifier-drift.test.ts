@@ -65,7 +65,7 @@ describe("hub vocabulary drift guard (#543)", () => {
     const rejected = literalsStartingWith(PRE_RECEIVE, "REJECTED: ");
     // Exact counts on purpose: update them when a producer line is added or
     // removed, so a literal that stops matching the extraction cannot go unnoticed.
-    expect(rejected).toHaveLength(9);
+    expect(rejected).toHaveLength(10);
     expect(rejected.some((l) => l.includes("out-of-scope writes"))).toBe(true);
     expect(rejected.some((l) => l.includes("failed to load vault.yaml"))).toBe(true);
     const errors = literalsStartingWith(PRE_RECEIVE, "ERROR: ");

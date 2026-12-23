@@ -1442,6 +1442,22 @@ def sync_push(args, vault_path: str, db_path: str) -> None:
                 )
                 sys.exit(1)
 
+            from .writable import refused_agent_files
+            refused = refused_agent_files(vault_path, staged)
+            if refused:
+                # Same reason: committed, they would block every later push.
+                shown = ", ".join(git_ops._display_path(p) for p in refused[:10])
+                if len(refused) > 10:
+                    shown += f" (+{len(refused) - 10} more)"
+                print(
+                    f"Error: the hub accepts agent-instruction files outside shared/skills/ only "
+                    f"from a '*' writer: {shown}. Nothing was committed. Rename the file or move "
+                    f"it out of the synced directories (or restore it, if this is an edit or a "
+                    f"deletion), then rerun sync.",
+                    file=sys.stderr,
+                )
+                sys.exit(1)
+
             if n > 0:
                 msg = f"sync({config.identity}): {n} file{'s' if n != 1 else ''}"
                 # What we are about to commit, path by path; a staged deletion

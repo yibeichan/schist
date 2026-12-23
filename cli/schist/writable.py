@@ -4,9 +4,9 @@
 
 """Spoke-side write permission checks against the hub's vault.yaml ACL.
 
-One function, shared by the proposal queue (which files a note or a link) and
-`schist study grade` (which rewrites one card's review fields). Both write
-through git and then let the spoke's normal sync push: a commit the hub would
+Shared by the proposal queue (which files a note or a link) and
+`schist study grade` (which rewrites one card's review fields), and in part by
+`schist add-concept` and `schist sync push`. All write through git and then let the spoke's normal sync push: a commit the hub would
 refuse blocks every later push from this spoke, so the check is made before
 the write instead of discovering it at push time.
 
@@ -21,7 +21,7 @@ from pathlib import Path
 
 import yaml
 
-from .acl import ACLError, is_agent_file, parse_vault_yaml
+from .acl import ACLError, VaultACL, is_agent_file, parse_vault_yaml
 from .pre_receive import derive_scope
 from .spoke_config import is_spoke, load_spoke_config
 
@@ -30,21 +30,37 @@ class WritableError(Exception):
     """The spoke's identity may not write the target path under vault.yaml."""
 
 
+def _spoke_acl(vault: Path) -> tuple[str, VaultACL] | None:
+    """The spoke's identity and the parsed vault.yaml, or None (fail open)."""
+    acl_path = vault / 'vault.yaml'
+    if not is_spoke(str(vault)) or not acl_path.is_file():
+        return None
+    try:
+        return load_spoke_config(str(vault)).identity, parse_vault_yaml(acl_path)
+    except (OSError, KeyError, TypeError, ValueError, yaml.YAMLError, ACLError):
+        return None
+
+
+def refused_agent_files(vault: str | Path, relpaths: list[str]) -> list[str]:
+    """The agent-instruction files among `relpaths` that the hub would refuse
+    from this spoke (see acl.is_agent_file)."""
+    found = [p for p in relpaths if is_agent_file(p)]
+    known = _spoke_acl(Path(vault)) if found else None
+    if known is None or known[1].is_wildcard_writer(known[0]):
+        return []
+    return found
+
+
 def check_writable(vault: str | Path, relpath: str) -> None:
     """Raise WritableError for a path the hub would refuse from this spoke.
 
     The identity is spoke.yaml's, the one `schist sync push` pushes as (and
     `schist doctor` checks).
     """
-    vault = Path(vault)
-    acl_path = vault / 'vault.yaml'
-    if not is_spoke(str(vault)) or not acl_path.is_file():
+    known = _spoke_acl(Path(vault))
+    if known is None:
         return
-    try:
-        identity = load_spoke_config(str(vault)).identity
-        acl = parse_vault_yaml(acl_path)
-    except (OSError, KeyError, TypeError, ValueError, yaml.YAMLError, ACLError):
-        return
+    identity, acl = known
     if is_agent_file(relpath) and not acl.is_wildcard_writer(identity):
         raise WritableError(
             f"{relpath!r} is an agent-instruction file, which only a '*' writer may "
