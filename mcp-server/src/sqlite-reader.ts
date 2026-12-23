@@ -10,8 +10,8 @@ import { spawn, spawnSync } from "child_process";
 import { createRequire } from "module";
 import { fileURLToPath } from "url";
 import { load as yamlLoad } from "js-yaml";
-import type { SearchResult, Note, Concept, Connection, MemoryEntry, RecentMemoryEntry, AgentStateEntry, ConceptAlias } from "./types.js";
-import { CONNECTION_RE, parseConnections as parseConnectionsSync } from "./markdown-parser.js";
+import type { SearchResult, Note, Concept, MemoryEntry, RecentMemoryEntry, AgentStateEntry, ConceptAlias } from "./types.js";
+import { parseConnections as parseConnectionsSync } from "./markdown-parser.js";
 import { validateOwner } from "./agent-identity.js";
 import { noteIdShapeError } from "./note-id.js";
 
@@ -160,7 +160,7 @@ const CONCEPT_SELECT_COLUMNS = [...REQUIRED_CONCEPTS_COLUMNS].map((c) => `c.${c}
 // pre-concept_aliases schema (which still have docs + paper_metadata)
 // trigger an ingest rebuild before add_concept_alias hits "no such
 // table" (#224). rebuildSurvivors is declarative — enforced by parity
-// tests against schema.sql and sync.py's _SIDE_TABLE_COLUMNS, not read at
+// tests against schema.sql, not read at
 // runtime; changing a SURVIVOR table's DDL needs an explicit copy-forward
 // migration, because a version bump alone silently keeps the survivor's
 // old shape (its CREATE is IF NOT EXISTS) while stamping the new version.
@@ -446,12 +446,11 @@ function ensureSchemaCurrent(vaultRoot: string): void {
   }
 
   if (runIngestSync(vaultRoot).transientLock) {
-    // Transient write contention, not schema drift (#354 parity). The
-    // version-0 + empty-docs shape #350 heals is ALSO exactly what a reader
-    // sees mid-ingest on a same-host WAL spoke: Python ingest commits the
-    // schema first (executescript auto-commits) and the data + version stamp
-    // only at the very end, so the committed snapshot is version-0/empty
-    // until it finishes. Our rebuild then races the live writer and the
+    // Transient write contention, not schema drift (#354 parity). While the
+    // first index is being built, or while an ingest that predates the
+    // one-transaction rebuild runs, the committed snapshot can look unfinished
+    // (no tables, or version 0 with empty docs) until the writer commits. Our
+    // rebuild then races the live writer and the
     // spawned schist-ingest fails with SQLITE_BUSY. That is self-healing —
     // the in-flight ingest will finish and restamp — so serve the existing
     // DB now (results may be incomplete) rather than misframing it as fatal
@@ -808,6 +807,29 @@ export function tryIndexedEdgeKeys(vaultRoot: string, source: string): Set<strin
     }
   } catch {
     return null;
+  }
+}
+
+/**
+ * Whether the index on disk has every note in `present` and none in `absent`.
+ * A raw read-only open, so asking never triggers a rebuild; false when the
+ * index cannot answer.
+ */
+export function indexHolds(vaultRoot: string, present: string[], absent: string[]): boolean {
+  try {
+    const db = new Database(path.join(vaultRoot, ".schist", "schist.db"), {
+      readonly: true,
+      fileMustExist: true,
+    });
+    try {
+      db.pragma("busy_timeout = 5000");
+      const row = db.prepare("SELECT 1 FROM docs WHERE id = ?");
+      return present.every((id) => row.get(id) !== undefined) && absent.every((id) => row.get(id) === undefined);
+    } finally {
+      db.close();
+    }
+  } catch {
+    return false;
   }
 }
 
@@ -1329,11 +1351,52 @@ export function memoryDbPath(homeDir: string = os.homedir()): string {
   return canonical;
 }
 
+/** Drop the permission bits of a memory DB file that are not in `keep`; none
+ * is ever added, so a read-only file stays read-only. Best effort: a missing
+ * file or one owned by someone else must not break the memory tools. */
+function restrictMode(file: string, keep: number): void {
+  try {
+    fs.chmodSync(file, fs.statSync(file).mode & keep);
+  } catch {
+    // Not there, or not ours to change.
+  }
+}
+
+/** `file` with every symlink resolved; parts that do not exist yet are kept. */
+function realLocation(file: string): string {
+  try {
+    return fs.realpathSync(file);
+  } catch {
+    const parent = path.dirname(file);
+    return parent === file ? file : path.join(realLocation(parent), path.basename(file));
+  }
+}
+
+/** True when a resolved path is the default or legacy DB itself, not merely
+ * reached through it. The home directory may have two spellings. */
+function isDefaultMemoryDb(real: string): boolean {
+  const home = realLocation(os.homedir());
+  return [MEMORY_DB_RELPATH, LEGACY_MEMORY_DB_RELPATH]
+    .some((relPath) => real === path.join(home, ...relPath));
+}
+
 function openMemoryDb(): Database.Database {
   const dbPath = memoryDbPath();
   const dir = path.dirname(dbPath);
-  if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+  // A DB at a default path is private to its owner. One anywhere else may be
+  // group-shared on purpose, so only access for others is withheld there.
+  // The mode applies only to directories created here; existing ones are left.
+  if (!fs.existsSync(dir)) {
+    const mode = isDefaultMemoryDb(realLocation(dbPath)) ? 0o700 : 0o770;
+    fs.mkdirSync(dir, { recursive: true, mode });
+  }
   const db = new Database(dbPath);
+  // Resolved again now the file exists, so a symlink is followed: SQLite puts
+  // -wal and -shm beside the real file.
+  const real = realLocation(dbPath);
+  const keep = isDefaultMemoryDb(real) ? 0o600 : 0o770;
+  // Before the WAL pragma: SQLite gives a new -wal and -shm the DB's mode.
+  for (const suffix of ["", "-wal", "-shm"]) restrictMode(real + suffix, keep);
   db.pragma("journal_mode = WAL");
   db.pragma("busy_timeout = 5000");
   db.exec(MEMORY_SCHEMA);
@@ -1486,10 +1549,6 @@ export function searchMemory(opts: {
 }): MemoryEntry[] {
   const db = openMemoryDb();
   try {
-    // Expire TTL-based agent_state rows while we have the DB open
-    db.exec(`DELETE FROM agent_state WHERE ttl_hours IS NOT NULL AND
-      datetime(updated_at, '+' || ttl_hours || ' hours') < datetime('now')`);
-
     const limit = opts.limit ?? 50;
     const offset = opts.offset ?? 0;
     const params: unknown[] = [];
@@ -1636,12 +1695,17 @@ function rowToMemoryEntry(row: Record<string, unknown>): MemoryEntry {
   };
 }
 
+/** Drop expired agent_state rows: all of them, or the one a call is about to touch. */
+function purgeExpiredState(db: Database.Database, key?: string): void {
+  db.prepare(`DELETE FROM agent_state WHERE ttl_hours IS NOT NULL AND
+    datetime(updated_at, '+' || ttl_hours || ' hours') < datetime('now')
+    ${key === undefined ? "" : "AND key = ?"}`).run(...(key === undefined ? [] : [key]));
+}
+
 export function getAgentState(key: string): AgentStateEntry | null {
   const db = openMemoryDb();
   try {
-    // Expire stale TTL rows
-    db.exec(`DELETE FROM agent_state WHERE ttl_hours IS NOT NULL AND
-      datetime(updated_at, '+' || ttl_hours || ' hours') < datetime('now')`);
+    purgeExpiredState(db);
     const row = db.prepare("SELECT * FROM agent_state WHERE key = ?").get(key) as Record<string, unknown> | undefined;
     if (!row) return null;
     return {
@@ -1661,6 +1725,8 @@ export function setAgentState(key: string, value: unknown, owner: string, ttl_ho
   assertKeyPrefix(key, owner);
   const db = openMemoryDb();
   try {
+    // An expired row must not keep its old owner's claim on the key.
+    purgeExpiredState(db, key);
     const row = db.prepare(`
       INSERT INTO agent_state (key, value, owner, ttl_hours)
       VALUES (?, ?, ?, ?)
@@ -1687,6 +1753,7 @@ export function deleteAgentState(key: string, owner: string): { deleted: boolean
   assertKeyPrefix(key, owner);
   const db = openMemoryDb();
   try {
+    purgeExpiredState(db, key);
     const result = db.prepare("DELETE FROM agent_state WHERE key = ? AND owner = ?").run(key, owner);
     return { deleted: result.changes > 0 };
   } finally {

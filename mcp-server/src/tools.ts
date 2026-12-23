@@ -6,10 +6,11 @@ import * as fs from "fs/promises";
 import { readFileSync, constants as fsConstants } from "fs";
 import * as path from "path";
 import { fileURLToPath } from "url";
+import { types as utilTypes } from "util";
 import { spawn } from "child_process";
 import { load as yamlLoad } from "js-yaml";
 import * as sqliteReader from "./sqlite-reader.js";
-import { writeNote, rewriteNote, updateNote, deleteNote, writeMutex, vaultLockWaitMs } from "./git-writer.js";
+import { writeNote, rewriteNote, updateNote, deleteNote, writeMutex, vaultLockWaitMs, inReservedDir } from "./git-writer.js";
 import { withVaultLock, VaultLockTimeout, VaultLockFailed } from "./vault-lock.js";
 import { PY_WHITESPACE, buildNote, buildConnectionLine, insertConnectionLine, parseNote, parseNoteForRewrite, frontmatterLength, hasNonYamlOpener, SLUG_WS_CHARS, containsLineBoundary, isRoundTrippableTarget, hasConnectionsHeading, trimConnectionWs, splitConnectionLines, normalizeNewlines, scanConnections, scanNoteConnections, connectionsProblemOf, verifyNoteConnections, isBlank, decodeNoteBytes, NoteDecodeError, ConnectionWriteError, FrontmatterSplitError, isIndexableConnectionType } from "./markdown-parser.js";
 import type { Connection } from "./types.js";
@@ -329,15 +330,37 @@ function normalizeError(e: unknown, fallbackCode = "GIT_ERROR"): ToolError {
     return { error: te.error as string, message: te.message as string, details: te.details };
   }
   // Real Error instance — .message is non-enumerable, must be lifted explicitly
-  if (e instanceof Error) {
+  // isNativeError: an error from a native addon loaded in another realm (Jest's
+  // VM modules) fails instanceof.
+  if (e instanceof Error || utilTypes.isNativeError(e)) {
     const extra = e as Error & { error?: string };
+    // The stack names the server's install paths: for its log, not the client.
+    console.error("[schist] tool error:", e.stack);
     return {
       error: extra.error ?? fallbackCode,
       message: e.message,
-      details: { stack: e.stack },
     };
   }
   return { error: fallbackCode, message: String(e) };
+}
+
+/**
+ * Intersect with vault.yaml write-grants so a write tool never produces a
+ * local commit the hub's pre-receive will reject (#155). A null ACL (missing or
+ * malformed vault.yaml) falls open; see loadVaultAcl.
+ */
+function aclDenial(acl: ReturnType<typeof loadVaultAcl>, owner: string, relPath: string): ToolError | null {
+  if (acl === null) return null;
+  const scope = deriveScope(relPath);
+  const aclIdentity = resolveAclIdentity(owner);
+  if (canWrite(acl, aclIdentity, scope)) return null;
+  return {
+    error: "ACL_DENIED",
+    message:
+      `Identity '${aclIdentity}' is not granted write access to scope ` +
+      `'${scope}' by vault.yaml. Hub push would reject this write. ` +
+      `Ask the hub admin to extend your write grant.`,
+  };
 }
 
 export async function loadVaultConfig(vaultRoot: string): Promise<VaultConfig> {
@@ -440,6 +463,31 @@ export function triggerIngestion(vaultRoot: string): void {
   child.on("error", (err) => {
     console.error("[schist] ingestion failed:", err);
   });
+}
+
+/**
+ * triggerIngestion after a write tool, unless the post-commit hook already
+ * indexed this write. schist-ingest stamps the HEAD it indexed, only once the
+ * index is complete, but it also completes when it skips a file it could not
+ * read, so the written notes must be in the index too (and a deleted one gone).
+ * Anything short of that (no hook, a failed hook, nothing committed, a commit
+ * warning) spawns.
+ */
+async function ingestUnlessIndexed(
+  vaultRoot: string,
+  write: { committed: boolean; commitSha: string; commitWarning?: string },
+  present: string[],
+  absent: string[] = [],
+): Promise<void> {
+  if (write.committed && !write.commitWarning) {
+    try {
+      const stamp = await fs.readFile(path.join(vaultRoot, ".schist", "schist.db.ingested-head"), "utf-8");
+      if (stamp.trim() === write.commitSha && sqliteReader.indexHolds(vaultRoot, present, absent)) return;
+    } catch {
+      // No readable stamp: index it here.
+    }
+  }
+  triggerIngestion(vaultRoot);
 }
 
 const SYNC_ERROR_SENTINEL = ".schist/last-sync-error";
@@ -1571,7 +1619,7 @@ export async function maybeSpokePull(vaultRoot: string, timeoutMs = 5000): Promi
   const lockTimeoutS = String(Math.max(0, Math.min(PRE_READ_PULL_LOCK_WAIT_MS, timeoutMs / 2)) / 1000);
   const first = await runPrereadPull(vaultRoot, ["--lock-timeout", lockTimeoutS], timeoutMs);
   // A CLI older than --lock-timeout rejects it as a usage error; pull the old way.
-  if (first.code === 2 && /unrecognized arguments:.*--lock-timeout/.test(first.stderr)) {
+  if (first.code === 2 && /unrecognized arguments:.*--lock-timeout/.test(first.stderr ?? "")) {
     const left = deadline - Date.now();
     if (left > 0) await runPrereadPull(vaultRoot, [], left);
   }
@@ -1580,44 +1628,17 @@ export async function maybeSpokePull(vaultRoot: string, timeoutMs = 5000): Promi
 /** How long the pre-read pull waits for the vault write lock before skipping. */
 const PRE_READ_PULL_LOCK_WAIT_MS = 1000;
 
-/** One bounded `schist sync pull`; resolves with its exit code (null when killed) and stderr. */
-function runPrereadPull(
-  vaultRoot: string, extraArgs: string[], timeoutMs: number,
-): Promise<{ code: number | null; stderr: string }> {
-  return new Promise((resolve) => {
-    const child = spawn(
-      schistCliBin("schist"),
-      ["--vault", vaultRoot, "sync", "pull", ...extraArgs],
-      // stderr is read only to spot a usage error, so it is capped.
-      { cwd: vaultRoot, stdio: ["ignore", "ignore", "pipe"], env: process.env, detached: true }
-    );
-    let stderr = "";
-    child.stderr?.setEncoding("utf-8").on("data", (d: string) => {
-      if (stderr.length < 4096) stderr += d;
-    });
-    // `detached: true` puts the child in its own process group. On timeout we
-    // must signal the whole group (negative PID) — child.kill() only signals
-    // the schist CLI process, leaving git-fetch/git-rebase grandchildren alive
-    // with a live .git/index.lock. SIGTERM first, then SIGKILL after a short
-    // grace in case git ignores SIGTERM mid-rebase.
-    const killGroup = (sig: NodeJS.Signals): void => {
-      if (child.pid === undefined) return;
-      try { process.kill(-child.pid, sig); } catch { /* already dead */ }
-    };
-    const timer = setTimeout(() => {
-      killGroup("SIGTERM");
-      setTimeout(() => killGroup("SIGKILL"), 500);
-      resolve({ code: null, stderr });
-    }, timeoutMs);
-    child.on("exit", (code) => {
-      clearTimeout(timer);
-      resolve({ code, stderr });
-    });
-    child.on("error", () => {
-      clearTimeout(timer);
-      resolve({ code: null, stderr });
-    });
-  });
+/**
+ * One bounded `schist sync pull`. runCommand runs it in its own process group
+ * and signals the whole group on timeout, so no git-fetch/git-rebase grandchild
+ * is left holding .git/index.lock. stderr is read only to spot a usage error.
+ */
+function runPrereadPull(vaultRoot: string, extraArgs: string[], timeoutMs: number): Promise<SyncCommandOutcome> {
+  return runCommand(
+    schistCliBin("schist"),
+    ["--vault", vaultRoot, "sync", "pull", ...extraArgs],
+    { cwd: vaultRoot, timeoutMs, capture: true },
+  );
 }
 
 async function isSpokeVault(vaultRoot: string): Promise<boolean> {
@@ -1823,10 +1844,11 @@ function isAclRejection(outcome: SyncCommandOutcome): boolean {
 
 /**
  * Mirrors `PULL_AUTOSTASH_CONFLICT_PREFIX` in `cli/schist/git_ops.py` (pinned
- * by a parity test). `schist sync pull` uses `git pull --rebase --autostash`;
- * when the rebase succeeds but the user's stashed edits will not re-apply,
- * the CLI saves them in the git stash, resets the tree, and fails with this
- * line. Its text says "conflict", so isRebaseConflict would misreport a
+ * by a parity test). `schist sync pull` fetches the write branch, then runs
+ * `git rebase --no-autostash`, or `--autostash` when asked (sync_retry's
+ * opt-in). With it, when the rebase succeeds but the stashed edits will not
+ * re-apply, the CLI saves them in the git stash, resets the tree, and fails
+ * with this line. Its text says "conflict", so isRebaseConflict would misreport a
  * COMPLETED rebase as a rebase conflict — test this first.
  */
 export const PULL_AUTOSTASH_CONFLICT_PREFIX =
@@ -2344,6 +2366,69 @@ export async function sync_retry(
 }
 
 /**
+ * The shared first half of a cursor-paginated read: hash the query, then either
+ * decode the presented cursor and check it belongs to this query, or apply the
+ * identical-query refusal. `queryHash` binds a cursor to its query: a mismatch
+ * is CURSOR_QUERY_MISMATCH, distinct from CURSOR_INVALID_SIGNATURE (HMAC
+ * failure, the secret rotated on restart; see #112).
+ *
+ * Tools that page over the vault index pass its ingest generation (#90), read
+ * before the query runs: a commit between pages rebuilds the DB and reorders
+ * OFFSET rows, so it must make the cursor stale. search_memory passes none.
+ *
+ * Synchronous, so that a caller with no await of its own checks the refusal and
+ * records the query without another request running in between.
+ *
+ * `issue` records the query and returns the next cursor. Call it only when the
+ * page was capped (#114): refusing to repeat a fully served query would block a
+ * legitimate re-read and save nothing.
+ */
+function openPage(
+  tool: string,
+  vaultRoot: string,
+  args: { cursor?: string },
+  owner: string,
+  opts: { generation?: string; verboseEnabled?: boolean },
+): { error: ToolError } | { offset: number; issue: (nextOffset: number) => string } {
+  const ch = canonicalizeQueryHash(args as Record<string, unknown>, owner);
+  if (!ch.ok) return { error: ch.error };
+  const queryHash = ch.queryHash;
+  const generation = opts.generation;
+  // vaultRoot is part of the LRU key (#113) so multi-vault deployments don't
+  // see one vault's refusal block another vault's identical query.
+  const lru = { tool, queryHash, owner, vaultRoot, verboseEnabled: opts.verboseEnabled ?? false };
+
+  let offset = 0;
+  if (typeof args.cursor === "string" && args.cursor.length > 0) {
+    const d = decodeCursor(args.cursor, tool, generation);
+    if (!d.ok) return { error: d.error };
+    if (d.queryHash !== queryHash) {
+      return {
+        error: {
+          error: "CURSOR_QUERY_MISMATCH",
+          message: "cursor was issued for a different query — restart pagination from page 1",
+        },
+      };
+    }
+    offset = d.offset;
+  } else {
+    const refusal = checkRefusal(lru);
+    if (refusal.refuse) return { error: refusal.error };
+  }
+
+  return {
+    offset,
+    // recordIssued runs before issueCursor, which is pure and cannot throw. If
+    // it ever becomes fallible, flip these two so the LRU is not left with a
+    // phantom record.
+    issue: (nextOffset: number) => {
+      recordIssued(lru);
+      return issueCursor({ tool, queryHash, offset: nextOffset, generation });
+    },
+  };
+}
+
+/**
  * search_notes tool handler. Runs the cursor pipeline:
  *
  *   canonicalizeQueryHash → (cursor decode + binding OR identical-query
@@ -2376,9 +2461,9 @@ export async function search_notes(
     };
   }
 
-  // Step 1: canonicalizeQueryHash. resolveActiveOwner threads per-call
-  // `args.owner` first (sqlite-reader's scope=inherit resolution order),
-  // then env (NAME → ID → ""). Unified across all 5 cursor handlers via #115.
+  // resolveActiveOwner threads per-call `args.owner` first (sqlite-reader's
+  // scope=inherit resolution order), then env (NAME → ID → ""). Unified across
+  // all 5 cursor handlers via #115.
   const activeOwner = resolveActiveOwner(args.owner);
   // #483: tags are stored normalized (no leading #), so filter on the same form.
   let filterTags: string[] | undefined;
@@ -2389,52 +2474,17 @@ export async function search_notes(
   }
   // #936: hash the tags the SQL runs with, so `#foo` and `foo` are one query
   // for cursor binding and the identical-query refusal.
-  const ch = canonicalizeQueryHash(
-    (filterTags !== undefined ? { ...args, tags: filterTags } : args) as Record<string, unknown>,
+  const page = openPage(
+    TOOL_NAME,
+    vaultRoot,
+    filterTags !== undefined ? { ...args, tags: filterTags } : args,
     activeOwner,
+    { generation: await vaultGeneration(vaultRoot) },
   );
-  if (!ch.ok) return ch.error;
-  const queryHash = ch.queryHash;
+  if ("error" in page) return page.error;
+  const { offset } = page;
 
-  // Step 2: Cursor decoding + queryHash binding check. Spec: "Cursor binding
-  // to queryHash" — current call's computed queryHash MUST equal the cursor's
-  // encoded queryHash. Mismatch → CURSOR_QUERY_MISMATCH (distinct from
-  // CURSOR_INVALID_SIGNATURE, which is HMAC-fail = secret rotated on restart).
-  // Ingest generation for cursor staleness (#90): a commit between pages
-  // rebuilds the vault DB and reorders OFFSET rows. Resolve once for both
-  // decode (reject a cursor from an older generation) and issue.
-  const generation = await vaultGeneration(vaultRoot);
-  let offset = 0;
-  let consumingCursor = false;
-  if (typeof args.cursor === "string" && args.cursor.length > 0) {
-    const d = decodeCursor(args.cursor, TOOL_NAME, generation);
-    if (!d.ok) return d.error;
-    if (d.queryHash !== queryHash) {
-      return {
-        error: "CURSOR_QUERY_MISMATCH",
-        message: "cursor was issued for a different query — restart pagination from page 1",
-      };
-    }
-    offset = d.offset;
-    consumingCursor = true;
-  }
-
-  // Step 3: Identical-query refusal (only when no cursor was presented).
-  // verboseEnabled is always false here — search_notes has no verbose mode.
-  // vaultRoot is part of the LRU key (#113) so multi-vault deployments don't
-  // see one vault's refusal block another vault's identical query.
-  if (!consumingCursor) {
-    const refusal = checkRefusal({
-      tool: TOOL_NAME,
-      queryHash,
-      owner: activeOwner,
-      vaultRoot,
-      verboseEnabled: false,
-    });
-    if (refusal.refuse) return refusal.error;
-  }
-
-  // Step 4: SQL fetch with limit + 1 to detect hasMore. Default 20, cap 100.
+  // Fetch limit + 1 to detect hasMore. Default 20, cap 100.
   // validateLimit (#108) handles non-numeric / NaN / fractional / out-of-range.
   const effectiveLimit = validateLimit(args.limit, 20, 100);
 
@@ -2456,31 +2506,8 @@ export async function search_notes(
   const hasMore = rows.length > effectiveLimit;
   const pageRows = hasMore ? rows.slice(0, effectiveLimit) : rows;
 
-  // Step 5: Cursor issuance + recordIssued. Carve-out (#114): only fires
-  // when this page was capped — an identical query that returned <= the
-  // requested limit has no next page to capture, so refusing the same query
-  // again would prevent legitimate re-reads with no UX benefit. Spec intent
-  // is "blind retries that would burn context are refused"; a fully-served
-  // query isn't a blind retry.
-  let cursor: string | undefined;
-  if (hasMore) {
-    recordIssued({
-      tool: TOOL_NAME,
-      queryHash,
-      owner: activeOwner,
-      vaultRoot,
-      verboseEnabled: false,
-    });
-    cursor = issueCursor({
-      tool: TOOL_NAME,
-      queryHash,
-      offset: offset + effectiveLimit,
-      generation,
-    });
-  }
-
   const response: SearchNotesResponse = { results: pageRows };
-  if (cursor !== undefined) response.cursor = cursor;
+  if (hasMore) response.cursor = page.issue(offset + effectiveLimit);
   return response;
 }
 
@@ -2566,6 +2593,13 @@ export async function get_note(
         message: "Note path resolves outside the vault (symlink?)",
       } satisfies ToolError;
     }
+    // A symlink must not lead a note path into git's or schist's directory.
+    if (inReservedDir(realRoot, realTarget)) {
+      return {
+        error: "PATH_TRAVERSAL",
+        message: "Note path resolves into .git or .schist (symlink?)",
+      } satisfies ToolError;
+    }
 
     let content: string;
     try {
@@ -2577,7 +2611,6 @@ export async function get_note(
       return normalizeError(e, "INGEST_ERROR");
     }
 
-    const { parseNote } = await import("./markdown-parser.js");
     const { metadata, body, connections, connectionsProblem } = parseNote(content);
     const meta = metadata as Record<string, unknown>;
     const warning = connectionsWarning(connectionsProblem);
@@ -2963,20 +2996,8 @@ export async function create_note(
     // (produce the note, attach a warning to the response), flip this
     // early-return into a syncWarning accumulator entry alongside the
     // existing one. One branch to change — keep it that way.
-    const acl = loadVaultAcl(vaultRoot);
-    if (acl !== null) {
-      const scope = deriveScope(relPath);
-      const aclIdentity = resolveAclIdentity(owner);
-      if (!canWrite(acl, aclIdentity, scope)) {
-        return {
-          error: "ACL_DENIED",
-          message:
-            `Identity '${aclIdentity}' is not granted write access to scope ` +
-            `'${scope}' by vault.yaml. Hub push would reject this write. ` +
-            `Ask the hub admin to extend your write grant.`,
-        } satisfies ToolError;
-      }
-    }
+    const denied = aclDenial(loadVaultAcl(vaultRoot), owner, relPath);
+    if (denied !== null) return denied;
 
     const metadata: Record<string, unknown> = {
       title: args.title,
@@ -3036,10 +3057,9 @@ export async function create_note(
     // Always-fire even on dedup'd writes: triggerSpokePush is the SOLE spoke→hub
     // mechanism (no git hook handles it), so gating it on `committed` would
     // silently strand any catch-up push for previously-failed sync attempts.
-    // triggerIngestion follows suit for symmetry; cost is negligible and the
-    // alternative (stale SQLite if an external editor mutated the vault between
-    // commits) is worse than a redundant spawn.
-    triggerIngestion(vaultRoot);
+    // Ingestion is skipped only when the post-commit hook has already indexed
+    // this commit (see ingestUnlessIndexed).
+    await ingestUnlessIndexed(vaultRoot, result, [relPath]);
     triggerSpokePush(vaultRoot);
 
     // Surface any pending sync-failure sentinel. Typically catches PRIOR
@@ -3143,20 +3163,8 @@ export async function create_concept(
     }
 
     const relPath = `${conceptDir}/${args.slug}.md`;
-    const acl = loadVaultAcl(vaultRoot);
-    if (acl !== null) {
-      const scope = deriveScope(relPath);
-      const aclIdentity = resolveAclIdentity(owner);
-      if (!canWrite(acl, aclIdentity, scope)) {
-        return {
-          error: "ACL_DENIED",
-          message:
-            `Identity '${aclIdentity}' is not granted write access to scope ` +
-            `'${scope}' by vault.yaml. Hub push would reject this write. ` +
-            `Ask the hub admin to extend your write grant.`,
-        } satisfies ToolError;
-      }
-    }
+    const denied = aclDenial(loadVaultAcl(vaultRoot), owner, relPath);
+    if (denied !== null) return denied;
 
     const metadata: Record<string, unknown> = {
       title: args.title,
@@ -3181,7 +3189,7 @@ export async function create_concept(
       throw e;
     }
 
-    triggerIngestion(vaultRoot);
+    await ingestUnlessIndexed(vaultRoot, result, [relPath]);
     triggerSpokePush(vaultRoot);
 
     const syncWarning = await readSyncWarning(vaultRoot);
@@ -3261,20 +3269,8 @@ export async function add_connection(
     // #155: ACL check — mirror create_note's guard. args.source is the
     // vault-relative path; scope derivation uses the same rule as
     // pre_receive.py:derive_scope on the hub.
-    const acl = loadVaultAcl(vaultRoot);
-    if (acl !== null) {
-      const scope = deriveScope(args.source);
-      const aclIdentity = resolveAclIdentity(owner);
-      if (!canWrite(acl, aclIdentity, scope)) {
-        return {
-          error: "ACL_DENIED",
-          message:
-            `Identity '${aclIdentity}' is not granted write access to scope ` +
-            `'${scope}' by vault.yaml. Hub push would reject this write. ` +
-            `Ask the hub admin to extend your write grant.`,
-        } satisfies ToolError;
-      }
-    }
+    const denied = aclDenial(loadVaultAcl(vaultRoot), owner, args.source);
+    if (denied !== null) return denied;
 
     const conn = { target: args.target, type: args.type, context: args.context };
     const connLine = buildConnectionLine(conn);
@@ -3294,7 +3290,7 @@ export async function add_connection(
       (current) => insertConnectionLine(current, connLine),
     );
 
-    triggerIngestion(vaultRoot);
+    await ingestUnlessIndexed(vaultRoot, result, [args.source]);
     triggerSpokePush(vaultRoot);
 
     // Surface pending sync-failure sentinel — see create_note for the
@@ -3583,9 +3579,8 @@ async function soleConceptClaimant(vaultRoot: string, id: string, slug: string, 
         const inside = path.relative(realRoot, target);
         // `..arch` is a directory name, not a step out of the vault.
         if (inside === "" || inside === ".." || inside.startsWith(".." + path.sep) || path.isAbsolute(inside)) continue;
-        const parts = inside.split(path.sep);
-        if (parts.includes(".git") || parts.includes(".schist")) continue;
-        keyPath = parts.join("/");
+        if (inReservedDir(realRoot, target)) continue;
+        keyPath = inside.split(path.sep).join("/");
         // A link to the note being deleted only aliases it.
         if (keyPath === id) continue;
         // ingest cannot read a directory and skips it.
@@ -3776,18 +3771,8 @@ export async function delete_note(
     // path; same scope derivation the hub's pre_receive uses.
     const acl = loadVaultAcl(vaultRoot);
     const aclIdentity = acl !== null ? resolveAclIdentity(owner) : "";
-    if (acl !== null) {
-      const scope = deriveScope(args.id);
-      if (!canWrite(acl, aclIdentity, scope)) {
-        return {
-          error: "ACL_DENIED",
-          message:
-            `Identity '${aclIdentity}' is not granted write access to scope ` +
-            `'${scope}' by vault.yaml. Hub push would reject this write. ` +
-            `Ask the hub admin to extend your write grant.`,
-        } satisfies ToolError;
-      }
-    }
+    const aclDenied = aclDenial(acl, owner, args.id);
+    if (aclDenied !== null) return aclDenied;
 
     // Inbound edges from the graph index. Surfaced for refusal, or repaired on
     // cascade. The index can lag a freshly-written note (see inboundEdges doc);
@@ -4004,7 +3989,7 @@ export async function delete_note(
       } : undefined,
     );
 
-    triggerIngestion(vaultRoot);
+    await ingestUnlessIndexed(vaultRoot, result, result.repaired, [args.id]);
     triggerSpokePush(vaultRoot);
 
     const syncWarning = await readSyncWarning(vaultRoot);
@@ -4173,20 +4158,8 @@ export async function update_note(
       return { error: "PATH_TRAVERSAL", message: "Note path resolves outside the vault (symlink?)" } satisfies ToolError;
     }
 
-    const acl = loadVaultAcl(vaultRoot);
-    if (acl !== null) {
-      const scope = deriveScope(args.id);
-      const aclIdentity = resolveAclIdentity(owner);
-      if (!canWrite(acl, aclIdentity, scope)) {
-        return {
-          error: "ACL_DENIED",
-          message:
-            `Identity '${aclIdentity}' is not granted write access to scope ` +
-            `'${scope}' by vault.yaml. Hub push would reject this write. ` +
-            `Ask the hub admin to extend your write grant.`,
-        } satisfies ToolError;
-      }
-    }
+    const denied = aclDenial(loadVaultAcl(vaultRoot), owner, args.id);
+    if (denied !== null) return denied;
 
     // Build the new content from the note's FRESH on-disk state, read inside
     // the write lock (see updateNote). Computing it here from `existing` (read
@@ -4234,7 +4207,7 @@ export async function update_note(
       (parseNote(current).metadata.title as string) || args.id;
     const result = await updateNote(vaultRoot, args.id, commitTitle, owner, transform);
 
-    triggerIngestion(vaultRoot);
+    await ingestUnlessIndexed(vaultRoot, result, [args.id]);
     triggerSpokePush(vaultRoot);
 
     const syncWarning = await readSyncWarning(vaultRoot);
@@ -4279,40 +4252,15 @@ export async function list_concepts(
   }
   // #936: hash the tags the SQL runs with, so `#foo` and `foo` are one query
   // for cursor binding and the identical-query refusal.
-  const ch = canonicalizeQueryHash(
-    (filterTags !== undefined ? { ...args, tags: filterTags } : args) as Record<string, unknown>,
+  const page = openPage(
+    TOOL_NAME,
+    vaultRoot,
+    filterTags !== undefined ? { ...args, tags: filterTags } : args,
     activeOwner,
+    { generation: await vaultGeneration(vaultRoot) },
   );
-  if (!ch.ok) return ch.error;
-  const queryHash = ch.queryHash;
-
-  // Ingest generation for cursor staleness (#90); see search_notes.
-  const generation = await vaultGeneration(vaultRoot);
-  let offset = 0;
-  let consumingCursor = false;
-  if (typeof args.cursor === "string" && args.cursor.length > 0) {
-    const d = decodeCursor(args.cursor, TOOL_NAME, generation);
-    if (!d.ok) return d.error;
-    if (d.queryHash !== queryHash) {
-      return {
-        error: "CURSOR_QUERY_MISMATCH",
-        message: "cursor was issued for a different query — restart pagination from page 1",
-      };
-    }
-    offset = d.offset;
-    consumingCursor = true;
-  }
-
-  if (!consumingCursor) {
-    const refusal = checkRefusal({
-      tool: TOOL_NAME,
-      queryHash,
-      owner: activeOwner,
-      vaultRoot,
-      verboseEnabled: false,
-    });
-    if (refusal.refuse) return refusal.error;
-  }
+  if ("error" in page) return page.error;
+  const { offset } = page;
 
   const effectiveLimit = validateLimit(args.limit, 50, 200);
 
@@ -4332,15 +4280,7 @@ export async function list_concepts(
   if (hasMore) concepts = concepts.slice(0, effectiveLimit);
 
   const response: ListConceptsResponse = { concepts };
-  if (hasMore) {
-    recordIssued({ tool: TOOL_NAME, queryHash, owner: activeOwner, vaultRoot, verboseEnabled: false });
-    response.cursor = issueCursor({
-      tool: TOOL_NAME,
-      queryHash,
-      offset: offset + effectiveLimit,
-      generation,
-    });
-  }
+  if (hasMore) response.cursor = page.issue(offset + effectiveLimit);
 
   return response;
 }
@@ -4369,46 +4309,16 @@ export async function query_graph(
 ): Promise<QueryGraphResponse | ToolError> {
   const TOOL_NAME = "query_graph" as const;
 
-  // Step 1: canonicalizeQueryHash. resolveActiveOwner (#115) unifies the
-  // env chain across all 5 cursor handlers; NAME → ID → "" for consistency.
-  // query_graph has no per-call owner arg (the tool schema doesn't expose
-  // one) so resolveActiveOwner is called with no argument.
+  // query_graph has no per-call owner arg (the tool schema doesn't expose one)
+  // so resolveActiveOwner is called with no argument (#115).
   const activeOwner = resolveActiveOwner();
-  const ch = canonicalizeQueryHash(args as Record<string, unknown>, activeOwner);
-  if (!ch.ok) return ch.error;
-  const queryHash = ch.queryHash;
+  const page = openPage(TOOL_NAME, vaultRoot, args, activeOwner, {
+    generation: await vaultGeneration(vaultRoot),
+  });
+  if ("error" in page) return page.error;
+  const { offset } = page;
 
-  // Step 2: Cursor decoding + queryHash binding check.
-  // Ingest generation for cursor staleness (#90); see search_notes.
-  const generation = await vaultGeneration(vaultRoot);
-  let offset = 0;
-  let consumingCursor = false;
-  if (typeof args.cursor === "string" && args.cursor.length > 0) {
-    const d = decodeCursor(args.cursor, TOOL_NAME, generation);
-    if (!d.ok) return d.error;
-    if (d.queryHash !== queryHash) {
-      return {
-        error: "CURSOR_QUERY_MISMATCH",
-        message: "cursor was issued for a different query — restart pagination from page 1",
-      };
-    }
-    offset = d.offset;
-    consumingCursor = true;
-  }
-
-  // Step 3: Identical-query refusal (only when no cursor was presented).
-  if (!consumingCursor) {
-    const refusal = checkRefusal({
-      tool: TOOL_NAME,
-      queryHash,
-      owner: activeOwner,
-      vaultRoot,
-      verboseEnabled: false,
-    });
-    if (refusal.refuse) return refusal.error;
-  }
-
-  // Step 4: SQL fetch with limit + 1 to detect hasMore. Default 100, cap 1000.
+  // Fetch limit + 1 to detect hasMore. Default 100, cap 1000.
   const effectiveLimit = validateLimit(args.limit, 100, 1000);
 
   let result: { columns: string[]; rows: unknown[][]; rowCount: number };
@@ -4424,30 +4334,12 @@ export async function query_graph(
   const hasMore = result.rowCount > effectiveLimit;
   const pageRows = hasMore ? result.rows.slice(0, effectiveLimit) : result.rows;
 
-  // Step 5: Cursor issuance + recordIssued (carve-out #114: only on hasMore).
-  let cursor: string | undefined;
-  if (hasMore) {
-    recordIssued({
-      tool: TOOL_NAME,
-      queryHash,
-      owner: activeOwner,
-      vaultRoot,
-      verboseEnabled: false,
-    });
-    cursor = issueCursor({
-      tool: TOOL_NAME,
-      queryHash,
-      offset: offset + effectiveLimit,
-      generation,
-    });
-  }
-
   const response: QueryGraphResponse = {
     columns: result.columns,
     rows: pageRows,
     rowCount: pageRows.length,
   };
-  if (cursor !== undefined) response.cursor = cursor;
+  if (hasMore) response.cursor = page.issue(offset + effectiveLimit);
   return response;
 }
 
@@ -4797,56 +4689,23 @@ export async function search_memory(
 ): Promise<SearchMemoryResponse | ToolError> {
   const TOOL_NAME = "search_memory" as const;
 
-  // Step 1: parseVerbose. Reject INVALID_ARG before any SQL or canonicalize work.
+  // parseVerbose first: reject INVALID_ARG before any SQL or canonicalize work.
   const v = parseVerbose(args.verbose);
   if ("error" in v) return v.error;
   const verboseEnabled = v.enabled;
   const verboseReason: string | undefined = v.enabled ? v.reason : undefined;
 
-  // Step 2: canonicalizeQueryHash. resolveActiveOwner (#115) unifies the
-  // env chain across all 5 cursor handlers; NAME → ID → "". search_memory
-  // has no per-call owner arg (the `args.owner` is a FILTER on entries,
-  // not the caller identity — see schema).
+  // search_memory has no per-call owner arg (`args.owner` is a FILTER on
+  // entries, not the caller identity — see schema). Its table is never rebuilt
+  // by ingest, so its cursors carry no generation. The verbose-newly-set bypass
+  // of the refusal is enforced inside checkRefusal: false→true bypasses,
+  // true→true and true→false remain refused.
   const activeOwner = resolveActiveOwner();
-  const ch = canonicalizeQueryHash(args as Record<string, unknown>, activeOwner);
-  if (!ch.ok) return ch.error;
-  const queryHash = ch.queryHash;
+  const page = openPage(TOOL_NAME, vaultRoot, args, activeOwner, { verboseEnabled });
+  if ("error" in page) return page.error;
+  const { offset } = page;
 
-  // Step 3: Cursor decoding + queryHash binding check.
-  // Binding policy: current call's computed queryHash MUST equal the cursor's
-  // encoded queryHash. Mismatch → CURSOR_QUERY_MISMATCH (distinct from
-  // CURSOR_INVALID_SIGNATURE which is HMAC-fail; see #112 for the disambiguation).
-  let offset = 0;
-  let consumingCursor = false;
-  if (typeof args.cursor === "string" && args.cursor.length > 0) {
-    const d = decodeCursor(args.cursor, TOOL_NAME);
-    if (!d.ok) return d.error;
-    if (d.queryHash !== queryHash) {
-      return {
-        error: "CURSOR_QUERY_MISMATCH",
-        message: "cursor was issued for a different query — restart pagination from page 1",
-      };
-    }
-    offset = d.offset;
-    consumingCursor = true;
-  }
-
-  // Step 4: Identical-query refusal (only when no cursor was presented).
-  // The verbose-newly-set bypass is enforced inside checkRefusal — false→true
-  // bypasses, true→true and true→false remain refused (spec line 145 + the
-  // PR 2 protocol unit tests at protocol/cursor.test.ts).
-  if (!consumingCursor) {
-    const refusal = checkRefusal({
-      tool: TOOL_NAME,
-      queryHash,
-      owner: activeOwner,
-      vaultRoot,
-      verboseEnabled,
-    });
-    if (refusal.refuse) return refusal.error;
-  }
-
-  // Step 5: SQL fetch with limit + 1 to detect hasMore. Default 50, cap 200.
+  // Fetch limit + 1 to detect hasMore. Default 50, cap 200.
   const effectiveLimit = validateLimit(args.limit, 50, 200);
 
   let rows: import("./types.js").MemoryEntry[];
@@ -4867,37 +4726,14 @@ export async function search_memory(
   const hasMore = rows.length > effectiveLimit;
   const pageRows = hasMore ? rows.slice(0, effectiveLimit) : rows;
 
-  // Step 6: Snippet vs full content. Default response carries a 200-cp
+  // Snippet vs full content. Default response carries a 200-cp
   // snippet; verbose mode returns the full content. snippetContent preserves
   // the original string when it fits (no decompose/recompose round-trip).
   const entries = verboseEnabled
     ? pageRows
     : pageRows.map(r => ({ ...r, content: snippetContent(r.content) }));
 
-  // Step 7: Cursor issuance + recordIssued (only when this page was capped).
-  // recordIssued's verboseEnabled is the state of THIS call (the call that
-  // issued the cursor) — checkRefusal compares it to the next call's state.
-  let cursor: string | undefined;
-  if (hasMore) {
-    // recordIssued runs before issueCursor. issueCursor is pure (HMAC + base64
-    // encoding of a known-good payload) and cannot throw under normal
-    // operation. If a future implementer makes issueCursor fallible, flip
-    // these two so the LRU isn't left with a phantom record.
-    recordIssued({
-      tool: TOOL_NAME,
-      queryHash,
-      owner: activeOwner,
-      vaultRoot,
-      verboseEnabled,
-    });
-    cursor = issueCursor({
-      tool: TOOL_NAME,
-      queryHash,
-      offset: offset + effectiveLimit,
-    });
-  }
-
-  // Step 8: Verbose audit log + frequency tracker.
+  // Verbose audit log + frequency tracker.
   let verboseNote: string | undefined;
   // The verboseReason !== undefined check is defensive — when v.enabled is
   // true, parseVerbose guarantees v.reason is a string. Keeping the explicit
@@ -4914,10 +4750,10 @@ export async function search_memory(
   }
 
   const response: SearchMemoryResponse = { entries };
-  if (cursor !== undefined) response.cursor = cursor;
+  if (hasMore) response.cursor = page.issue(offset + effectiveLimit);
   if (verboseNote !== undefined) response.verboseNote = verboseNote;
 
-  // Step 9: zero-hit diagnosis (#563). Only for an empty FIRST page of a
+  // Zero-hit diagnosis (#563). Only for an empty FIRST page of a
   // multi-term query — a later page legitimately runs out of rows, and that
   // is not a mystery worth explaining. See diagnoseZeroHits for the incident.
   if (entries.length === 0 && offset === 0 && typeof args.query === "string" && args.query.trim()) {

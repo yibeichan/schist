@@ -23,7 +23,7 @@ from unittest.mock import patch
 
 import pytest
 
-from schist import git_ops
+from schist import git_ops, sync
 
 
 class _FakeProc:
@@ -225,9 +225,9 @@ def test_current_branch_returns_empty_on_timeout():
         assert git_ops.current_branch("/tmp/vault") == ""
 
 
-def test_pull_rebase_fails_fast_when_branch_unknown():
-    """#325: '' as refspec makes `git pull --rebase origin ''` silently rebase
-    onto the remote's default-branch HEAD (exit 0) — it must never reach git."""
+def test_pull_fails_fast_when_branch_unknown():
+    """#325: '' as a refspec can silently resolve to the remote's default
+    branch (exit 0) — neither the fetch nor the rebase step may pass it on."""
     calls = []
 
     def _branch_stalls_rest_records(*args, **kwargs):
@@ -238,11 +238,14 @@ def test_pull_rebase_fails_fast_when_branch_unknown():
         return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
 
     with patch("schist.git_ops.subprocess.run", side_effect=_branch_stalls_rest_records):
-        ok, msg = git_ops.pull_rebase("/tmp/vault")
+        fetched_ok, _out, fetched = sync._fetch_before_pull("/tmp/vault")
+        ok, msg = git_ops.rebase_onto_fetched("/tmp/vault", fetched_branch=fetched)
 
+    assert (fetched_ok, fetched) == (True, None)
     assert ok is False
     assert "Could not determine current branch" in msg
-    assert not any("pull" in argv for argv in calls), "git pull must not run with an empty refspec"
+    assert not any("fetch" in argv or "rebase" in argv for argv in calls), \
+        "git must not run with an empty refspec"
 
 
 def test_push_fails_fast_when_branch_unknown():
@@ -432,31 +435,28 @@ def test_setup_sparse_checkout_timeout_mid_sequence():
 
 
 # ---------------------------------------------------------------------------
-# pull_rebase cleanup-abort bounds (#321)
+# rebase cleanup-abort bounds (#321)
 # ---------------------------------------------------------------------------
 
 
-def test_pull_rebase_abort_bounded_and_abort_timeout_keeps_pull_error():
-    """#321: the best-effort `rebase --abort` after a failed pull carries a
-    timeout, and its own stall must not mask the original pull failure."""
+def test_rebase_abort_bounded_and_abort_timeout_keeps_rebase_error():
+    """#321: the best-effort `rebase --abort` after a failed rebase carries a
+    timeout, and its own stall must not mask the original failure."""
     abort_calls = []
 
-    def _pull_fails_abort_stalls(*args, **kwargs):
+    def _rebase_fails_abort_stalls(*args, **kwargs):
         argv = args[0]
         if argv[1] == "branch":
             return subprocess.CompletedProcess(argv, 0, stdout="main\n", stderr="")
-        if argv[1] == "rev-parse":
-            # pull_rebase's pre-pull refs/stash probe (autostash): no stash.
-            return subprocess.CompletedProcess(argv, 1, stdout="", stderr="")
-        if argv[1] == "pull":
+        if argv[1] == "rebase" and "--abort" not in argv:
             return subprocess.CompletedProcess(
                 argv, 1, stdout="", stderr="CONFLICT (content): Merge conflict in a.md"
             )
         abort_calls.append((argv, kwargs.get("timeout")))
         raise subprocess.TimeoutExpired(cmd=argv, timeout=kwargs.get("timeout"))
 
-    with patch("schist.git_ops.subprocess.run", side_effect=_pull_fails_abort_stalls):
-        ok, msg = git_ops.pull_rebase("/tmp/vault")
+    with patch("schist.git_ops.subprocess.run", side_effect=_rebase_fails_abort_stalls):
+        ok, msg = git_ops.rebase_onto_fetched("/tmp/vault")
 
     assert ok is False
     assert "CONFLICT" in msg
@@ -466,8 +466,8 @@ def test_pull_rebase_abort_bounded_and_abort_timeout_keeps_pull_error():
     assert timeout is not None and timeout > 0
 
 
-def test_pull_rebase_timeout_then_abort_timeout_does_not_raise():
-    """Pull stalls AND the cleanup abort stalls — still a clean (False, msg)."""
+def test_rebase_timeout_then_abort_timeout_does_not_raise():
+    """Rebase stalls AND the cleanup abort stalls — still a clean (False, msg)."""
     def _all_stall_except_branch(*args, **kwargs):
         argv = args[0]
         if argv[1] == "branch":
@@ -475,10 +475,11 @@ def test_pull_rebase_timeout_then_abort_timeout_does_not_raise():
         raise subprocess.TimeoutExpired(cmd=argv, timeout=kwargs.get("timeout"))
 
     with patch("schist.git_ops.subprocess.run", side_effect=_all_stall_except_branch):
-        ok, msg = git_ops.pull_rebase("/tmp/vault")
+        ok, msg = git_ops.rebase_onto_fetched("/tmp/vault")
 
     assert ok is False
     assert "timed out" in msg
+    assert git_ops.PULL_ABORT_FAILED_MARKER in msg
 
 
 # ---------------------------------------------------------------------------
@@ -944,7 +945,8 @@ def _fake_git(tmp_path, monkeypatch, fail: str = ""):
 # (id, call, subcommand that fails, expected ok)
 _NON_UTF8_CASES = [
     ("push", lambda v: git_ops.push(v), "push", False),
-    ("pull_rebase", lambda v: git_ops.pull_rebase(v), "pull", False),
+    ("fetch_origin", lambda v: git_ops.fetch_origin(v, "main"), "fetch", False),
+    ("rebase_onto_fetched", lambda v: git_ops.rebase_onto_fetched(v), "rebase", False),
     ("commit_fails", lambda v: git_ops.commit(v, "m"), "commit", False),
     ("commit_ok_reads_head_sha", lambda v: git_ops.commit(v, "m"), "", True),
     ("stage_scope_files", lambda v: git_ops.stage_scope_files(v, "research"), "add", False),
@@ -965,17 +967,17 @@ def test_non_utf8_git_output_returns_a_tuple_not_a_traceback(
 
 
 def test_non_utf8_pull_abort_after_timeout_does_not_raise(tmp_path, monkeypatch):
-    """The `rebase --abort` in pull_rebase's TimeoutExpired branch decodes too."""
+    """The `rebase --abort` in the TimeoutExpired branch decodes too."""
     vault = _fake_git(tmp_path, monkeypatch, "rebase")
     real_run = subprocess.run
 
     def run(cmd, *a, **kw):
-        if cmd[:2] == ["git", "pull"]:
+        if cmd[:2] == ["git", "rebase"] and "--abort" not in cmd:
             raise subprocess.TimeoutExpired(cmd, 60)
         return real_run(cmd, *a, **kw)
 
     monkeypatch.setattr(git_ops.subprocess, "run", run)
-    ok, _output = git_ops.pull_rebase(vault)
+    ok, _output = git_ops.rebase_onto_fetched(vault)
     assert ok is False
 
 

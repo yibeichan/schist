@@ -29,6 +29,11 @@ project boundaries.
 | Ownership | one file per user, shared across every schist MCP invocation |
 | Relation to vault DB | independent — the vault SQLite at `<vault>/.schist/schist.db` is a separate file and is rebuilt on every commit; the memory DB is never touched by ingestion |
 
+A database at a default path is made readable by its owner only, also when
+`SCHIST_MEMORY_DB` names that path. A database anywhere else, including one
+the default path links to, keeps its group access, so it can be shared
+through a Unix group; access for other users is removed.
+
 To silo a single project's memory, set `SCHIST_MEMORY_DB` to a
 project-specific path in that project's MCP config. The default is shared
 because that is the valuable case — silo-by-default would defeat the

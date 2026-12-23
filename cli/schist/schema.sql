@@ -2,8 +2,8 @@
 -- NEVER the source of truth. Disposable. Delete and re-ingest anytime.
 
 -- Journal mode (WAL, or rollback under SCHIST_NO_WAL) is set by
--- _ingest_into() BEFORE this script runs, so the DROP/CREATE phase below
--- executes in the mode the deployment asked for. See #254.
+-- _ingest_into() BEFORE this script runs (#254). The script runs inside that
+-- function's transaction, together with the rows: no COMMIT or PRAGMA here.
 
 DROP TABLE IF EXISTS docs_fts;
 DROP TABLE IF EXISTS paper_metadata;
@@ -101,11 +101,8 @@ CREATE INDEX idx_pm_bibtex ON paper_metadata(bibtex_key);
 
 -- ── MCP-written side table (survives commit-path rebuilds) ────────────────
 -- `concept_aliases` is written by the MCP `add_concept_alias` tool. It uses
--- CREATE TABLE IF NOT EXISTS and is NOT in the DROP list above, so on the
--- commit-path rebuild (post-commit hook re-runs ingest.py on the existing
--- DB) its rows survive. On the spoke-pull path (`_rebuild_index` in
--- `cli/schist/sync.py`), rows are copied forward from the backup by
--- `_preserve_side_tables` — see PR #24.
+-- CREATE TABLE IF NOT EXISTS and is NOT in the DROP list above, so its rows
+-- survive every rebuild, which runs on the existing DB.
 --
 -- `agent_memory` and `agent_state` intentionally do NOT live here. They use
 -- a separate database (`~/.openclaw/memory/agent-state.db` by default, or

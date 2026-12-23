@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import os
 import sqlite3
 from pathlib import Path
 from unittest.mock import patch
@@ -642,21 +643,50 @@ def test_fts_search_tag_underscore_is_not_a_wildcard() -> None:
     assert [row["id"] for row in rows] == ["notes/a.md"]
 
 
-def test_run_ingest_failure_removes_wal_siblings(tmp_path: Path) -> None:
-    """#254: a failed ingest must delete its -wal/-shm too, or the surviving
-    -wal is silently replayed into the next DB file created at this path."""
-    from schist.sqlite_query import _run_ingest
+def test_corrupt_index_takes_its_wal_siblings_with_it(tmp_path: Path) -> None:
+    """#254: a -wal left at the index path is silently replayed into the next
+    DB file created there, so it moves aside with the corrupt index."""
+    from schist.sqlite_query import _set_aside_corrupt_index
 
     db = tmp_path / "schist.db"
     for suffix in ("", "-wal", "-shm"):
         Path(f"{db}{suffix}").write_bytes(b"junk")
 
-    with patch("schist.ingest.ingest", side_effect=RuntimeError("boom")):
-        with pytest.raises(RuntimeError):
-            _run_ingest(str(tmp_path), str(db))
+    kept = _set_aside_corrupt_index(str(db))
 
     for suffix in ("", "-wal", "-shm"):
         assert not Path(f"{db}{suffix}").exists(), suffix
+        assert Path(f"{kept}{suffix}").read_bytes() == b"junk"
+
+
+def test_setting_aside_a_second_corrupt_index_keeps_the_first(tmp_path: Path) -> None:
+    from schist.sqlite_query import _set_aside_corrupt_index
+
+    db = tmp_path / "schist.db"
+    kept = []
+    for content in (b"first", b"second"):
+        db.write_bytes(content)
+        kept.append(Path(_set_aside_corrupt_index(str(db))))
+    assert [p.read_bytes() for p in kept] == [b"first", b"second"]
+
+
+def test_a_failed_set_aside_puts_the_files_back(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from schist.sqlite_query import _set_aside_corrupt_index
+
+    db = tmp_path / "schist.db"
+    for suffix in ("", "-wal", "-shm"):
+        Path(f"{db}{suffix}").write_bytes(b"junk")
+    real = os.rename
+
+    def flaky(src, dst):
+        if str(src) == str(db):
+            raise OSError("nfs hiccup")
+        real(src, dst)
+
+    monkeypatch.setattr(os, "rename", flaky)
+    with pytest.raises(OSError):
+        _set_aside_corrupt_index(str(db))
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["schist.db", "schist.db-shm", "schist.db-wal"]
 
 
 # ── #306: engine-level authorizer backstop ──────────────────────────────────
@@ -823,14 +853,15 @@ def test_run_ingest_locked_db_is_not_unlinked(tmp_path: Path) -> None:
         conn.close()
 
 
-def test_run_ingest_non_lock_failure_still_unlinks_artifact(tmp_path: Path) -> None:
-    """Non-contention failures keep the existing behavior: the partial DB is
-    a broken artifact and must be removed so the next get_db() rebuilds."""
+def test_run_ingest_non_lock_failure_keeps_the_previous_index(tmp_path: Path) -> None:
+    """Ingest is one transaction, so a failed one leaves a good index behind,
+    not an artifact to delete."""
     from schist.sqlite_query import _run_ingest
 
     vault, db_path = _vault_db(tmp_path)
     conn = sqlite3.connect(db_path)
     _create_required_tables(conn)
+    conn.execute("INSERT INTO docs VALUES ('d1')")
     conn.commit()
     conn.close()
 
@@ -838,7 +869,11 @@ def test_run_ingest_non_lock_failure_still_unlinks_artifact(tmp_path: Path) -> N
         with pytest.raises(ValueError):
             _run_ingest(str(vault), str(db_path))
 
-    assert not db_path.exists()
+    conn = sqlite3.connect(db_path)
+    try:
+        assert conn.execute("SELECT COUNT(*) FROM docs").fetchone()[0] == 1
+    finally:
+        conn.close()
 
 
 def test_get_db_heal_path_survives_concurrent_ingest_lock(tmp_path: Path) -> None:

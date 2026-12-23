@@ -18,6 +18,7 @@ import Database from "better-sqlite3";
 import { INDEX_SCHEMA_VERSION, memoryDbPath } from "../src/sqlite-reader.js";
 import { frontmatterLength, parseConnections, parseNote, isRoundTrippableTarget } from "../src/markdown-parser.js";
 import { localSchistWrapperScript, spawnHolder } from "./local-schist-bin.js";
+import { localIngestWrapperScript } from "./local-ingest-bin.js";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -1679,6 +1680,104 @@ describe("triggerIngestion — SCHIST_INGEST_BIN env override (#123)", () => {
   // Empty-string fallback to "schist-ingest" on PATH is not asserted here: a
   // PATH-stub test flaked on spawn lookup ordering with a globally-installed
   // schist-ingest on the dev machine.
+});
+
+describe("write tools skip ingestion the post-commit hook already did", () => {
+  let savedIngestBin: string | undefined;
+  let log: string;
+  beforeEach(async () => {
+    savedIngestBin = process.env.SCHIST_INGEST_BIN;
+    const stubDir = await fs.mkdtemp(path.join(os.tmpdir(), "stub-ingest-count-"));
+    createdDirs.add(stubDir);
+    log = path.join(stubDir, "spawns");
+    const bin = path.join(stubDir, "ingest");
+    await fs.writeFile(bin, `#!/bin/sh\necho spawned >> "${log}"\n`, { mode: 0o755 });
+    process.env.SCHIST_INGEST_BIN = bin;
+  });
+  afterEach(() => {
+    if (savedIngestBin === undefined) delete process.env.SCHIST_INGEST_BIN;
+    else process.env.SCHIST_INGEST_BIN = savedIngestBin;
+  });
+
+  const stampPath = ".schist/schist.db.ingested-head";
+
+  /** A vault whose post-commit hook is `script`, with $INGEST the real ingester. */
+  async function makeVault(script?: string) {
+    const vault = await makeTempVault();
+    if (script !== undefined) {
+      const ingest = path.join(path.dirname(log), "real-ingest");
+      await fs.writeFile(ingest, localIngestWrapperScript(path.resolve(__dirname, "..", "..")), { mode: 0o755 });
+      await execFile("git", ["config", "core.hooksPath", ".git/hooks"], { cwd: vault });
+      await fs.writeFile(
+        path.join(vault, ".git", "hooks", "post-commit"),
+        `#!/bin/sh\nINGEST='"${ingest}" --vault . --db .schist/schist.db'\nmkdir -p .schist\n${script}\n`,
+        { mode: 0o755 },
+      );
+    }
+    const config = await loadVaultConfig(vault);
+    const create = async (title: string) =>
+      await create_note(vault, { owner: TEST_AGENT, title, body: "body", directory: "notes" }, config) as { id: string };
+    return { vault, config, create };
+  }
+
+  const INDEX = 'eval "$INGEST"';
+
+  /** Spawns are detached: wait for the first, then give any extra one time to land. */
+  async function spawnCount(): Promise<number> {
+    const read = async () => (await fs.readFile(log, "utf-8").catch(() => "")).split("\n").filter(Boolean).length;
+    for (let i = 0; i < 100 && (await read()) === 0; i++) await new Promise((r) => setTimeout(r, 50));
+    await new Promise((r) => setTimeout(r, 500));
+    return read();
+  }
+
+  test("skips when the hook indexed the commit, and only then", async () => {
+    const { vault, create } = await makeVault(INDEX);
+    await create("Stamped");
+    expect((await fs.readFile(path.join(vault, stampPath), "utf-8")).trim())
+      .toBe((await execFile("git", ["rev-parse", "HEAD"], { cwd: vault })).stdout.trim());
+    await fs.rm(path.join(vault, ".git", "hooks", "post-commit"));
+    await create("Stale stamp");
+    // One spawn, from the second write: the first left none.
+    expect(await spawnCount()).toBe(1);
+  }, 60000);
+
+  test("spawns when there is no stamp", async () => {
+    const { create } = await makeVault();
+    await create("Unstamped");
+    expect(await spawnCount()).toBe(1);
+  }, 30000);
+
+  test("spawns when the stamp differs from the full commit SHA", async () => {
+    const { create } = await makeVault(`${INDEX}\ngit rev-parse --short HEAD > ${stampPath}`);
+    await create("Abbreviated");
+    expect(await spawnCount()).toBe(1);
+  }, 60000);
+
+  test("spawns when the hook's ingest stamped HEAD but could not read the note", async () => {
+    const { create } = await makeVault(`chmod 000 notes/*.md\n${INDEX}\nchmod 644 notes/*.md`);
+    await create("Unreadable");
+    expect(await spawnCount()).toBe(1);
+  }, 60000);
+
+  test("spawns when the stamp is current but a deleted note is still indexed", async () => {
+    const { vault, config, create } = await makeVault(INDEX);
+    const { id } = await create("Doomed");
+    await fs.writeFile(
+      path.join(vault, ".git", "hooks", "post-commit"),
+      `#!/bin/sh\ngit rev-parse HEAD > ${stampPath}\n`,
+    );
+    expect(await delete_note(vault, { owner: TEST_AGENT, id }, config)).toHaveProperty("deleted", true);
+    expect(await spawnCount()).toBe(1);
+  }, 60000);
+
+  test("spawns on a write that committed nothing", async () => {
+    const { vault, config, create } = await makeVault(INDEX);
+    const { id } = await create("Dedup");
+    await update_note(vault, { owner: TEST_AGENT, id, body: "same body" }, config);
+    const again = await update_note(vault, { owner: TEST_AGENT, id, body: "same body" }, config) as { updated: boolean };
+    expect(again.updated).toBe(false);
+    expect(await spawnCount()).toBe(1);
+  }, 60000);
 });
 
 describe("maybeSpokePull", () => {
@@ -5642,6 +5741,15 @@ describe("delete_note", () => {
       });
       expect((await cascadeX(vault, config)).repaired).toEqual([]);
       expect(await fs.readFile(path.join(vault, linkerId), "utf-8")).toBe(linkerText);
+    }, 30000);
+
+    it("a symlink into a .schist directory of another case is skipped, as ingest skips it", async () => {
+      const { vault, config, linkerId } = await claimantVault(async (v) => {
+        await fs.mkdir(path.join(v, "archive", ".Schist"), { recursive: true });
+        await fs.writeFile(path.join(v, "archive", ".Schist", "real.md"), "---\ntitle: R\nconcept: x\n---\nb\n");
+        await fs.symlink("../archive/.Schist/real.md", path.join(v, "notes", "alias.md"));
+      });
+      expect((await cascadeX(vault, config)).repaired).toEqual([linkerId]);
     }, 30000);
 
     it("a symlink to an in-vault file with another concept key does not block", async () => {

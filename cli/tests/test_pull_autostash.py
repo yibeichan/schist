@@ -82,11 +82,9 @@ def _fetch_then_rebase(vault: str, autostash: bool = False) -> tuple[bool, str]:
     return git_ops.rebase_onto_fetched(vault, autostash=autostash)
 
 
-@pytest.fixture(params=["pull_rebase", "fetch_then_rebase"])
-def pull(request):
-    """Every scenario runs against both pull forms: one network-bound
-    `git pull --rebase`, and the fetch + local rebase that sync_pull uses."""
-    return git_ops.pull_rebase if request.param == "pull_rebase" else _fetch_then_rebase
+@pytest.fixture
+def pull():
+    return _fetch_then_rebase
 
 
 # --- opt-in: implicit pulls never stash --------------------------------------

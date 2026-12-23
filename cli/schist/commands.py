@@ -20,6 +20,7 @@ from .ingest import (
     SchemaConfigError,
     _configured_content_roots,
     _ingest_into,
+    in_skipped_dir,
     ingested_head_path,
     is_indexed_path,
     _normalize_concept_slug,
@@ -65,7 +66,8 @@ def _reject_escaping_relpath(value: str, what: str):
 
 
 def _assert_resolves_inside_vault(vault_path: str, candidate_path: str, what: str):
-    """Fail unless candidate_path physically resolves inside the vault (#411).
+    """Fail unless candidate_path physically resolves inside the vault (#411)
+    and outside its .git and .schist.
 
     The textual pre-check above catches `..`/absolute escapes; this catches
     the physical one — a symlink inside the vault pointing outside it, which
@@ -86,6 +88,9 @@ def _assert_resolves_inside_vault(vault_path: str, candidate_path: str, what: st
             f'Error: {what} resolves outside the vault (symlink?)',
             file=sys.stderr,
         )
+        sys.exit(1)
+    if in_skipped_dir(Path(os.path.relpath(real_candidate, real_root))):
+        print(f'Error: {what} resolves into .git or .schist', file=sys.stderr)
         sys.exit(1)
 
 
@@ -786,6 +791,9 @@ def link(args, vault_path: str, db_path: str):
             file=sys.stderr,
         )
         sys.exit(1)
+    if not source_rel.endswith('.md'):
+        print(f'Error: source must be a .md note: {args.source}', file=sys.stderr)
+        sys.exit(1)
     source_path = os.path.join(vault_path, source_rel)
     if not os.path.exists(source_path):
         print(f'Error: source not found: {args.source}', file=sys.stderr)
@@ -798,6 +806,15 @@ def link(args, vault_path: str, db_path: str):
     # across the RMW AND the commit so each commit stages exactly its own
     # append (mirrors MCP holding its write mutex across the git commit).
     with _vault_write_lock(vault_path):
+        # A symlinked note is refused, as MCP add_connection does: the append
+        # would rewrite it as a regular file holding its target's content.
+        # Checked under the lock, so the file checked is the file rewritten.
+        if os.path.islink(source_path):
+            print(f'Error: source is a symlink; refusing to write through it: {args.source}',
+                  file=sys.stderr)
+            sys.exit(1)
+        # A parent directory may have been swapped since the check above.
+        _assert_resolves_inside_vault(vault_path, source_path, 'source')
         git_ops.require_clean_write_path(vault_path, source_rel)
         try:
             markdown_io.append_connection(source_path, args.link_type, args.target, args.context,

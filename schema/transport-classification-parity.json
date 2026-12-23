@@ -621,6 +621,13 @@
       "network": false,
       "mcp_class": "acl-rejected",
       "why": "a hub misconfiguration that refuses every push until an admin fixes it: not transient"
+    },
+    {
+      "name": "hub-refuses-history-rewrite",
+      "input": "remote: REJECTED: push updates refs this identity may not change\nremote:   - refs/heads/main: 'cluster-mario' may only fast-forward it, and the pushed commit does not contain the hub's current tip. Run `git pull --rebase`, then push without --force; only a '*' writer may rewrite history\nTo schist-hub:vault.git\n ! [remote rejected] main -> main (pre-receive hook declined)\nerror: failed to push some refs to 'schist-hub:vault.git'",
+      "network": false,
+      "mcp_class": "acl-rejected",
+      "why": "a refusal, not a clone that is merely behind: read as non-fast-forward it would start the automatic pull-rebase-push"
     }
   ]
 }
