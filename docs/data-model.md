@@ -158,8 +158,7 @@ fields without allowing new ones.
    explicit copy-forward migration — a version bump alone rebuilds every
    dropped table but silently keeps the survivor's old shape while stamping
    the new version. (Enforced structurally: parity tests pin the survivors
-   to schema.sql's DROP/CREATE layout and to sync.py's
-   `_SIDE_TABLE_COLUMNS`.)
+   to schema.sql's DROP/CREATE layout.)
 3. Fixes #339 (the `docs` drift) as a side effect, in the direction of the
    CLI's stricter set — a DB without `docs` is unusable for every read path.
    Hand-provisioned `.schist/ingest.py` hook copies must carry

@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+import sys
 import types
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -1182,9 +1183,7 @@ class TestRebuildIndexSideTablePreservation:
 
     def test_self_referential_alias_pruned_on_rebuild(self, tmp_path):
         """A legacy self-row (x→x) must not be copied back by the rebuild
-        path. ingest's self-row sweep runs BEFORE _preserve_side_tables, so
-        without the mirrored DELETE here the backup would reintroduce the row
-        on every spoke pull (#490/#495, one-sided-parity ladder)."""
+        path (#490/#495)."""
         import sqlite3
         from schist.sync import _rebuild_index
 
@@ -1227,7 +1226,7 @@ class TestRebuildIndexSideTablePreservation:
         assert rows == [("backprop", "backpropagation")]
 
     def test_rebuild_ok_with_no_prior_db(self, tmp_path):
-        """First rebuild (no backup) should succeed with no side-table data."""
+        """First rebuild (no previous index) should succeed with no side-table data."""
         import sqlite3
         from schist.sync import _rebuild_index
 
@@ -1252,9 +1251,9 @@ class TestRebuildIndexSideTablePreservation:
         finally:
             conn.close()
 
-    def test_rebuild_handles_missing_side_table_in_backup(self, tmp_path):
+    def test_rebuild_creates_a_missing_side_table(self, tmp_path):
         """Older DB format without `concept_aliases` should not crash the
-        rebuild — the missing table should be skipped silently."""
+        rebuild, which creates the missing table."""
         import sqlite3
         from schist.sync import _rebuild_index
 
@@ -1268,7 +1267,7 @@ class TestRebuildIndexSideTablePreservation:
         finally:
             conn.close()
 
-        # Rebuild should still succeed (missing table in backup is skipped)
+        # Rebuild should still succeed (the missing table is created)
         _rebuild_index(vault, db_path)
 
         # New DB should have the fresh (empty) concept_aliases table
@@ -1278,32 +1277,6 @@ class TestRebuildIndexSideTablePreservation:
             assert count == 0
         finally:
             conn.close()
-
-    def test_side_table_columns_list_is_complete(self, tmp_path):
-        """Guard test: if schema.sql adds a column to concept_aliases, the
-        hardcoded column list in sync.py must be updated too. This test
-        reads the actual schema from a fresh DB and compares against the
-        hardcoded list.
-        """
-        import sqlite3
-        from schist.sync import _SIDE_TABLE_COLUMNS
-
-        vault, db_path = _init_vault_with_schema(tmp_path)
-
-        conn = sqlite3.connect(db_path)
-        try:
-            for table, expected_cols in _SIDE_TABLE_COLUMNS.items():
-                rows = conn.execute(f"PRAGMA table_info({table})").fetchall()
-                actual_cols = tuple(r[1] for r in rows)
-                assert actual_cols == expected_cols, (
-                    f"{table}: schema.sql and sync.py disagree.\n"
-                    f"  schema.sql columns: {actual_cols}\n"
-                    f"  sync.py columns:    {expected_cols}\n"
-                    f"  Update _SIDE_TABLE_COLUMNS in cli/schist/sync.py."
-                )
-        finally:
-            conn.close()
-
 
 # ---------------------------------------------------------------------------
 # Seed-vault template — flat default + content-axis writes
@@ -1359,9 +1332,9 @@ class TestBuildStandaloneVault:
 
 
 class TestRebuildIndexWalSafety:
-    """#254 follow-up: _rebuild_index must move/delete the -wal/-shm siblings
-    with the main DB file, or a WAL DB whose close-checkpoint was blocked
-    (an MCP reader open at ingest-close time) silently loses its index."""
+    """#254 follow-up: a WAL DB whose close-checkpoint was blocked (an MCP
+    reader open at ingest-close time) keeps its whole index in the -wal, and a
+    rebuild must not lose it."""
 
     def test_aliases_survive_rebuild_when_index_lives_in_wal(self, tmp_path):
         import sqlite3
@@ -1410,112 +1383,6 @@ class TestRebuildIndexWalSafety:
         finally:
             conn.close()
         assert ("bp", "backpropagation") in rows
-        # No orphaned backup or sibling files left behind
-        assert not Path(f"{db_path}.bak").exists()
-        assert not Path(f"{db_path}.bak-wal").exists()
-
-    def test_failed_rebuild_restores_backup_without_replaying_stray_wal(self, tmp_path, capsys):
-        import sqlite3
-        from unittest.mock import patch as _patch
-        from schist.sync import _rebuild_index
-
-        vault, db_path = _init_vault_with_schema(tmp_path)
-        conn = sqlite3.connect(db_path)
-        old_docs = conn.execute("SELECT id FROM docs ORDER BY id").fetchall()
-        conn.close()
-
-        def poison_then_fail(vault_path, db):
-            # Mimic a rebuild that dies after ingest wrote at the live path
-            # (e.g. _preserve_side_tables raising): a fresh WAL DB whose data
-            # sits in its -wal file.
-            c = sqlite3.connect(db)
-            c.execute("PRAGMA journal_mode=WAL")
-            c.execute("CREATE TABLE junk (x)")
-            c.execute("INSERT INTO junk VALUES (1)")
-            c.commit()
-            # Leave the connection open so close-checkpointing can't fold the
-            # -wal back into the main file, then abandon it.
-            raise RuntimeError("boom after partial write")
-
-        with _patch("schist.sqlite_query._run_ingest", side_effect=poison_then_fail):
-            _rebuild_index(vault, db_path)
-
-        assert "index rebuild failed" in capsys.readouterr().err
-        conn = sqlite3.connect(db_path)
-        try:
-            docs = conn.execute("SELECT id FROM docs ORDER BY id").fetchall()
-            tables = {
-                r[0] for r in conn.execute(
-                    "SELECT name FROM sqlite_master WHERE type='table'"
-                ).fetchall()
-            }
-        finally:
-            conn.close()
-        assert docs == old_docs
-        assert "junk" not in tables, "failed ingest's -wal was replayed into the restored backup"
-        assert not Path(f"{db_path}.bak").exists()
-
-
-class TestMoveDbWithWalAtomicity:
-    """#254 /review finding: _move_db_with_wal must not leave a half-moved
-    set (a stray -wal at a path a fresh DB later reuses) if one rename fails."""
-
-    def test_partial_move_rolls_back_to_source(self, tmp_path, monkeypatch):
-        import schist.sync as sync
-
-        src = tmp_path / "schist.db"
-        dst = tmp_path / "schist.db.bak"
-        src.write_bytes(b"main")
-        Path(f"{src}-wal").write_bytes(b"wal")
-        Path(f"{src}-shm").write_bytes(b"shm")
-
-        real_rename = Path.rename
-
-        def flaky_rename(self, target):
-            # Fail specifically on the main-file move (siblings move first),
-            # so at least one sibling has already been renamed to dst.
-            if self == src:
-                raise OSError("simulated rename failure")
-            return real_rename(self, target)
-
-        monkeypatch.setattr(Path, "rename", flaky_rename)
-        with pytest.raises(OSError):
-            sync._move_db_with_wal(src, dst)
-        monkeypatch.undo()
-
-        # Everything rolled back to src; nothing orphaned at dst.
-        assert src.exists() and Path(f"{src}-wal").exists() and Path(f"{src}-shm").exists()
-        assert not dst.exists()
-        assert not Path(f"{dst}-wal").exists()
-        assert not Path(f"{dst}-shm").exists()
-
-    def test_rebuild_aborts_intact_when_backup_move_fails(self, tmp_path, monkeypatch, capsys):
-        import sqlite3
-        import schist.sync as sync
-
-        vault, db_path = _init_vault_with_schema(tmp_path)
-        conn = sqlite3.connect(db_path)
-        before = conn.execute("SELECT id FROM docs ORDER BY id").fetchall()
-        conn.close()
-
-        def always_fail(src, dst):
-            raise OSError("simulated backup failure")
-
-        monkeypatch.setattr(sync, "_move_db_with_wal", always_fail)
-        sync._rebuild_index(vault, db_path)
-        monkeypatch.undo()
-
-        # The ingest itself now succeeds into staging; it is the swap that
-        # cannot proceed once the backup move fails, so the warning names the
-        # swap rather than the rebuild.
-        assert "index swap skipped (backup failed)" in capsys.readouterr().err
-        conn = sqlite3.connect(db_path)
-        try:
-            after = conn.execute("SELECT id FROM docs ORDER BY id").fetchall()
-        finally:
-            conn.close()
-        assert after == before  # existing index left intact, not overwritten
-
 
 # ---------------------------------------------------------------------------
 # _run_git_cleanup timeouts (#321)
@@ -1866,12 +1733,8 @@ def test_rebuild_index_leaves_live_db_on_lock_contention(tmp_path, monkeypatch):
     never be clobbered by our rebuild — doing so lands the writer's commit in
     an unlinked inode and vanishes its index (#330).
 
-    The original form of this hazard is now unreachable: the rebuild builds
-    into a staging DB and no longer moves the live one aside, so there is no
-    window in which a writer can take over a vacated db_path and no stale
-    backup to restore over it. The guarantee still needs a test, so writer B
-    here owns db_path throughout and the assertion is that a lock-failed
-    rebuild leaves it exactly as B left it."""
+    Writer B owns db_path throughout; a rebuild that loses the lock must leave
+    it exactly as B left it."""
     import sqlite3
 
     from schist import sqlite_query as sq
@@ -1905,13 +1768,13 @@ def test_rebuild_index_leaves_live_db_on_lock_contention(tmp_path, monkeypatch):
     finally:
         conn.close()
 
-    # Live DB untouched; stale backup was NOT restored over it.
+    # Live DB untouched.
     assert rows == {"b-fresh"}
 
 
-def test_rebuild_index_restores_backup_on_non_lock_failure(tmp_path, monkeypatch):
-    """Complement: a genuine (non-lock) ingest failure still restores the
-    stale backup so the user keeps an index rather than none."""
+def test_rebuild_index_keeps_live_db_on_non_lock_failure(tmp_path, monkeypatch):
+    """Complement: after a genuine (non-lock) ingest failure the user keeps
+    the previous index rather than none, and the sync does not fail."""
     import sqlite3
 
     from schist import sqlite_query as sq
@@ -3712,66 +3575,94 @@ def test_lock_seconds_reject_non_finite_and_negative(value):
     assert cli_main._lock_hold_args(["--vault", "v", "lock", "hold", "--timeout", value]) is None
 
 
-def test_rebuild_keeps_live_index_readable_during_ingest(tmp_path, monkeypatch):
-    """The live index must stay queryable at db_path for the whole ingest.
+def _peek_mid_ingest(monkeypatch, on_note, name="zz-last.md"):
+    """Call `on_note()` when a real ingest reaches the note `name`, which sorts
+    last: the schema and every other note are written, nothing is committed."""
+    import schist.ingest as ingest_mod
 
-    Before the staging rebuild, `_rebuild_index` renamed db_path to .db.bak
-    and ingested into the live name, so for the length of the ingest every
-    reader that did not hold reindex_lock — notably the MCP server, which
-    opens the DB read-only on each call — opened either a missing file or a
-    schema-only DB and got an empty result set with no error. An empty
-    result is indistinguishable from "nothing matches", so a vault-wide
-    search silently returned nothing while the rebuild ran.
-    """
+    real = ingest_mod.paper_metadata_from_frontmatter
+
+    def hook(meta, rel):
+        if rel.name == name:
+            on_note()
+        return real(meta, rel)
+
+    monkeypatch.setattr(ingest_mod, "paper_metadata_from_frontmatter", hook)
+
+
+@pytest.mark.parametrize("no_wal", ["", "1"])
+@pytest.mark.parametrize("entry", ["commit", "pull"])
+def test_readers_keep_the_previous_index_during_a_rebuild(tmp_path, monkeypatch, entry, no_wal):
+    """While a rebuild runs, a reader must get the previous index: not a
+    missing file, not an error, and not emptied tables, whose zero rows read
+    as "nothing matches". Real ingest, through the commit path and the
+    spoke-pull path, in both journal modes. The notes add up to more than
+    SQLite's 2 MB page cache, so a spill in the middle is covered."""
     import sqlite3
 
-    from schist import sqlite_query as sq
-    from schist import sync as sync_mod
+    from schist.ingest import ingest
+    from schist.sync import _rebuild_index
 
-    db_path = tmp_path / "schist.db"
-    live = sqlite3.connect(db_path)
-    live.execute("CREATE TABLE docs (id TEXT PRIMARY KEY)")
-    live.execute("INSERT INTO docs VALUES ('live')")
-    live.commit()
-    live.close()
+    monkeypatch.setenv("SCHIST_NO_WAL", no_wal)
+    rebuild = ingest if entry == "commit" else _rebuild_index
+    vault = tmp_path / "vault"
+    (vault / "notes").mkdir(parents=True)
+    (vault / ".schist").mkdir()
+    db = vault / ".schist" / "schist.db"
+    for i in range(60):
+        (vault / "notes" / f"n{i:02}.md").write_text(f"---\ntitle: n{i}\n---\n\n" + f"word{i} text\n" * 6000)
+    (vault / "notes" / "zz-last.md").write_text("---\ntitle: last\n---\n\nBody.\n")
+    rebuild(str(vault), str(db))
+    (vault / "notes" / "a-added.md").write_text("---\ntitle: added\n---\n\nBody.\n")
 
-    seen: dict = {}
+    def count():
+        conn = sqlite3.connect(f"{db.as_uri()}?mode=ro", uri=True, timeout=0)
+        try:
+            return (conn.execute("SELECT count(*) FROM docs").fetchone()[0],
+                    conn.execute("SELECT count(*) FROM docs_fts WHERE docs_fts MATCH 'word1'").fetchone()[0],
+                    conn.execute("PRAGMA user_version").fetchone()[0])
+        finally:
+            conn.close()
 
-    def _peek_then_build(vault_path, dbp):
-        # What a concurrent reader sees at the live path mid-ingest.
-        seen["live_exists"] = db_path.exists()
-        if db_path.exists():
-            reader = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
-            try:
-                seen["live_rows"] = {r[0] for r in reader.execute("SELECT id FROM docs")}
-            except sqlite3.DatabaseError as e:
-                seen["live_rows"] = f"ERROR {e}"
-            finally:
-                reader.close()
-        # The rebuild must hand us a path that is not the live one.
-        seen["ingest_target_is_live"] = Path(dbp) == db_path
-        new = sqlite3.connect(dbp)
-        new.execute("CREATE TABLE docs (id TEXT PRIMARY KEY)")
-        new.execute("INSERT INTO docs VALUES ('rebuilt')")
-        new.commit()
-        new.close()
+    before = count()
+    assert before[:2] == (61, 1) and before[2] > 0
+    seen = []
+    _peek_mid_ingest(monkeypatch, lambda: seen.append(count()))
+    rebuild(str(vault), str(db))
 
-    monkeypatch.setattr(sq, "_run_ingest", _peek_then_build)
+    assert seen == [before]
+    assert count() == (62, 1, before[2])
 
-    sync_mod._rebuild_index(str(tmp_path / "vault"), str(db_path))
 
-    assert seen["ingest_target_is_live"] is False, "ingest still targets the live DB path"
-    assert seen["live_exists"] is True, "live index disappeared during the ingest"
-    assert seen["live_rows"] == {"live"}, f"reader saw {seen['live_rows']!r}, not the live index"
+def test_killed_rebuild_leaves_the_previous_index(tmp_path):
+    """SIGKILL in the middle of an ingest rolls back to the previous index."""
+    import signal
+    import sqlite3
+    import subprocess
 
-    # And the new index is in place once the rebuild returns.
-    after = sqlite3.connect(db_path)
+    vault, db, _ = _git_vault(tmp_path)
+    (vault / "notes" / "zz-last.md").write_text("---\ntitle: last\n---\n\nBody.\n")
+    code = (
+        "import os, signal, sys, schist.ingest as m\n"
+        "real = m.paper_metadata_from_frontmatter\n"
+        "def hook(meta, rel):\n"
+        "    if len(sys.argv) > 3 and rel.name == 'zz-last.md':\n"
+        "        os.kill(os.getpid(), signal.SIGKILL)\n"
+        "    return real(meta, rel)\n"
+        "m.paper_metadata_from_frontmatter = hook\n"
+        "m.ingest(sys.argv[1], sys.argv[2])\n"
+    )
+    run = [sys.executable, "-c", code, str(vault), str(db)]
+    subprocess.run(run, check=True, capture_output=True)
+    killed = subprocess.run([*run, "die"], capture_output=True)
+    assert killed.returncode == -signal.SIGKILL
+
+    conn = sqlite3.connect(db)
     try:
-        assert {r[0] for r in after.execute("SELECT id FROM docs")} == {"rebuilt"}
+        assert conn.execute("SELECT count(*) FROM docs").fetchone()[0] == 2
+        assert conn.execute("PRAGMA user_version").fetchone()[0] > 0
     finally:
-        after.close()
-    assert not (tmp_path / "schist.db.new").exists(), "staging file left behind"
-    assert not (tmp_path / "schist.db.bak").exists(), "backup left behind"
+        conn.close()
 
 
 def _git_vault(tmp_path: Path) -> tuple[Path, Path, str]:
@@ -3888,71 +3779,67 @@ class TestRebuildIndexKeepsLiveIndexOnRecoverableErrors:
     def _no_litter(db):
         assert [p.name for p in db.parent.iterdir() if ".new" in p.name or ".bak" in p.name] == []
 
-    @pytest.mark.parametrize("msg", ["disk I/O error", "database or disk is full",
-                                     "no such column: reason", "unable to open database file",
-                                     "database is locked"])
-    def test_operational_errors_keep_the_live_index(self, tmp_path, monkeypatch, msg):
+    @pytest.mark.parametrize("error", ["disk I/O error", "database or disk is full",
+                                       "no such column: reason", "database is locked", None])
+    @pytest.mark.parametrize("entry", ["_rebuild_index", "_run_ingest"])
+    def test_a_failure_mid_ingest_keeps_the_live_index(self, tmp_path, monkeypatch, entry, error):
         import sqlite3
-        from schist import sync as sync_mod
-
-        vault, db = self._seed(tmp_path)
-
-        def boom(*a, **k):
-            raise sqlite3.OperationalError(msg)
-
-        monkeypatch.setattr(sync_mod, "_preserve_side_tables", boom)
-        sync_mod._rebuild_index(str(vault), str(db))
-
-        assert self._aliases(db) == [("backprop",)]
-        self._no_litter(db)
-
-    def test_ingest_failure_cleans_every_staging_sidecar(self, tmp_path, monkeypatch):
         from schist import sqlite_query as sq
         from schist import sync as sync_mod
 
         vault, db = self._seed(tmp_path)
+        (vault / "notes" / "zz-last.md").write_text("---\ntitle: last\n---\n\nBody.\n")
+        exc = sqlite3.OperationalError(error) if error else KeyboardInterrupt()
 
-        def fail_after_litter(vault_path, dbp):
-            for suffix in ("", "-wal", "-shm", ".ingested-head", ".lock"):
-                Path(dbp + suffix).write_text("x")
-            raise RuntimeError("ingest blew up")
+        def boom():
+            raise exc
 
-        monkeypatch.setattr(sq, "_run_ingest", fail_after_litter)
-        sync_mod._rebuild_index(str(vault), str(db))
+        _peek_mid_ingest(monkeypatch, boom)
+        if entry == "_rebuild_index" and error:
+            sync_mod._rebuild_index(str(vault), str(db))  # warns, never raises
+        else:
+            with pytest.raises(type(exc)):
+                getattr(sync_mod if entry == "_rebuild_index" else sq, entry)(str(vault), str(db))
 
         assert self._aliases(db) == [("backprop",)]
+        conn = sqlite3.connect(db)
+        try:
+            assert conn.execute("SELECT count(*) FROM docs").fetchone()[0] == 3
+        finally:
+            conn.close()
         self._no_litter(db)
 
-    def test_backup_move_failure_keeps_the_live_index(self, tmp_path, monkeypatch):
-        from schist import sync as sync_mod
+    @pytest.mark.parametrize("damage", ["docs page", "fts config"])
+    def test_a_damaged_table_does_not_cost_the_aliases(self, tmp_path, capsys, damage):
+        import sqlite3
+        from schist.sync import _rebuild_index
 
         vault, db = self._seed(tmp_path)
+        conn = sqlite3.connect(db)
+        if damage == "fts config":
+            conn.execute("DELETE FROM docs_fts_config")
+            conn.commit()
+        page, size = conn.execute(
+            "SELECT rootpage, (SELECT page_size FROM pragma_page_size) "
+            "FROM sqlite_master WHERE name = 'docs'"
+        ).fetchone()
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        conn.close()
+        if damage == "docs page":
+            with open(db, "r+b") as f:
+                f.seek((page - 1) * size)
+                f.write(b"\xff" * size)
 
-        def boom(src, dst):
-            raise OSError("nfs hiccup")
+        _rebuild_index(str(vault), str(db))
 
-        monkeypatch.setattr(sync_mod, "_move_db_with_wal", boom)
-        sync_mod._rebuild_index(str(vault), str(db))
-
+        assert "corrupt" in capsys.readouterr().err
         assert self._aliases(db) == [("backprop",)]
-        self._no_litter(db)
-
-    def test_swap_failure_restores_the_previous_index(self, tmp_path, monkeypatch):
-        from schist import sync as sync_mod
-
-        vault, db = self._seed(tmp_path)
-        real = sync_mod._move_db_with_wal
-
-        def fail_staging_move(src, dst):
-            if src.name.endswith(".db.new"):
-                raise OSError("nfs hiccup")
-            real(src, dst)
-
-        monkeypatch.setattr(sync_mod, "_move_db_with_wal", fail_staging_move)
-        sync_mod._rebuild_index(str(vault), str(db))
-
-        assert self._aliases(db) == [("backprop",)]
-        self._no_litter(db)
+        conn = sqlite3.connect(db)
+        try:
+            assert conn.execute("SELECT count(*) FROM docs_fts WHERE docs_fts MATCH 'seed'").fetchone()[0] == 1
+        finally:
+            conn.close()
+        assert len([p for p in db.parent.iterdir() if ".db.bak." in p.name]) == 1
 
     @pytest.mark.parametrize("dirname", ["odd%20name", "odd?name#frag"])
     def test_corrupt_index_is_replaced_under_a_path_with_uri_characters(
