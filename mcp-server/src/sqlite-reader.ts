@@ -10,8 +10,8 @@ import { spawn, spawnSync } from "child_process";
 import { createRequire } from "module";
 import { fileURLToPath } from "url";
 import { load as yamlLoad } from "js-yaml";
-import type { SearchResult, Note, Concept, Connection, MemoryEntry, RecentMemoryEntry, AgentStateEntry, ConceptAlias } from "./types.js";
-import { CONNECTION_RE, parseConnections as parseConnectionsSync } from "./markdown-parser.js";
+import type { SearchResult, Note, Concept, MemoryEntry, RecentMemoryEntry, AgentStateEntry, ConceptAlias } from "./types.js";
+import { parseConnections as parseConnectionsSync } from "./markdown-parser.js";
 import { validateOwner } from "./agent-identity.js";
 import { noteIdShapeError } from "./note-id.js";
 
@@ -811,6 +811,29 @@ export function tryIndexedEdgeKeys(vaultRoot: string, source: string): Set<strin
 }
 
 /**
+ * Whether the index on disk has every note in `present` and none in `absent`.
+ * A raw read-only open, so asking never triggers a rebuild; false when the
+ * index cannot answer.
+ */
+export function indexHolds(vaultRoot: string, present: string[], absent: string[]): boolean {
+  try {
+    const db = new Database(path.join(vaultRoot, ".schist", "schist.db"), {
+      readonly: true,
+      fileMustExist: true,
+    });
+    try {
+      db.pragma("busy_timeout = 5000");
+      const row = db.prepare("SELECT 1 FROM docs WHERE id = ?");
+      return present.every((id) => row.get(id) !== undefined) && absent.every((id) => row.get(id) === undefined);
+    } finally {
+      db.close();
+    }
+  } catch {
+    return false;
+  }
+}
+
+/**
  * The subset of `slugs` that has a row in the index's concepts table (aliased
  * duplicates have rows of their own), or null when the index cannot answer.
  * Like tryIndexedEdgeKeys this is a raw read-only open, so a write that checks
@@ -1485,10 +1508,6 @@ export function searchMemory(opts: {
 }): MemoryEntry[] {
   const db = openMemoryDb();
   try {
-    // Expire TTL-based agent_state rows while we have the DB open
-    db.exec(`DELETE FROM agent_state WHERE ttl_hours IS NOT NULL AND
-      datetime(updated_at, '+' || ttl_hours || ' hours') < datetime('now')`);
-
     const limit = opts.limit ?? 50;
     const offset = opts.offset ?? 0;
     const params: unknown[] = [];
@@ -1635,12 +1654,17 @@ function rowToMemoryEntry(row: Record<string, unknown>): MemoryEntry {
   };
 }
 
+/** Drop expired agent_state rows: all of them, or the one a call is about to touch. */
+function purgeExpiredState(db: Database.Database, key?: string): void {
+  db.prepare(`DELETE FROM agent_state WHERE ttl_hours IS NOT NULL AND
+    datetime(updated_at, '+' || ttl_hours || ' hours') < datetime('now')
+    ${key === undefined ? "" : "AND key = ?"}`).run(...(key === undefined ? [] : [key]));
+}
+
 export function getAgentState(key: string): AgentStateEntry | null {
   const db = openMemoryDb();
   try {
-    // Expire stale TTL rows
-    db.exec(`DELETE FROM agent_state WHERE ttl_hours IS NOT NULL AND
-      datetime(updated_at, '+' || ttl_hours || ' hours') < datetime('now')`);
+    purgeExpiredState(db);
     const row = db.prepare("SELECT * FROM agent_state WHERE key = ?").get(key) as Record<string, unknown> | undefined;
     if (!row) return null;
     return {
@@ -1660,6 +1684,8 @@ export function setAgentState(key: string, value: unknown, owner: string, ttl_ho
   assertKeyPrefix(key, owner);
   const db = openMemoryDb();
   try {
+    // An expired row must not keep its old owner's claim on the key.
+    purgeExpiredState(db, key);
     const row = db.prepare(`
       INSERT INTO agent_state (key, value, owner, ttl_hours)
       VALUES (?, ?, ?, ?)
@@ -1686,6 +1712,7 @@ export function deleteAgentState(key: string, owner: string): { deleted: boolean
   assertKeyPrefix(key, owner);
   const db = openMemoryDb();
   try {
+    purgeExpiredState(db, key);
     const result = db.prepare("DELETE FROM agent_state WHERE key = ? AND owner = ?").run(key, owner);
     return { deleted: result.changes > 0 };
   } finally {
