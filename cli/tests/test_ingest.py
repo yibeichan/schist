@@ -963,6 +963,50 @@ def test_ingest_skips_symlinked_dir_outside_vault(tmp_path: Path) -> None:
     assert titles == {"Inside"}
 
 
+@pytest.mark.parametrize("excluded", [".GIT", ".Schist"])
+def test_ingest_skips_symlink_into_excluded_dir_in_any_case(tmp_path: Path, excluded: str) -> None:
+    """On a case-insensitive filesystem these name .git and .schist."""
+    from schist.ingest import ingest
+
+    vault = tmp_path / "vault"
+    (vault / excluded).mkdir(parents=True)
+    (vault / excluded / "config").write_text("---\ntitle: Internal\n---\n", encoding="utf-8")
+    _write_note(vault, "2026-07-07-real.md", "---\ntitle: Inside\n---\n\nBody.\n")
+    (vault / "notes" / "leak.md").symlink_to(vault / excluded / "config")
+    db = tmp_path / "schist.db"
+
+    ingest(str(vault), str(db))
+
+    conn = sqlite3.connect(db)
+    try:
+        titles = {row[0] for row in conn.execute("SELECT title FROM docs")}
+    finally:
+        conn.close()
+
+    assert titles == {"Inside"}
+
+
+def test_ingest_keeps_a_real_note_in_a_differently_cased_directory(tmp_path: Path) -> None:
+    """The any-case rule is for symlink targets; a note reached without one is
+    filtered by its own path, as before."""
+    from schist.ingest import ingest
+
+    vault = tmp_path / "vault"
+    (vault / "notes" / ".GIT").mkdir(parents=True)
+    (vault / "notes" / ".GIT" / "real.md").write_text("---\ntitle: Kept\n---\n", encoding="utf-8")
+    db = tmp_path / "schist.db"
+
+    ingest(str(vault), str(db))
+
+    conn = sqlite3.connect(db)
+    try:
+        titles = {row[0] for row in conn.execute("SELECT title FROM docs")}
+    finally:
+        conn.close()
+
+    assert titles == {"Kept"}
+
+
 def test_ingest_nonstring_title_and_topic_fall_back_to_filename(tmp_path: Path) -> None:
     """#352 (d5d4595 follow-up): non-string title/topic candidates must fall
     through to the filename-derived title without dropping the note or
@@ -2899,3 +2943,12 @@ def test_schema_is_read_as_utf8_under_an_ascii_locale(tmp_path):
     )
     assert result.returncode == 0, result.stderr
     assert db.exists()
+
+
+@pytest.mark.parametrize("case", json.loads(
+    (Path(__file__).resolve().parents[2] / "schema" / "reserved-dir-parity.json")
+    .read_text(encoding="utf-8")), ids=lambda c: ascii(c["path"]))
+def test_in_skipped_dir_matches_the_shared_parity_cases(case: dict) -> None:
+    from schist.ingest import in_skipped_dir
+
+    assert in_skipped_dir(Path(case["path"])) is case["reserved"]

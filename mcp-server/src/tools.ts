@@ -10,7 +10,7 @@ import { types as utilTypes } from "util";
 import { spawn } from "child_process";
 import { load as yamlLoad } from "js-yaml";
 import * as sqliteReader from "./sqlite-reader.js";
-import { writeNote, rewriteNote, updateNote, deleteNote, writeMutex, vaultLockWaitMs } from "./git-writer.js";
+import { writeNote, rewriteNote, updateNote, deleteNote, writeMutex, vaultLockWaitMs, inReservedDir } from "./git-writer.js";
 import { withVaultLock, VaultLockTimeout, VaultLockFailed } from "./vault-lock.js";
 import { PY_WHITESPACE, buildNote, buildConnectionLine, insertConnectionLine, parseNote, parseNoteForRewrite, frontmatterLength, hasNonYamlOpener, SLUG_WS_CHARS, containsLineBoundary, isRoundTrippableTarget, hasConnectionsHeading, trimConnectionWs, splitConnectionLines, normalizeNewlines, scanConnections, scanNoteConnections, connectionsProblemOf, verifyNoteConnections, isBlank, decodeNoteBytes, NoteDecodeError, ConnectionWriteError, FrontmatterSplitError, isIndexableConnectionType } from "./markdown-parser.js";
 import type { Connection } from "./types.js";
@@ -2593,6 +2593,13 @@ export async function get_note(
         message: "Note path resolves outside the vault (symlink?)",
       } satisfies ToolError;
     }
+    // A symlink must not lead a note path into git's or schist's directory.
+    if (inReservedDir(realRoot, realTarget)) {
+      return {
+        error: "PATH_TRAVERSAL",
+        message: "Note path resolves into .git or .schist (symlink?)",
+      } satisfies ToolError;
+    }
 
     let content: string;
     try {
@@ -3572,9 +3579,8 @@ async function soleConceptClaimant(vaultRoot: string, id: string, slug: string, 
         const inside = path.relative(realRoot, target);
         // `..arch` is a directory name, not a step out of the vault.
         if (inside === "" || inside === ".." || inside.startsWith(".." + path.sep) || path.isAbsolute(inside)) continue;
-        const parts = inside.split(path.sep);
-        if (parts.includes(".git") || parts.includes(".schist")) continue;
-        keyPath = parts.join("/");
+        if (inReservedDir(realRoot, target)) continue;
+        keyPath = inside.split(path.sep).join("/");
         // A link to the note being deleted only aliases it.
         if (keyPath === id) continue;
         // ingest cannot read a directory and skips it.

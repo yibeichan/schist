@@ -1351,11 +1351,52 @@ export function memoryDbPath(homeDir: string = os.homedir()): string {
   return canonical;
 }
 
+/** Drop the permission bits of a memory DB file that are not in `keep`; none
+ * is ever added, so a read-only file stays read-only. Best effort: a missing
+ * file or one owned by someone else must not break the memory tools. */
+function restrictMode(file: string, keep: number): void {
+  try {
+    fs.chmodSync(file, fs.statSync(file).mode & keep);
+  } catch {
+    // Not there, or not ours to change.
+  }
+}
+
+/** `file` with every symlink resolved; parts that do not exist yet are kept. */
+function realLocation(file: string): string {
+  try {
+    return fs.realpathSync(file);
+  } catch {
+    const parent = path.dirname(file);
+    return parent === file ? file : path.join(realLocation(parent), path.basename(file));
+  }
+}
+
+/** True when a resolved path is the default or legacy DB itself, not merely
+ * reached through it. The home directory may have two spellings. */
+function isDefaultMemoryDb(real: string): boolean {
+  const home = realLocation(os.homedir());
+  return [MEMORY_DB_RELPATH, LEGACY_MEMORY_DB_RELPATH]
+    .some((relPath) => real === path.join(home, ...relPath));
+}
+
 function openMemoryDb(): Database.Database {
   const dbPath = memoryDbPath();
   const dir = path.dirname(dbPath);
-  if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+  // A DB at a default path is private to its owner. One anywhere else may be
+  // group-shared on purpose, so only access for others is withheld there.
+  // The mode applies only to directories created here; existing ones are left.
+  if (!fs.existsSync(dir)) {
+    const mode = isDefaultMemoryDb(realLocation(dbPath)) ? 0o700 : 0o770;
+    fs.mkdirSync(dir, { recursive: true, mode });
+  }
   const db = new Database(dbPath);
+  // Resolved again now the file exists, so a symlink is followed: SQLite puts
+  // -wal and -shm beside the real file.
+  const real = realLocation(dbPath);
+  const keep = isDefaultMemoryDb(real) ? 0o600 : 0o770;
+  // Before the WAL pragma: SQLite gives a new -wal and -shm the DB's mode.
+  for (const suffix of ["", "-wal", "-shm"]) restrictMode(real + suffix, keep);
   db.pragma("journal_mode = WAL");
   db.pragma("busy_timeout = 5000");
   db.exec(MEMORY_SCHEMA);

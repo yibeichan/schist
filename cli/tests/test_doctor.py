@@ -6917,6 +6917,20 @@ def test_note_readability_finds_non_indexed_invalid_utf8_on_disk(tmp_path):
     assert check_note_readability(str(tmp_path)).status == "PASS"
 
 
+@pytest.mark.parametrize("excluded", [".git", ".GIT"])
+def test_note_checks_skip_a_link_into_an_excluded_directory(tmp_path, excluded):
+    """Doctor follows ingest, which reads no symlink target in .git or .schist."""
+    from schist.doctor import check_note_readability, check_paper_citation_metadata
+
+    (tmp_path / "schist.yaml").write_text("directories: [papers]\n")
+    (tmp_path / "papers").mkdir()
+    (tmp_path / excluded).mkdir()
+    (tmp_path / excluded / "bad").write_bytes(b"bad\xff")
+    (tmp_path / "papers" / "leak.md").symlink_to(tmp_path / excluded / "bad")
+    assert check_note_readability(str(tmp_path)).status == "PASS"
+    assert "leak.md" not in check_paper_citation_metadata(str(tmp_path)).message
+
+
 class TestCheckStaleAtomicTemps:
     """#448: WARN, never delete, on atomic-write temps orphaned in .schist/tmp."""
 

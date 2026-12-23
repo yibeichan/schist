@@ -24,6 +24,10 @@ Every push/pull failure gets exactly one class, in `PushFailureClass`
 | `spawn-failed` | The MCP couldn't even exec the `schist` binary (PATH/ENOENT) | No | **Never** | Pin `SCHIST_BIN`; `schist doctor` diagnoses this |
 | `other` | Hub diff inspection failed or no more specific class matched | No | Yes | Generic: `sync_retry` after checking `sync_status` |
 
+The hub's refusal of a history rewrite by an identity without `*` write is
+`acl-rejected`, not `non-fast-forward`: the automatic pull-rebase-push must not
+start for it.
+
 Two axes matter and they are NOT the same axis:
 
 - **Self-clearing** (`SELF_CLEARING_FAILURE_CLASSES`, `tools.ts`) — does the

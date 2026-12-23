@@ -472,6 +472,25 @@ function assertPathSafe(vaultRoot: string, relPath: string): void {
 }
 
 /**
+ * True when `realTarget` lies in git's or schist's own directory below
+ * `realRoot`, in any case. Those hold configuration and credentials, not notes.
+ * Both arguments are resolved paths, so a vault that itself sits under such a
+ * name is unaffected.
+ */
+export function inReservedDir(realRoot: string, realTarget: string): boolean {
+  return path.relative(realRoot, realTarget).split(path.sep)
+    // U+017F (long s) is the one non-ASCII letter Python's casefold maps into
+    // these names; toLowerCase leaves it.
+    .some((segment) => [".git", ".schist"].includes(segment.toLowerCase().replaceAll("\u017f", "s")));
+}
+
+function refuseReservedDir(realRoot: string, realTarget: string): void {
+  if (inReservedDir(realRoot, realTarget)) {
+    throw { error: "PATH_TRAVERSAL", message: "Write path resolves into .git or .schist (symlink?)" };
+  }
+}
+
+/**
  * Symlink-aware containment guard, run INSIDE the write lock AFTER the write
  * branch is checked out — the only point where the on-disk bytes at `relPath`
  * match what we're about to write to. A lexical / pre-checkout realpath check
@@ -521,6 +540,7 @@ async function assertExistingAncestryInside(vaultRoot: string, absDir: string): 
     if (real !== realRoot && !real.startsWith(realRoot + path.sep)) {
       throw { error: "PATH_TRAVERSAL", message: "Write path ancestor resolves outside vault root (symlinked dir?)" };
     }
+    refuseReservedDir(realRoot, real);
     return;
   }
 }
@@ -532,6 +552,7 @@ async function assertResolvesInside(vaultRoot: string, relPath: string): Promise
   if (realParent !== realRoot && !realParent.startsWith(realRoot + path.sep)) {
     throw { error: "PATH_TRAVERSAL", message: "Write path resolves outside vault root (symlinked dir?)" };
   }
+  refuseReservedDir(realRoot, path.join(realParent, path.basename(absPath)));
   try {
     const st = await fs.lstat(absPath);
     if (st.isSymbolicLink()) {
