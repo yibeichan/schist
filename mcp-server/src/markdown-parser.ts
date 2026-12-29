@@ -738,7 +738,7 @@ function quoteFlowHashtags(line: string): string {
  * parsing: only the text before frontmatterLength (python-frontmatter's
  * split, which ingest uses), and only when it is YAML. The body is never
  * changed. ingest.py patch_frontmatter_flow_hashtags is its twin. */
-function patchFrontmatterFlowHashtags(content: string): string {
+export function patchFrontmatterFlowHashtags(content: string): string {
   const offset = frontmatterLength(content);
   const head = content.slice(0, offset);
   let lead = 0;
