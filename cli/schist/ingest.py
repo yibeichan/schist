@@ -32,6 +32,10 @@ from frontmatter.default_handlers import BaseHandler as _FrontmatterBaseHandler
 TomlDecodeError = tomllib.TOMLDecodeError
 
 
+class UnclosedFrontmatterError(ValueError):
+    """See unclosed_scope_block."""
+
+
 class _TomlFrontmatterHandler(_FrontmatterBaseHandler):
     """Reads a `+++` TOML block with the standard library's tomllib.
 
@@ -631,16 +635,56 @@ def _delimiter_match(s: str, p: int, kind: str) -> int | None:
     return None if last_nl == -1 else last_nl
 
 
+# What may come before a frontmatter block: whitespace and byte order marks.
+# markdown-parser.ts frontmatterLength skips the same set.
+_FRONTMATTER_LEAD = PY_WHITESPACE + '\ufeff'
+
+# A line, or an entry of a one-line flow mapping, that sets `scope` in YAML,
+# TOML, or JSON.
+_SCOPE_KEY_RE = re.compile(
+    r'''(?:^|[{,])[ \t]*["']?scope["']?[ \t]*[:=]''', re.MULTILINE
+)
+
+
+def strip_leading_bom(text: str) -> str:
+    """Remove the byte order marks before the first other non-whitespace
+    character. python-frontmatter does not, and then reads no block behind
+    one."""
+    rest = text.lstrip(_FRONTMATTER_LEAD)
+    return text[:len(text) - len(rest)].replace('\ufeff', '') + rest
+
+
+def loads_frontmatter(text: str) -> 'frontmatter.Post':
+    """frontmatter.loads for a note file's text, as ingest reads it."""
+    return frontmatter.loads(strip_leading_bom(text))
+
+
+def unclosed_scope_block(text: str) -> bool:
+    """True when the note opens a frontmatter block that never closes and a
+    later line sets `scope`. No key of such a block is read, so the note would
+    be filed under its directory's default, which can be wider than the scope
+    it declares. Without such a line the text stays ordinary Markdown: a
+    first `---` is then a thematic break."""
+    s = normalize_newlines(text).lstrip(_FRONTMATTER_LEAD).rstrip(PY_WHITESPACE)
+    for kind in ('yaml', 'json', 'toml'):
+        first = _delimiter_match(s, 0, kind)
+        if first is not None:
+            return (note_body_offset(s) == 0
+                    and _SCOPE_KEY_RE.search(s, first) is not None)
+    return False
+
+
 def note_body_offset(text: str) -> int:
     """Index in `text` where the note body starts: just after the frontmatter's
     closing line. This is python-frontmatter's rule (what ingest parses
     metadata with), written out so markdown-parser.ts frontmatterLength can
     match it exactly: turn CRLF and CR into LF (as a text-mode file read
     does; ingest and the MCP server read note files that way, see
-    normalize_newlines), strip str.isspace() whitespace,
+    normalize_newlines), strip str.isspace() whitespace and, before the first
+    other character, byte order marks,
     detect YAML (`---`), then JSON (`{`), then TOML (`+++`) on the first line,
-    and close at the next boundary line. 0 when there is no frontmatter (a
-    BOM before `---` means none) or it is never closed (python-frontmatter
+    and close at the next boundary line. 0 when there is no frontmatter or it
+    is never closed (python-frontmatter
     then treats the whole text as the body). Unlike post.content, the body is
     not stripped, so a body that opens with an indented line keeps its
     indentation. schema/frontmatter-boundary-parity.json pins this in both
@@ -649,7 +693,7 @@ def note_body_offset(text: str) -> int:
     # CR alone becomes LF too (same length, so offsets map back as below).
     norm = normalize_newlines(text)
     lead = 0
-    while lead < len(norm) and norm[lead] in PY_WHITESPACE:
+    while lead < len(norm) and norm[lead] in _FRONTMATTER_LEAD:
         lead += 1
     end = len(norm)
     while end > lead and norm[end - 1] in PY_WHITESPACE:
@@ -933,7 +977,7 @@ def patch_frontmatter_flow_hashtags(content: str) -> str:
     markdown-parser.ts patchFrontmatterFlowHashtags is its twin."""
     offset = note_body_offset(content)
     head = content[:offset]
-    if not head.lstrip(PY_WHITESPACE).startswith('---'):
+    if not head.lstrip(_FRONTMATTER_LEAD).startswith('---'):
         return content
     lines = head.split('\n')
     patched_lines = [_quote_flow_hashtags(ln) for ln in lines]
@@ -1364,10 +1408,18 @@ def _ingest_into(conn: sqlite3.Connection, vault: Path, schema_path: Path) -> in
         try:
             raw_text = md_file.read_text(encoding='utf-8')
             patched_text = patch_frontmatter_flow_hashtags(raw_text)
-            post = frontmatter.loads(patched_text)
+            if unclosed_scope_block(patched_text):
+                # Fail closed, as for an invalid block.
+                raise UnclosedFrontmatterError(
+                    'the frontmatter block never closes, so its `scope` was not '
+                    'read; close the block, or remove the `scope` line if the '
+                    'text is ordinary Markdown'
+                )
+            parsed_text = strip_leading_bom(patched_text).strip()
+            post = frontmatter.loads(parsed_text)
             if (
-                _TOML_FENCE_RE.match(patched_text.strip())
-                and frontmatter.detect_format(patched_text.strip(), frontmatter.handlers) is None
+                _TOML_FENCE_RE.match(parsed_text)
+                and frontmatter.detect_format(parsed_text, frontmatter.handlers) is None
             ):
                 # python-frontmatter parses the stripped text, so detect on
                 # that (post.handler is detected on the unstripped text and

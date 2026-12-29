@@ -2254,6 +2254,14 @@ class TestReservedTagsAndStandardsDirectory:
         with pytest.raises(proposals_mod.ProposalError, match='standards are set only by rejecting'):
             store.approve(p['id'], runner=_never)
 
+    def test_approve_reads_a_standard_behind_a_byte_order_mark(self, vault, ro):
+        store = proposals_mod.ProposalStore(vault)
+        p = store.propose_link(ro, source='notes/sync.md', target='locking', type='supports', rationale='r')
+        (vault / 'notes' / 'sync.md').write_bytes(
+            b'\xef\xbb\xbf---\ntitle: Spoke sync\nstatus: draft\ntags: [standard, applies-to:notes]\n---\n\nSync.\n')
+        with pytest.raises(proposals_mod.ProposalError, match='standards are set only by rejecting'):
+            store.approve(p['id'], runner=_never)
+
     def test_approve_reads_the_source_file_not_only_the_index(self, vault, ro):
         # The note became a standard on disk and the index has not caught up.
         store = proposals_mod.ProposalStore(vault)

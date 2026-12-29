@@ -657,7 +657,7 @@ describe("write-path validation and normalization (#276/#302/#304)", () => {
   test.each([
     ["five-dash fences", "-----\ntitle: T\nconcepts: [c]\nsource_agent: a\n-----\nbody\n\n## Connections\n\n- extends: notes/a.md\n"],
     ["a leading blank line", "\n---\ntitle: T\nconcepts: [c]\n---\nbody\n"],
-    ["a BOM", "\uFEFF---\ntitle: T\n---\nbody\n"],
+    ["a BOM and a blank line", "\uFEFF\n---\ntitle: T\n---\nbody\n"],
   ])("update_note refuses a note that opens with %s, whose frontmatter ingest reads differently", async (_name, original) => {
     const vault = await makeTempVault();
     const config = await loadVaultConfig(vault);
@@ -6046,9 +6046,8 @@ describe("delete_note", () => {
     await expect(fs.access(path.join(vault, target.id))).rejects.toThrow();
   }, 30000);
 
-  it("cascade deletes when a linker opens with a BOM, from which ingest reads no frontmatter (#846)", async () => {
-    // Ingest reads no frontmatter from this note, so its index row holds no
-    // concept reference; stripConceptRefs must not refuse it as a split.
+  it("cascade deletes when a linker with no concept reference opens with a BOM (#846)", async () => {
+    // stripConceptRefs must not refuse this note as a split.
     const vault = await makeTempVault();
     const config = await loadVaultConfig(vault);
     const target = await create_note(
@@ -6246,7 +6245,7 @@ describe("delete_note", () => {
 
   it.each([
     ["-----\ntitle: Linker Split\nconcepts:\n  - machine-learning\n-----\n\nb\n", "refused"],
-    ["\uFEFF---\ntitle: Linker BOM\nconcepts:\n  - machine-learning\n---\n\nb\n", "unchanged"],
+    ["\uFEFF---\ntitle: Linker BOM\nconcepts:\n  - machine-learning\n---\n\nb\n", "repaired"],
   ])("cascade with a linker whose frontmatter ingest reads differently: %j is %s", async (linker, outcome) => {
     const vault = await makeTempVault();
     await fs.writeFile(
@@ -6280,14 +6279,14 @@ describe("delete_note", () => {
       expect(res.message).toContain(linkerId);
       expect(res.message).toMatch(/reads as body text/);
       expect(await fs.readFile(path.join(vault, conceptId), "utf-8")).toContain("Machine Learning");
+      expect(await fs.readFile(path.join(vault, linkerId), "utf-8")).toBe(linker);
     } else {
-      // Ingest reads no frontmatter behind a BOM, so there is no reference to
-      // strip, and the linker is left as it is.
+      // Ingest ignores the BOM and reads the reference, so it is removed.
       expect(res.error).toBeUndefined();
       expect(res.deleted).toBe(true);
-      expect(res.repaired ?? []).not.toContain(linkerId);
+      expect(res.repaired).toContain(linkerId);
+      expect(await fs.readFile(path.join(vault, linkerId), "utf-8")).toContain("concepts: []");
     }
-    expect(await fs.readFile(path.join(vault, linkerId), "utf-8")).toBe(linker);
   }, 30000);
 
   it("a failed delete rolls back only its own paths, preserving unrelated uncommitted edits (#119)", async () => {
@@ -7867,4 +7866,83 @@ describe("tomlLineMayClaimConcept: the word rule for non-header lines (#934)", (
     expect(performance.now() - start).toBeLessThan(200);
     expect(result).toBe(false);
   });
+});
+
+// #998: ingest skips a note whose frontmatter block never closes while a later
+// line sets scope. A successful write must not produce such a note.
+describe("update_note keeps a note that has no metadata indexable (#998)", () => {
+  const BODIES = [
+    '+++\nscope = "p"\n',
+    '{\n"scope": "p"\n',
+    "\n---\nscope: p\n",
+    "  ---\nscope: p\n",
+    "+++\n\nOur scope: is small\nf(a, scope=1)\n",
+    '\uFEFF+++\nscope = "p"\n',
+  ];
+
+  async function commitNote(vault: string, rel: string, text: string): Promise<void> {
+    await fs.mkdir(path.join(vault, "notes"), { recursive: true });
+    await fs.writeFile(path.join(vault, rel), text, "utf-8");
+    await execFile("git", ["add", rel], { cwd: vault });
+    await execFile("git", ["commit", "-m", "fixture"], { cwd: vault });
+  }
+
+  async function indexedIds(vault: string): Promise<string[]> {
+    const ingest = path.join(vault, "..", `${path.basename(vault)}-ingest`);
+    await fs.writeFile(ingest, localIngestWrapperScript(path.resolve(__dirname, "..", "..")), { mode: 0o755 });
+    await fs.mkdir(path.join(vault, ".schist"), { recursive: true });
+    const dbPath = path.join(vault, ".schist", "schist.db");
+    await execFile(ingest, ["--vault", vault, "--db", dbPath]);
+    await fs.rm(ingest);
+    const db = new Database(dbPath, { readonly: true });
+    try {
+      return (db.prepare("SELECT id FROM docs ORDER BY id").all() as { id: string }[]).map((r) => r.id);
+    } finally {
+      db.close();
+    }
+  }
+
+  test("a body that opens a block stays body text through update and add_connection", async () => {
+    const vault = await makeTempVault();
+    const config = await loadVaultConfig(vault);
+    const rels = BODIES.map((_body, i) => `notes/bare-${i}.md`);
+    const patched = "notes/patched.md";
+    for (const rel of rels) await commitNote(vault, rel, "hello\n");
+    await commitNote(vault, patched, `---\ntitle: t\n---\n${BODIES[0]}`);
+
+    const writes = [
+      ...rels.map((id, i) => ({ id, body: BODIES[i], args: { body: BODIES[i] } })),
+      // A patch that removes every key leaves the same metadata-less note.
+      { id: patched, body: BODIES[0], args: { frontmatter_patch: { title: null } } },
+    ];
+    for (const { id, body, args } of writes) {
+      const res = await update_note(vault, { owner: TEST_AGENT, id, ...args }, config) as { error?: string };
+      expect(res.error).toBeUndefined();
+      const written = await fs.readFile(path.join(vault, id), "utf-8");
+      expect(written).toBe(`---\n---\n${body}`);
+      expect(parseNote(written)).toMatchObject({ metadata: {}, body });
+
+      const again = await update_note(vault, { owner: TEST_AGENT, id, body }, config) as { error?: string };
+      expect(again.error).toBeUndefined();
+      expect(await fs.readFile(path.join(vault, id), "utf-8")).toBe(written);
+      const linked = await add_connection(
+        vault, { owner: TEST_AGENT, source: id, target: "notes/other.md", type: "extends" }, config,
+      ) as { error?: string };
+      expect(linked.error).toBeUndefined();
+    }
+    expect(await indexedIds(vault)).toEqual([...rels, patched].sort());
+  }, 60000);
+
+  test.each([
+    "{braces} at the start\n",
+    "Text first.\n\n---\nscope: p\n",
+    "++ not a fence\n",
+  ])("an ordinary body %j is written unchanged", async (body) => {
+    const vault = await makeTempVault();
+    const config = await loadVaultConfig(vault);
+    await commitNote(vault, "notes/plain.md", "hello\n");
+    const res = await update_note(vault, { owner: TEST_AGENT, id: "notes/plain.md", body }, config) as { error?: string };
+    expect(res.error).toBeUndefined();
+    expect(await fs.readFile(path.join(vault, "notes/plain.md"), "utf-8")).toBe(body);
+  }, 30000);
 });

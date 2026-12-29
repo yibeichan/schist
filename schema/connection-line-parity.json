@@ -2468,9 +2468,9 @@
       ]
     },
     {
-      "name": "BOM: no frontmatter, so its lines are body lines",
+      "name": "BOM before the frontmatter is ignored",
       "text": "\ufeff---\ntitle: t\n---\n## Connections\n- extends: note-a\n",
-      "body": "\ufeff---\ntitle: t\n---\n## Connections\n- extends: note-a",
+      "body": "## Connections\n- extends: note-a",
       "edges": [
         {
           "type": "extends",
@@ -2607,13 +2607,13 @@
     },
     {
       "name": "R4-1: the hashtag patch changes only the frontmatter (5)",
-      "text": "\ufeff---\ntitle: t\n## Connections\n- badtype: x \"[#a]\"\n## Other\n---\n",
-      "body": "\ufeff---\ntitle: t\n## Connections\n- badtype: x \"[#a]\"\n## Other\n---",
+      "text": "\ufeff---\ntags: [#a]\n---\n## Connections\n- badtype: x \"[#b]\"\n",
+      "body": "## Connections\n- badtype: x \"[#b]\"",
       "edges": [
         {
           "type": "badtype",
           "target": "x",
-          "context": "[#a]"
+          "context": "[#b]"
         }
       ]
     },

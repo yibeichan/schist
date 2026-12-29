@@ -7225,6 +7225,13 @@ class TestPaperCitationMetadata:
         self._note(tmp_path, "a.md", "doi: 10.1000/x\n", self.BLOCK)
         assert check_paper_citation_metadata(str(tmp_path)).status == "PASS"
 
+    def test_frontmatter_behind_a_byte_order_mark_is_read(self, tmp_path):
+        from schist.doctor import check_paper_citation_metadata
+        self._note(tmp_path, "a.md", "doi: 10.1000/x\n", self.BLOCK)
+        note = tmp_path / "papers" / "a.md"
+        note.write_bytes(b"\xef\xbb\xbf" + note.read_bytes())
+        assert check_paper_citation_metadata(str(tmp_path)).status == "PASS"
+
     def test_unrelated_yaml_block_is_not_flagged(self, tmp_path):
         from schist.doctor import check_paper_citation_metadata
         self._note(tmp_path, "a.md", "year: 2020\n",
