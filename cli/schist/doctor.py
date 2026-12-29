@@ -2183,7 +2183,7 @@ def _hub_hook_fix(hub: Path, hooks_dir: Optional[Path],
     out immediately and would not have helped if it had run.
 
     There is also no hub-hook reinstall command to point at: the hook is
-    written once by `schist init --hub` (sync.py). So say what the hook has to
+    written once by `schist init --hub-path` (sync.py). So say what the hook has to
     be, rather than naming a command that will not do it.
     """
     if error:
@@ -2203,7 +2203,7 @@ def _hub_hook_fix(hub: Path, hooks_dir: Optional[Path],
              f"'{configured}'), so the hook must be there." if configured else "")
     restore = (
         f"There is no hub-hook reinstall command — the hook is written only by "
-        f"`schist init --hub` — so restore {hook} as a python3 shim that execs "
+        f"`schist init --hub-path` — so restore {hook} as a python3 shim that execs "
         f"`schist.pre_receive` (PRE_RECEIVE_HOOK in cli/schist/sync.py)"
     )
     if empty:

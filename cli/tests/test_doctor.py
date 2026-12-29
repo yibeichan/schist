@@ -1056,7 +1056,7 @@ class TestCheckHubPreReceiveHook:
         true of every bare hub. So the old remedy named a command that errors
         out immediately and would not have helped if it ran. There is no
         hub-hook reinstall command at all; the hook is written once by
-        `schist init --hub`."""
+        `schist init --hub-path`."""
         hub = _real_bare_hub(tmp_path / "hub.git")
         for stale in (hub / "hooks").glob("pre-receive*"):
             stale.unlink()
@@ -1064,7 +1064,7 @@ class TestCheckHubPreReceiveHook:
         assert r.status == "FAIL"
         assert "hooks reinstall" not in (r.fix or ""), r.fix
         assert "--vault" not in (r.fix or ""), r.fix
-        assert "schist init --hub" in (r.fix or ""), r.fix
+        assert "schist init --hub-path" in (r.fix or ""), r.fix
 
     def test_unreadable_repo_is_not_reported_as_healthy(self, tmp_path):
         """`git config --get` exits 1 for "unset" and 128 for "I cannot read

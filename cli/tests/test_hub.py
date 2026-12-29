@@ -2,7 +2,7 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-"""Tests for `schist init --hub` (hub initialization)."""
+"""Tests for `schist init --hub-path` (hub initialization)."""
 
 from __future__ import annotations
 
