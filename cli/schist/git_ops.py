@@ -11,6 +11,7 @@ from pathlib import Path, PurePosixPath
 import signal
 import subprocess
 import threading
+import time
 
 # Decode git's output as UTF-8 and never raise on bytes that are not. These
 # calls sit on error paths whose output is only displayed or classified (a hub
@@ -392,6 +393,32 @@ HOOK_STALL_WARNING_PREFIX = "committed, but the post-commit hook stalled"
 # module-level so tests can shrink it.
 PUSH_TIMEOUT = 60
 
+# How long a group gets to exit after SIGTERM before SIGKILL, when the CLI is
+# itself being terminated. The MCP server sends the CLI SIGKILL 500 ms after its
+# SIGTERM, so this has to be well under that.
+TERMINATE_GRACE = 0.2
+
+
+def _stop_group_and_exit(proc: subprocess.Popen) -> None:
+    """End the child's process group, then die of SIGTERM ourselves.
+
+    SIGTERM first, because git then removes its own lock files; SIGKILL leaves
+    index.lock or a ref lock behind, which blocks later writes.
+    """
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)  # a second one must not cut this short
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)
+        deadline = time.monotonic() + TERMINATE_GRACE
+        while time.monotonic() < deadline:
+            proc.poll()  # reap the child: a zombie still counts as a member
+            os.killpg(proc.pid, 0)  # raises once the group is empty
+            time.sleep(0.01)
+        os.killpg(proc.pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        pass
+    signal.signal(signal.SIGTERM, signal.SIG_DFL)
+    os.kill(os.getpid(), signal.SIGTERM)
+
 
 def run_group_killable(
     cmd: list[str],
@@ -413,11 +440,44 @@ def run_group_killable(
     re-raised so callers keep their existing handling. Unlike plain run(),
     the re-raised exception carries NO partial output (.output/.stderr are
     None) — callers migrating from run() must not read them.
+
+    The child has its own session, so a signal sent to the caller's process
+    group does not reach it. While it runs, SIGTERM to this process therefore
+    stops the child's group first. That applies only in the main thread and
+    when nothing else has claimed SIGTERM.
     """
-    proc = subprocess.Popen(
-        cmd, cwd=cwd, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-        **_GIT_TEXT, start_new_session=True,
-    )
+    proc = None
+    terminated = False
+
+    def on_sigterm(signum, frame):
+        nonlocal terminated
+        if proc is None:  # Popen has not returned yet: act as soon as it has
+            terminated = True
+        else:
+            _stop_group_and_exit(proc)
+
+    handling = (threading.current_thread() is threading.main_thread()
+                and signal.getsignal(signal.SIGTERM) == signal.SIG_DFL)
+    if handling:
+        signal.signal(signal.SIGTERM, on_sigterm)
+    try:
+        proc = subprocess.Popen(
+            cmd, cwd=cwd, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            **_GIT_TEXT, start_new_session=True,
+        )
+        if terminated:
+            _stop_group_and_exit(proc)
+        return _communicate_or_kill_group(proc, cmd, timeout)
+    finally:
+        if handling:
+            signal.signal(signal.SIGTERM, signal.SIG_DFL)
+            if terminated:  # Popen itself failed
+                os.kill(os.getpid(), signal.SIGTERM)
+
+
+def _communicate_or_kill_group(
+    proc: subprocess.Popen, cmd: list[str], timeout: float,
+) -> subprocess.CompletedProcess:
     try:
         stdout, stderr = proc.communicate(timeout=timeout)
     except subprocess.TimeoutExpired:
