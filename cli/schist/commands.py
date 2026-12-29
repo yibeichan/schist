@@ -94,6 +94,23 @@ def _assert_resolves_inside_vault(vault_path: str, candidate_path: str, what: st
         sys.exit(1)
 
 
+def _refuse_agent_file(vault_path: str, rel_path: str, remedy: str):
+    """Exit before writing an agent-instruction file the hub would refuse from
+    this spoke. `rel_path` is judged as git would commit it: odd spellings
+    normalized and symlinked directories resolved.
+    """
+    from .writable import refused_agent_files
+    parent, name = os.path.split(os.path.normpath(rel_path))
+    committed = os.path.relpath(
+        os.path.join(os.path.realpath(os.path.join(vault_path, parent)), name),
+        os.path.realpath(vault_path),
+    )
+    if refused_agent_files(vault_path, [committed]):
+        print(f"Error: coding agents load '{committed}' as instructions, in any letter case, so "
+              f"the hub accepts it only from a '*' writer; {remedy}", file=sys.stderr)
+        sys.exit(1)
+
+
 # The CLI vault write lock moved to git_ops.vault_write_lock (#419): sync.py
 # stages+commits too, and every git-index user must take the same lock.
 _vault_write_lock = git_ops.vault_write_lock
@@ -458,6 +475,10 @@ def add(args, vault_path: str, db_path: str):
     today_str = date.today().isoformat()
     dest_dir = os.path.join(vault_path, directory)
     _assert_resolves_inside_vault(vault_path, dest_dir, 'directory')
+    # Only the directory can make a dated note an agent file, so a collision
+    # suffix added below does not change the answer.
+    _refuse_agent_file(vault_path, os.path.join(directory, f'{today_str}-{slug}.md'),
+                       'use another --dir')
     # exist_ok only suppresses EEXIST for a real directory — a regular file
     # or an in-vault-pointing DANGLING symlink at the path still raises
     # (#418). Refuse cleanly rather than create through/around the occupant.
@@ -689,11 +710,7 @@ def add_concept(args, vault_path: str, db_path: str):
         fm['tags'] = concept_tags
 
     rel_path = f'{directory}/{slug}.md'
-    from .writable import refused_agent_files
-    if refused_agent_files(vault_path, [rel_path]):
-        print(f"Error: coding agents load '{rel_path}' as instructions, in any letter case, so "
-              "the hub accepts it only from a '*' writer; use another slug", file=sys.stderr)
-        sys.exit(1)
+    _refuse_agent_file(vault_path, rel_path, 'use another slug')
     filepath = os.path.join(vault_path, rel_path)
     with git_ops.vault_write_lock(vault_path):
         if not os.path.lexists(filepath):
@@ -804,6 +821,7 @@ def link(args, vault_path: str, db_path: str):
         print(f'Error: source not found: {args.source}', file=sys.stderr)
         sys.exit(1)
     _assert_resolves_inside_vault(vault_path, source_path, 'source')
+    _refuse_agent_file(vault_path, source_rel, 'link from another note')
 
     # #412: append_connection is read → insert → whole-file rewrite; two
     # unserialized links on the same source both read the same base content
