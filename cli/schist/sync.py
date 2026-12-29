@@ -24,6 +24,7 @@ from .acl import ACLError, NAME_RE, parse_vault_data
 from .cli_constants import SCOPE_PREFIX_LEGACY_DEFAULT
 from .spoke_config import (
     SpokeConfig, SpokeConfigError, is_spoke, load_spoke_config, save_spoke_config,
+    spoke_config_path,
 )
 
 # The init-path seed `git push` executes the just-installed pre-receive hook
@@ -1380,6 +1381,11 @@ def sync_push(args, vault_path: str, db_path: str) -> None:
         if git_ops.has_uncommitted_changes(vault_path):
             print("Left uncommitted changes in place (--no-commit); "
                   "`schist sync push` commits them.")
+    elif not isinstance(config.scope, str):
+        # Staging is the one step that needs the scope as text.
+        print(f"Error: {spoke_config_path(vault_path)}: 'scope' must be a directory name "
+              "or 'global'", file=sys.stderr)
+        sys.exit(1)
     elif git_ops.has_uncommitted_changes(vault_path) or git_ops.ignored_scope_files(
         vault_path, config.scope
     )[0]:

@@ -15,7 +15,10 @@ SPOKE_CONFIG_FILE = ".schist/spoke.yaml"
 
 
 class SpokeConfigError(ValueError):
-    """spoke.yaml cannot be read as UTF-8 text."""
+    """spoke.yaml cannot be read, parsed, or lacks a required key.
+
+    The message is one line and names the file.
+    """
 
 
 @dataclass
@@ -35,12 +38,27 @@ def is_spoke(vault_path: str) -> bool:
 
 
 def load_spoke_config(vault_path: str) -> SpokeConfig:
+    """Load spoke.yaml, raising SpokeConfigError if it is unusable.
+
+    Value types are not checked here: the write check in writable.py needs only
+    `identity` and skips a config that fails to load.
+    """
     path = spoke_config_path(vault_path)
     try:
         with open(path, encoding="utf-8") as f:
             data = yaml.safe_load(f)
     except UnicodeDecodeError as e:
         raise SpokeConfigError(f"cannot read {path}: not UTF-8 text ({e})") from e
+    except (OSError, ValueError, KeyError, yaml.YAMLError) as e:
+        # ValueError and KeyError come from PyYAML's value constructors (an
+        # impossible date, `!!bool maybe`).
+        reason = " ".join(str(e).split())
+        raise SpokeConfigError(f"cannot read {path}: {reason}") from e
+    if not isinstance(data, dict):
+        raise SpokeConfigError(f"{path}: expected a mapping with hub, identity, and scope")
+    for key in ("hub", "identity", "scope"):
+        if key not in data:
+            raise SpokeConfigError(f"{path}: missing required key '{key}'")
     return SpokeConfig(
         hub=data["hub"],
         identity=data["identity"],
