@@ -1056,6 +1056,7 @@ export const TRANSPORT_PATTERNS = [
   "the remote end hung up",
   "early eof",
   "kex_exchange_identification",
+  "unable to fork", // git could not start ssh (not installed or not on PATH)
 ];
 
 // WHERE those match is half the rule. Every entry above is ordinary enough to

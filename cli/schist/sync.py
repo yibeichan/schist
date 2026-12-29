@@ -1048,6 +1048,7 @@ _NETWORK_ERROR_MARKERS = (
     "the remote end hung up",     # connection dropped mid-transfer
     "early eof",                  # remote closed before the full pack
     "kex_exchange_identification",  # ssh key exchange closed by the server
+    "unable to fork",             # git could not start ssh (not installed or not on PATH)
 )
 
 # The markers above are matched ONLY within a line that a transport producer

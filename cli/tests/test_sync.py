@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import subprocess
 import sys
 import types
@@ -2498,6 +2499,31 @@ def _live_push_failure(
     assert result.returncode != 0, (
         f"push was supposed to be refused: {result.stdout}{result.stderr}")
     return result.stdout + result.stderr
+
+
+def test_live_push_without_ssh_is_a_network_failure(tmp_path, monkeypatch) -> None:
+    """Real git output when `ssh` is not on PATH: the hub is never reached."""
+    from schist.sync import classify_push_failure
+
+    repo = tmp_path / "repo"
+    _git("init", "-q", "-b", "main", str(repo), cwd=tmp_path)
+    _git("-c", "user.email=t@example.invalid", "-c", "user.name=t",
+         "commit", "-qm", "x", "--allow-empty", cwd=repo)
+    _git("remote", "add", "origin", "ssh://git@hub.invalid/vault.git", cwd=repo)
+    only_git = tmp_path / "bin"
+    only_git.mkdir()
+    git = shutil.which("git")
+    (only_git / "git").symlink_to(git)
+    monkeypatch.delenv("GIT_SSH", raising=False)
+    monkeypatch.delenv("GIT_SSH_COMMAND", raising=False)
+    env = {**os.environ, "PATH": str(only_git), "LC_ALL": "C",
+           "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
+
+    r = subprocess.run([git, "push", "origin", "main"], cwd=repo, env=env,
+                       capture_output=True, text=True, timeout=30)
+
+    assert r.returncode != 0 and "fatal: unable to fork" in r.stderr, r.stderr
+    assert classify_push_failure(r.stdout + r.stderr) == "network"
 
 
 def _acl_hook(offending_path: str = "g.md") -> str:

@@ -628,6 +628,27 @@
       "network": false,
       "mcp_class": "acl-rejected",
       "why": "a refusal, not a clone that is merely behind: read as non-fast-forward it would start the automatic pull-rebase-push"
+    },
+    {
+      "name": "git-unable-to-fork-without-ssh",
+      "input": "error: cannot run ssh: No such file or directory\nfatal: unable to fork",
+      "network": true,
+      "mcp_class": "transport",
+      "why": "#999: git cannot start ssh, so the hub is never reached; the `fatal:` line is the evidence, as `error:` is not a producer prefix"
+    },
+    {
+      "name": "order-hub-acl-echoes-unable-to-fork-filename",
+      "input": "remote: REJECTED: notes/unable to fork.md out of scope\n ! [remote rejected] main -> main (pre-receive hook declined)",
+      "network": true,
+      "mcp_class": "acl-rejected",
+      "why": "the hub echoes the refused path on its `remote:` line, so the marker matches; the refusal branches run first"
+    },
+    {
+      "name": "steer-unable-to-fork-in-a-blocking-path",
+      "input": "error: Your local changes to the following files would be overwritten by rebase:\n\tnotes/unable to fork.md\nPlease commit your changes or stash them before you rebase.",
+      "network": false,
+      "mcp_class": "other",
+      "why": "a vault path on a line no transport producer wrote is not transport evidence"
     }
   ]
 }
