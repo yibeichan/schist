@@ -33,6 +33,10 @@ from .spoke_config import (
 # tests can shrink it instead of stalling a real hook for two minutes.
 SEED_PUSH_TIMEOUT = 120
 
+# The schist.yaml of a new vault: default.yaml with `directories` as a list, the
+# only form the loaders read from a vault.
+SCHIST_YAML_TEMPLATE = Path(__file__).resolve().parent / "vault-schist.yaml"
+
 
 class _InitError(Exception):
     """Raised by init_* build steps so the outer function can clean up staging."""
@@ -1551,11 +1555,18 @@ def sync_push(args, vault_path: str, db_path: str) -> None:
         print("Cleared sync-error sentinel (push succeeded).")
 
 
+def _write_schist_yaml(directory: Path) -> None:
+    """Write the default schist.yaml into a new vault; the MCP server does not
+    start without one."""
+    shutil.copyfile(SCHIST_YAML_TEMPLATE, directory / "schist.yaml")
+
+
 def init_hub(args, hub_path: str) -> None:
-    """Initialize a bare hub repo with a seeded vault.yaml and pre-receive hook.
+    """Initialize a bare hub repo with a seeded vault.yaml, schist.yaml, and
+    pre-receive hook.
 
     Creates: <hub_path> (bare repo), <hub_path>/hooks/pre-receive (ACL enforcer),
-    and an initial commit containing vault.yaml on the main branch.
+    and an initial commit containing vault.yaml and schist.yaml on the main branch.
 
     Builds everything in a sibling staging directory and atomically renames on
     success. If any step fails, only the staging directory is touched — the
@@ -1716,8 +1727,10 @@ def _build_hub_in_staging(
         # materializes root-level files, so every spoke inherits this.
         (seed / ".gitignore").write_text(".schist/\n", encoding="utf-8")
 
+        _write_schist_yaml(seed)
+
         for cmd in (
-            ["git", "add", "vault.yaml", ".gitignore"],
+            ["git", "add", "vault.yaml", "schist.yaml", ".gitignore"],
             ["git", "commit", "-m", f"init: seed vault {name}"],
             ["git", "push", "-u", "origin", "main"],
         ):
@@ -1760,7 +1773,7 @@ def _build_seed_vault(name: str, participants: list[str]) -> dict:
 def init_standalone(args) -> None:
     """Initialize a local standalone vault with no hub or participants.
 
-    Scaffolds: a git working repo at the target path with vault.yaml, empty
+    Scaffolds: a git working repo at the target path with vault.yaml, schist.yaml, empty
     notes/concepts/papers directories (each with .gitkeep), a .gitignore that
     excludes .schist/ (runtime SQLite state), and the post-commit + pre-commit
     hooks installed in .git/hooks/ (after the seed commit, so the hooks don't
@@ -1853,6 +1866,7 @@ def _build_standalone_in_staging(
         yaml.dump(vault_data, default_flow_style=False, sort_keys=False),
         encoding="utf-8",
     )
+    _write_schist_yaml(staging)
 
     env = os.environ.copy()
     env.setdefault("GIT_AUTHOR_NAME", "schist")

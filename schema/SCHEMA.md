@@ -405,7 +405,7 @@ vault/
 ├── logs/           # Session logs, meeting notes
 ├── shared/         # Cross-spoke shared content (e.g. shared/skills/)
 ├── vault.yaml      # ACL + scope config (read by pre-receive hook)
-├── schist.yaml     # Schema/dir overrides (read by MCP server, optional)
+├── schist.yaml     # Schema/dir overrides (required by the MCP server)
 └── .schist/
     └── schist.db   # SQLite database (auto-generated, gitignored)
 ```
@@ -436,17 +436,18 @@ statuses:
   - final
   - archived
 
+# A list. A mapping here is ignored and the default directories apply instead.
 directories:
-  notes: notes/
-  papers: papers/
-  concepts: concepts/
-  research: research/
-  decisions: decisions/
-  ops: ops/
-  projects: projects/
-  logs: logs/
+  - notes
+  - papers
+  - concepts
+  - research
+  - decisions
+  - ops
+  - projects
+  - logs
   # Add custom:
-  experiments: experiments/
+  - experiments
 
 # Slug validation regex (default)
 slug_pattern: "^[a-z0-9-]+$"
@@ -456,7 +457,7 @@ A `connection_types` entry that is not one whitespace-free token, or that does
 not start with an ASCII letter or digit, is ignored with a warning: the
 connection rule could never index an edge of that type.
 
-If no `schist.yaml` exists at the vault root, the canonical defaults are read from `cli/schist/default.yaml` (shipped inside the schist Python package). This is the single source of truth for the directory list — both the Python and TypeScript layers will load it at runtime (see Tasks 2 and 5 of the flatten-spoke-dirs refactor).
+`schist init` writes a `schist.yaml` with the default values into a new standalone vault and a new hub. The MCP server refuses to start without the file. For the CLI, if no `schist.yaml` exists at the vault root, the canonical defaults are read from `cli/schist/default.yaml` (shipped inside the schist Python package). This is the single source of truth for the directory list — both the Python and TypeScript layers will load it at runtime (see Tasks 2 and 5 of the flatten-spoke-dirs refactor).
 
 ## Validation Rules
 

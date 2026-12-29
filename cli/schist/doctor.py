@@ -420,20 +420,35 @@ def check_vault_location(vault_path: Optional[str]) -> CheckResult:
     return CheckResult("PASS", label, "not inside a known cloud-sync folder")
 
 
+def _missing_schist_yaml_fix(vault_path: str) -> str:
+    """How to add schist.yaml to a vault that exists: `schist init` refuses a
+    directory that is not empty."""
+    template = Path(__file__).resolve().parent / "vault-schist.yaml"
+    yml = Path(vault_path) / "schist.yaml"
+    copy = f"cp {shlex.quote(str(template))} {shlex.quote(str(yml))}"
+    if is_spoke(vault_path):
+        # The hub accepts a root file only from a writer with '*'.
+        return (f"Run `{copy}` and leave the file uncommitted: a spoke cannot "
+                "push it unless its identity can write '*'.")
+    git = f"git -C {shlex.quote(vault_path)}"
+    return (f"Run `{copy} && {git} add schist.yaml && "
+            f"{git} commit -m 'Add schist.yaml'`.")
+
+
 def check_schist_yaml(vault_path: Optional[str]) -> CheckResult:
     if not vault_path:
         return CheckResult("SKIP", "schist.yaml", "skipped (no vault)")
     yml = Path(vault_path) / "schist.yaml"
     if not yml.exists():
         return CheckResult("FAIL", "schist.yaml", "not found",
-                           f"Run `schist init {vault_path}` to scaffold.")
+                           _missing_schist_yaml_fix(vault_path))
     try:
         with open(yml, encoding="utf-8") as f:
             yaml.safe_load(f)
         return CheckResult("PASS", "schist.yaml", "valid")
     except Exception as e:
         return CheckResult("FAIL", "schist.yaml", f"invalid: {e}",
-                           f"Fix {yml} or re-run `schist init`.")
+                           f"Fix the YAML in {yml}.")
 
 
 def check_note_readability(vault_path: Optional[str]) -> CheckResult:
@@ -1411,6 +1426,7 @@ def check_spoke_acl_drift(vault_path: Optional[str]) -> CheckResult:
     except Exception as e:  # noqa: BLE001 — surface as SKIP so doctor never crashes
         return CheckResult("SKIP", label, f"could not read spoke.yaml: {e}")
 
+    seeded_list = False
     # Schema dirs. Two sources, and they are NOT interchangeable (#614).
     #
     # This used to read `vault/schist.yaml` directly and return SKIP on
@@ -1443,14 +1459,14 @@ def check_spoke_acl_drift(vault_path: Optional[str]) -> CheckResult:
             schema_dirs = [str(v).rstrip("/") for v in declared.values()]
         elif isinstance(declared, list):
             schema_dirs = [str(v).rstrip("/") for v in declared]
+            seeded_list = set(schema_dirs) == set(_packaged_dirs())
         else:
             return CheckResult(
                 "SKIP", label,
                 "schist.yaml 'directories' field is malformed")
-        # No infra filter: a spoke that explicitly lists `logs:` has declared
-        # it intends to write there, so an ungranted directory it asked for is
-        # exactly the drift this check exists to report
-        # (`test_drift_present_warns`).
+        # No infra filter here: an authored list states what the vault writes
+        # to. The one exception, the list `schist init` writes, needs
+        # vault.yaml and is applied below.
     else:
         # Nothing authored — inherit the shared resolver's fallback, which is
         # what makes the check work at all for a default-layout vault. Its own
@@ -1499,6 +1515,15 @@ def check_spoke_acl_drift(vault_path: Optional[str]) -> CheckResult:
             f"identity '{identity}' has no access entry in vault.yaml — ask the hub admin to add one",
         )
 
+    # A new hub has the list `schist init` writes and grants `logs` and
+    # `projects` to nobody, so they are not missing there. Once any identity
+    # can write one of them, or has '*', the grants were edited by hand and an
+    # ungranted one is reported.
+    if seeded_list and not any(
+            scope == "*" or scope.split("/")[0] in _INFRA_DIRS
+            for e in acl.access.values() for scope in e.write):
+        schema_dirs = [d for d in schema_dirs if d not in _INFRA_DIRS]
+
     # Find schema dirs the identity is NOT granted write on.
     drift = [d for d in schema_dirs if not _scope_matches(entry.write, d)]
     if not drift:
@@ -1509,6 +1534,13 @@ def check_spoke_acl_drift(vault_path: Optional[str]) -> CheckResult:
         f"identity '{identity}' has no hub write grant for: {', '.join(drift)}. "
         f"Ask the hub admin to extend your write scope in vault.yaml.",
     )
+
+
+def _packaged_dirs() -> list[str]:
+    """The content directories of the packaged default.yaml."""
+    default_path = Path(__file__).resolve().parent / "default.yaml"
+    data = yaml.safe_load(default_path.read_text(encoding="utf-8"))
+    return [str(v).rstrip("/") for v in data["directories"].values()]
 
 
 def _hub_expected_dirs(hub: Path) -> list[str]:
