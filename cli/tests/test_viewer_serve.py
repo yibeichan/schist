@@ -932,6 +932,27 @@ class TestServer:
         except urllib.error.HTTPError as e:
             return e.code, json.loads(e.read())
 
+    @staticmethod
+    def _post_declared(base, path, length):
+        """POST headers declaring a body of `length` bytes and send none.
+
+        The server answers an oversized body from the header alone and closes.
+        A client still sending the body then gets a broken pipe and can miss
+        the answer."""
+        conn = http.client.HTTPConnection(base.split('//')[1], timeout=30)
+        try:
+            conn.putrequest('POST', path)
+            for key, value in (('X-Schist-Token', TOKEN), ('X-Schist-Agent', '1'),
+                               ('Content-Length', str(length))):
+                conn.putheader(key, value)
+            conn.endheaders()
+            # A server that tried to read the body would see its end at once.
+            conn.sock.shutdown(socket.SHUT_WR)
+            r = conn.getresponse()
+            return r.status, json.loads(r.read())
+        finally:
+            conn.close()
+
     @pytest.mark.parametrize('data, ctype', [
         (b'approve', 'text/plain'),            # curl -d approve (#911)
         (b'[1]', 'application/json'),
@@ -1001,8 +1022,7 @@ class TestServer:
         srv, base = server
         p = srv.store.propose_note(ro, title='Size checks', body='b', rationale='r')
         path = f'/api/proposals/{p["id"]}/{action}'
-        big = b'{"reason":"' + b'a' * serve_mod.MAX_BODY_BYTES + b'"}'
-        assert self._post_raw(base, path, big)[0] == 413
+        assert self._post_declared(base, path, serve_mod.MAX_BODY_BYTES + 1)[0] == 413
         assert self._post_raw(base, path, b'', {'Content-Length': 'abc'})[0] == 400
         assert self._post_raw(base, path, b'', {'Content-Length': '-5'})[0] == 400
         assert srv.store.get(p['id'])['status'] == proposals_mod.PENDING
