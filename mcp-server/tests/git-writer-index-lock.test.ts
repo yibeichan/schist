@@ -8,6 +8,7 @@ import * as path from "path";
 import * as os from "os";
 import { execFile as execFileCb } from "child_process";
 import { promisify } from "util";
+import { removeDirs } from "./remove-dirs.js";
 
 const execFile = promisify(execFileCb);
 const createdDirs = new Set<string>();
@@ -71,7 +72,7 @@ async function headSubject(vault: string): Promise<string> {
 
 describe("git-writer: another process holds .git/index.lock (#719)", () => {
   afterAll(async () => {
-    for (const dir of createdDirs) await fs.rm(dir, { recursive: true, force: true });
+    await removeDirs(createdDirs);
   });
 
   test("writeNote waits out a real index.lock and commits under its own message", async () => {

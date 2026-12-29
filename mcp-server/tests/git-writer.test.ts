@@ -12,6 +12,7 @@ import { fileURLToPath } from "url";
 import { localSchistWrapperScript, spawnHolder } from "./local-schist-bin.js";
 import { _resetVaultLockWarningForTests } from "../src/vault-lock.js";
 import { jest } from "@jest/globals";
+import { removeDirs } from "./remove-dirs.js";
 
 const execFile = promisify(execFileCb);
 
@@ -31,9 +32,7 @@ async function makeTempVault(): Promise<string> {
 
 describe("git-writer", () => {
   afterAll(async () => {
-    for (const dir of createdDirs) {
-      await fs.rm(dir, { recursive: true, force: true });
-    }
+    await removeDirs(createdDirs);
   });
   test("SYNC_DIRTY: refuses to write over an unfinished rebase, leaving the tree untouched (#724)", async () => {
     // A killed `sync pull` leaves rebase-merge/ behind. Writing on top of it
@@ -368,7 +367,7 @@ describe("git-writer under the vault write lock (#724)", () => {
     else process.env.SCHIST_LOCK_BIN = prevBin;
     if (prevWait === undefined) delete process.env.SCHIST_VAULT_LOCK_WAIT_MS;
     else process.env.SCHIST_VAULT_LOCK_WAIT_MS = prevWait;
-    for (const dir of createdDirs) await fs.rm(dir, { recursive: true, force: true });
+    await removeDirs(createdDirs);
   });
 
   // These tests rely on the real helper. The fallback logs once per module,

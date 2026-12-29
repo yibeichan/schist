@@ -21,6 +21,7 @@
  */
 import * as fs from "fs/promises";
 import * as path from "path";
+import { removeDirs } from "./remove-dirs.js";
 import * as os from "os";
 import { execFile as execFileCb } from "child_process";
 import { promisify } from "util";
@@ -42,24 +43,15 @@ process.env.SCHIST_GIT_OP_TIMEOUT_MS = "20000";
 process.env.SCHIST_GIT_COMMIT_TIMEOUT_MS = String(COMMIT_TIMEOUT_MS);
 // tools.ts write handlers reject with CONFIG_ERROR unless an identity is set.
 process.env.SCHIST_AGENT_ID = TEST_AGENT;
-// The slow post-commit hook stands in for ingest here. The tool handler's own
-// un-awaited ingester could write into .schist while afterAll removes the
-// temp vault; teardown is seconds later, so this is defensive.
-const savedIngestBin = process.env.SCHIST_INGEST_BIN;
-process.env.SCHIST_INGEST_BIN = "true";
 
 afterAll(async () => {
-  if (savedIngestBin === undefined) delete process.env.SCHIST_INGEST_BIN;
-  else process.env.SCHIST_INGEST_BIN = savedIngestBin;
   if (savedOpTimeout === undefined) delete process.env.SCHIST_GIT_OP_TIMEOUT_MS;
   else process.env.SCHIST_GIT_OP_TIMEOUT_MS = savedOpTimeout;
   if (savedCommitTimeout === undefined) delete process.env.SCHIST_GIT_COMMIT_TIMEOUT_MS;
   else process.env.SCHIST_GIT_COMMIT_TIMEOUT_MS = savedCommitTimeout;
   if (savedAgentId === undefined) delete process.env.SCHIST_AGENT_ID;
   else process.env.SCHIST_AGENT_ID = savedAgentId;
-  for (const dir of createdDirs) {
-    await fs.rm(dir, { recursive: true, force: true });
-  }
+  await removeDirs(createdDirs);
 });
 
 const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));

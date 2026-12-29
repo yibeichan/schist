@@ -8,6 +8,7 @@ import * as realFs from "fs/promises";
 import * as os from "os";
 import * as path from "path";
 import { promisify } from "util";
+import { removeDirs } from "./remove-dirs.js";
 
 const execFile = promisify(execFileCb);
 const createdDirs = new Set<string>();
@@ -49,9 +50,7 @@ afterEach(() => {
 });
 
 afterAll(async () => {
-  for (const dir of createdDirs) {
-    await realFs.rm(dir, { recursive: true, force: true });
-  }
+  await removeDirs(createdDirs);
 });
 
 describe("atomicWriteFile target mode errors (#443)", () => {

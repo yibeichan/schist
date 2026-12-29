@@ -12,6 +12,7 @@ import { fileURLToPath } from "url";
 import { writeNote } from "../src/git-writer.js";
 import { _resetVaultLockWarningForTests } from "../src/vault-lock.js";
 import { localSchistWrapperScript } from "./local-schist-bin.js";
+import { removeDirs } from "./remove-dirs.js";
 
 // withLockLossWarning: a commit that finished after the cross-process vault
 // lock was lost is on the branch, and the result must say another writer may
@@ -61,7 +62,7 @@ beforeAll(async () => {
 afterAll(async () => {
   if (prevBin === undefined) delete process.env.SCHIST_LOCK_BIN;
   else process.env.SCHIST_LOCK_BIN = prevBin;
-  for (const dir of createdDirs) await fs.rm(dir, { recursive: true, force: true });
+  await removeDirs(createdDirs);
 });
 
 // A test that fell back to the lock-less path would pass for the wrong reason.

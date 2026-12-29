@@ -14,6 +14,7 @@ import * as os from "os";
 import { execFile as execFileCb } from "child_process";
 import { promisify } from "util";
 import { loadVaultConfig, create_concept } from "../src/tools.js";
+import { removeDirs } from "./remove-dirs.js";
 
 const execFile = promisify(execFileCb);
 const TEST_AGENT = "test-agent";
@@ -72,21 +73,18 @@ describe("create_concept ACL enforcement (#155)", () => {
   beforeAll(() => {
     // resolveAclIdentity prefers SCHIST_IDENTITY, then GL_USER, then the
     // owner. Clear ambient machine identity so these tests pin the owner path.
-    for (const k of ["SCHIST_IDENTITY", "GL_USER", "SCHIST_AGENT_ID", "SCHIST_INGEST_BIN"]) {
+    for (const k of ["SCHIST_IDENTITY", "GL_USER", "SCHIST_AGENT_ID"]) {
       saved[k] = process.env[k];
       delete process.env[k];
     }
     process.env.SCHIST_AGENT_ID = TEST_AGENT;
-    // The ingester runs un-awaited and could write into .schist while the
-    // temp vault is removed; this suite does not test ingestion.
-    process.env.SCHIST_INGEST_BIN = "true";
   });
   afterAll(async () => {
     for (const [k, v] of Object.entries(saved)) {
       if (v === undefined) delete process.env[k];
       else process.env[k] = v;
     }
-    for (const dir of createdDirs) await fs.rm(dir, { recursive: true, force: true });
+    await removeDirs(createdDirs);
   });
 
   test("a write grant on concepts allows create_concept", async () => {

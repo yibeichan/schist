@@ -9,6 +9,7 @@ import { readdirSync, readFileSync as readFileSyncForFixtures } from "fs";
 import { join as pathJoin, dirname as pathDirname } from "path";
 import { fileURLToPath } from "url";
 import { scopeMatches, canWrite, resolveAclIdentity, type VaultAcl, loadVaultAcl, deriveScope, isAgentFile, canWritePath } from "../src/vault-acl.js";
+import { removeDirs } from "./remove-dirs.js";
 
 // Fixtures live at <repo>/cli/schist/acl-fixtures/. The test file is at
 // <repo>/mcp-server/tests/vault-acl.test.ts → walk up two directories.
@@ -136,9 +137,7 @@ describe("resolveAclIdentity", () => {
 
 const tmpDirs: string[] = [];
 afterAll(async () => {
-  for (const d of tmpDirs) {
-    await fs.rm(d, { recursive: true, force: true });
-  }
+  await removeDirs(tmpDirs);
 });
 
 async function makeTempVault(vaultYaml: string | null): Promise<string> {

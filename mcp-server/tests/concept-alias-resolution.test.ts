@@ -17,9 +17,7 @@ import Database from "better-sqlite3";
 const createdDirs = new Set<string>();
 
 afterAll(async () => {
-  for (const dir of createdDirs) {
-    await fs.rm(dir, { recursive: true, force: true });
-  }
+  await removeDirs(createdDirs);
 });
 
 async function makeVault(opts: { withAliasTable: boolean }): Promise<string> {
@@ -183,6 +181,7 @@ describe("getNote alias annotation on concept notes (#489)", () => {
 // ---------------------------------------------------------------------------
 
 import { get_note, loadVaultConfig } from "../src/tools.js";
+import { removeDirs } from "./remove-dirs.js";
 
 describe("get_note tool surfaces alias info for concept notes (#489)", () => {
   async function makeFileVault(indexed: boolean): Promise<string> {

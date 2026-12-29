@@ -8,6 +8,7 @@ import * as realFs from "fs/promises";
 import * as os from "os";
 import * as path from "path";
 import { promisify } from "util";
+import { removeDirs } from "./remove-dirs.js";
 
 // atomicWriteFile stages its temp under .schist/tmp/ and renames it onto the
 // note. When .schist is on another filesystem the rename raises EXDEV and the
@@ -77,7 +78,7 @@ afterEach(() => {
 });
 
 afterAll(async () => {
-  for (const dir of createdDirs) await realFs.rm(dir, { recursive: true, force: true });
+  await removeDirs(createdDirs);
 });
 
 describe("atomicWriteFile cross-device fallback (#456)", () => {

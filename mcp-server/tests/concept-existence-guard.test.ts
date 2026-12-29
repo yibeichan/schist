@@ -14,6 +14,7 @@ import Database from "better-sqlite3";
 import { create_note, update_note, loadVaultConfig } from "../src/tools.js";
 import { parseNote } from "../src/markdown-parser.js";
 import { tryKnownConceptSlugs } from "../src/sqlite-reader.js";
+import { removeDirs } from "./remove-dirs.js";
 
 const execFile = promisify(execFileCb);
 const TEST_AGENT = "test-agent";
@@ -24,7 +25,7 @@ beforeAll(() => {
 });
 afterAll(async () => {
   delete process.env.SCHIST_AGENT_ID;
-  for (const dir of created) await fs.rm(dir, { recursive: true, force: true });
+  await removeDirs(created);
 });
 
 type Config = Awaited<ReturnType<typeof loadVaultConfig>>;

@@ -8,6 +8,7 @@ import * as path from "path";
 import * as os from "os";
 import { execFile as execFileCb } from "child_process";
 import { promisify } from "util";
+import { removeDirs } from "./remove-dirs.js";
 
 const execFile = promisify(execFileCb);
 const createdDirs = new Set<string>();
@@ -52,7 +53,7 @@ async function blobInHead(vault: string, rel: string): Promise<string | null> {
 
 describe("git-writer: a concurrent commit of our staged paths", () => {
   afterAll(async () => {
-    for (const dir of createdDirs) await fs.rm(dir, { recursive: true, force: true });
+    await removeDirs(createdDirs);
   });
 
   test("writeNote reports a write another commit already landed as committed", async () => {

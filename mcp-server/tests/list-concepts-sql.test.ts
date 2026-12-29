@@ -7,6 +7,7 @@ import * as fs from "fs/promises";
 import * as path from "path";
 import * as os from "os";
 import Database from "better-sqlite3";
+import { removeDirs } from "./remove-dirs.js";
 
 const createdDirs = new Set<string>();
 
@@ -82,9 +83,7 @@ async function makeConceptVault(
 
 describe("listConcepts — cursor pagination", () => {
   afterAll(async () => {
-    for (const dir of createdDirs) {
-      await fs.rm(dir, { recursive: true, force: true });
-    }
+    await removeDirs(createdDirs);
   });
 
   // Case 1: offset 0 default returns results without error

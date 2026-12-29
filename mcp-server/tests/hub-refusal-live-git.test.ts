@@ -33,6 +33,7 @@ import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 import { classifyPushFailure } from "../src/tools.js";
+import { removeDirs } from "./remove-dirs.js";
 
 const execFile = promisify(execFileCb);
 
@@ -74,7 +75,7 @@ async function pushMain(work: string, env: NodeJS.ProcessEnv, timeout: number): 
 describe("hub refusals against real git (#541)", () => {
   const dirs: string[] = [];
   afterAll(async () => {
-    for (const d of dirs) await fs.rm(d, { recursive: true, force: true });
+    await removeDirs(dirs);
   });
 
   /** A bare hub with the given pre-receive script and a clone with one commit to push. */
@@ -192,7 +193,7 @@ describe("hub refusals against real git (#541)", () => {
 describe("the real schist pre-receive hook refuses, and the classifier agrees (#541)", () => {
   const dirs: string[] = [];
   afterAll(async () => {
-    for (const d of dirs) await fs.rm(d, { recursive: true, force: true });
+    await removeDirs(dirs);
   });
 
   // Fail with the cause, not with a hub-init traceback: the hook is python3

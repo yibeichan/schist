@@ -7,6 +7,7 @@ import * as os from "os";
 import * as path from "path";
 import { execFile as execFileCb } from "child_process";
 import { promisify } from "util";
+import { removeDirs } from "./remove-dirs.js";
 
 // Shared by the spoke sync tests that put a stub `schist` first on PATH and
 // read back the argv the server sent.
@@ -60,5 +61,5 @@ export async function readLines(file: string): Promise<string[]> {
 
 /** Remove every directory the helpers created. */
 export async function cleanupCreatedDirs(): Promise<void> {
-  for (const dir of createdDirs) await fs.rm(dir, { recursive: true, force: true });
+  await removeDirs(createdDirs);
 }

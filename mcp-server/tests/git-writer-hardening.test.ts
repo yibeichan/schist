@@ -32,15 +32,14 @@ import * as path from "path";
 import * as os from "os";
 import { execFile as execFileCb } from "child_process";
 import { promisify } from "util";
+import { removeDirs } from "./remove-dirs.js";
 
 const execFile = promisify(execFileCb);
 
 const createdDirs = new Set<string>();
 
 afterAll(async () => {
-  for (const dir of createdDirs) {
-    await fs.rm(dir, { recursive: true, force: true });
-  }
+  await removeDirs(createdDirs);
 });
 
 async function makeTempVault(writeBranch = "drafts"): Promise<string> {
