@@ -4093,6 +4093,33 @@ describe("offline spoke self-heals against the real schist CLI (#531)", () => {
   }, 90000);
 });
 
+describe("sync_retry after the CLI refuses an agent-instruction file", () => {
+  // `schist sync push` refuses the file itself, before contacting the hub,
+  // so there is no `REJECTED:` line to classify.
+  test("reports the refusal as permanent", async () => {
+    const vault = await makeTempSpokeVault();
+    await fs.writeFile(path.join(vault, "vault.yaml"), [
+      "name: t",
+      "vault_version: 1",
+      "scope_convention: subdirectory",
+      "participants:",
+      "  - {name: test, type: agent}",
+      "access:",
+      '  test: {read: ["*"], write: [notes]}',
+      "",
+    ].join("\n"));
+    await execFile("git", ["add", "vault.yaml"], { cwd: vault });
+    await execFile("git", ["commit", "-m", "acl"], { cwd: vault });
+    await fs.mkdir(path.join(vault, "notes"), { recursive: true });
+    await fs.writeFile(path.join(vault, "notes", "CLAUDE.md"), "x\n");
+
+    const result = await sync_retry(vault, { owner: TEST_AGENT, mode: "push-only" });
+
+    expect(result).toMatchObject({ ok: false, failure_class: "acl-rejected", retriable: false });
+    expect(JSON.stringify(result)).toContain("agent-instruction files");
+  }, 60000);
+});
+
 describe("write-tool sync dirty blocking (#75)", () => {
   test("create_note returns SYNC_DIRTY when sentinel exists", async () => {
     const vault = await makeTempSpokeVault();

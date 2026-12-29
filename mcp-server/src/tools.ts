@@ -1152,6 +1152,12 @@ const HUB_REFUSAL_RE = /^remote:\s*rejected:/m;
 const SHELL_REFUSAL_RE =
   /^schist-shell: (?!failed to exec )/m;
 
+// `schist sync push` makes the hub's agent-instruction file check itself and
+// stops before it contacts the hub, so no `REJECTED:` line is printed. The
+// same files are refused again on every retry.
+const CLI_AGENT_FILE_REFUSAL_RE =
+  /^error: the hub accepts agent-instruction files\b/m;
+
 // The hub's rate-limit refusal, anchored on the literal line rate_limit.py's
 // _format_rejection builds: "REJECTED: rate limit exceeded (<limit>: n/m)".
 // Requiring the limit's NAME is what keeps arbitrary text — vault note paths,
@@ -1850,6 +1856,7 @@ function isAclRejection(outcome: SyncCommandOutcome): boolean {
   return (
     HUB_REFUSAL_RE.test(text) ||
     SHELL_REFUSAL_RE.test(text) ||
+    CLI_AGENT_FILE_REFUSAL_RE.test(text) ||
     text.includes("pre-receive hook declined")
   );
 }
