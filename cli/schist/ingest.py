@@ -14,13 +14,18 @@ cannot write TOML (`export` raises). Nothing in schist is affected: every
 
 import argparse
 import contextlib
+import glob
 import json
 import os
 import re
+import shutil
 import sqlite3
+import stat
 import sys
 import tempfile
 import threading
+import time
+import uuid
 from pathlib import Path
 
 import frontmatter
@@ -1168,8 +1173,8 @@ def reindex_lock(db_path: str, timeout: 'float | None' = None):
     busy timeout, so a second one would fail as "locked". It blocks here
     instead until the first finishes; the kernel drops the lock when the
     holder dies, so a killed ingest cannot leave it held. The lock file is
-    separate from the database because a corrupt database file is moved
-    aside and replaced.
+    separate from the database because recovery from a corrupt index puts a
+    new database file in its place.
 
     Re-entrant within a process (a per-path depth count behind an RLock, so
     threads exclude each other too): flock on a second descriptor of one
@@ -1203,14 +1208,232 @@ def reindex_lock(db_path: str, timeout: 'float | None' = None):
         state.rlock.release()
 
 
+# SQLite primary result codes. sqlite3 raises OperationalError, a subclass of
+# DatabaseError, for locks, a full disk, and I/O errors, so the class of an
+# exception does not say whether the file itself is damaged.
+_SQLITE_ERROR = 1
+_SQLITE_CORRUPT = 11
+_SQLITE_NOTADB = 26
+
+
+def _result_code(exc: BaseException) -> 'int | None':
+    code = getattr(exc, 'sqlite_errorcode', None)
+    return None if code is None else code & 0xFF  # drop the extended part
+
+
+def _is_corruption(exc: BaseException) -> bool:
+    """True when SQLite says the file is damaged or is not a database."""
+    code = _result_code(exc)
+    if code in (_SQLITE_CORRUPT, _SQLITE_NOTADB):
+        return True
+    # FTS5 reports a damaged configuration table as a generic error, and no
+    # DROP can remove that table.
+    return code == _SQLITE_ERROR and 'invalid fts5 file format' in str(exc)
+
+
+def _index_is_corrupt(db_path: str) -> bool:
+    """A second, read-only look before the file is replaced: true only if
+    integrity_check reports damage or fails with a corruption result.
+    quick_check would not do: it does not compare an index with its table."""
+    try:
+        conn = sqlite3.connect(
+            Path(db_path).resolve().as_uri() + '?mode=ro', uri=True, timeout=5
+        )
+        conn.text_factory = lambda b: b.decode('utf-8', 'replace')
+        try:
+            rows = conn.execute('PRAGMA integrity_check').fetchall()
+        finally:
+            conn.close()
+    except UnicodeDecodeError:
+        return True  # see _DB_ERRORS
+    except sqlite3.DatabaseError as e:
+        return _is_corruption(e)
+    return rows != [('ok',)]
+
+
+class _DamagedSideTable(sqlite3.DatabaseError):
+    """integrity_check reported damage in a table that rebuilds keep."""
+
+    sqlite_errorcode = _SQLITE_CORRUPT
+
+
+# sqlite3 raises UnicodeDecodeError in place of its own error when the message
+# quotes damaged bytes of the file.
+_DB_ERRORS = (sqlite3.Error, UnicodeDecodeError)
+
+
+def _is_unreadable(exc: BaseException) -> bool:
+    """True for a failure that reading a damaged file again cannot get past. A
+    lock, a full disk, or an I/O error may pass, so it is not one of these."""
+    return (isinstance(exc, UnicodeDecodeError) or _is_corruption(exc)
+            or _result_code(exc) == _SQLITE_ERROR)
+
+
+class IndexRecoveryError(sqlite3.DatabaseError):
+    """The index is corrupt and replacing it failed."""
+
+
+def _remove_db(db_path: str) -> None:
+    for suffix in ('', '-wal', '-shm', '-journal'):
+        Path(db_path + suffix).unlink(missing_ok=True)
+
+
+def _keep_copy(db_path: str) -> str:
+    """Give a corrupt index, and any -wal or -journal that still holds data, a
+    second name, and return it. The index stays where it is."""
+    # The random part keeps two recoveries in one second from sharing a name.
+    kept = f"{db_path}.bak.{time.strftime('%Y%m%dT%H%M%S')}-{uuid.uuid4().hex[:6]}"
+    for suffix in ('-wal', '-journal', ''):
+        source = db_path + suffix
+        if suffix and not (os.path.exists(source) and os.path.getsize(source)):
+            continue
+        try:
+            os.link(source, kept + suffix)
+        except OSError:  # no hard links on this file system
+            try:
+                shutil.copy2(source, kept + suffix)
+            except OSError:
+                _remove_db(kept)
+                raise
+    return kept
+
+
+def _fold_wal(db_path: str) -> None:
+    """Move what the -wal holds into the index file, so that the file is whole
+    on its own when the -wal is removed. Raises if another connection still
+    needs the -wal. A file too damaged for this keeps its -wal beside the copy."""
+    conn = sqlite3.connect(db_path)
+    try:
+        busy = conn.execute('PRAGMA wal_checkpoint(TRUNCATE)').fetchone()[0]
+    except _DB_ERRORS as e:
+        if not _is_unreadable(e):
+            raise
+        return
+    finally:
+        conn.close()
+    if busy:
+        raise sqlite3.OperationalError('the index is in use (database is locked)')
+
+
+def _recover_aliases(old: str, db_path: str) -> 'tuple[int, Exception | None]':
+    """Copy concept aliases, which only the index holds, out of a corrupt one.
+    Returns how many the new index has, and the error if some could not be read.
+    Aliases whose concepts are gone and self-references are left behind, as
+    ingest prunes them."""
+    cols = 'duplicate_slug, canonical_slug, reason, created_by, created_at'
+    rows, failed = [], None
+    # A connection of its own, not ATTACH, which reports an I/O error with the
+    # same generic code as a damaged file.
+    source = sqlite3.connect(old)
+    source.text_factory = lambda b: b.decode('utf-8', 'replace')
+    try:
+        # A scan stops at a damaged page; one from each end gets the rows on
+        # both sides of it. One row per query: sqlite3 reads a row ahead and
+        # would drop the last one before the damage.
+        for order, past, rowid in (('ASC', '>', -2**63), ('DESC', '<', 2**63 - 1)):
+            # NOT INDEXED: an index on the table may be the damaged part.
+            one = (f'SELECT rowid, {cols} FROM concept_aliases NOT INDEXED '
+                   f'WHERE rowid {past} ? ORDER BY rowid {order} LIMIT 1')
+            try:
+                while row := source.execute(one, (rowid,)).fetchone():
+                    # A damaged b-tree can answer a seek with an earlier row,
+                    # which would be asked for again without end.
+                    if not (row[0] > rowid if past == '>' else row[0] < rowid):
+                        failed = sqlite3.DatabaseError('rows are out of order')
+                        break
+                    rowid, *values = row
+                    rows.append(values)
+            except _DB_ERRORS as e:
+                if not _is_unreadable(e):
+                    raise
+                failed = e
+    finally:
+        source.close()
+    conn = sqlite3.connect(db_path)
+    try:
+        with conn:
+            for row in rows:
+                conn.execute(
+                    f'INSERT OR IGNORE INTO concept_aliases ({cols}) '
+                    'SELECT ?1, ?2, ?3, ?4, ?5 WHERE ?1 != ?2 '
+                    'AND ?1 IN (SELECT slug FROM concepts) '
+                    'AND ?2 IN (SELECT slug FROM concepts)', row
+                )
+        count = conn.execute('SELECT count(*) FROM concept_aliases').fetchone()[0]
+    finally:
+        conn.close()
+    return count, failed
+
+
+def _replace_corrupt_index(vault_path: str, db_path: str) -> None:
+    """Build a new index beside the corrupt one, then rename it over the old
+    one, which is kept under a second name. The index path always holds one of
+    the two, so a failed or killed recovery is simply run again."""
+    real = os.path.realpath(db_path)  # SQLite puts the -wal beside the target
+    for stale in glob.glob(glob.escape(real) + '.rebuild*'):  # from killed runs
+        with contextlib.suppress(OSError):
+            if time.time() - os.path.getmtime(stale) > 3600:
+                os.unlink(stale)
+    # A name of its own: the lock may be unavailable.
+    new = f'{real}.rebuild-{uuid.uuid4().hex}'
+    seen = os.stat(real)
+    try:
+        head = _ingest_file(vault_path, new)
+        aliases, alias_error = _recover_aliases(real, new)
+        if os.path.exists(new + '-wal') and os.path.getsize(new + '-wal'):
+            raise OSError(f'{new} was not checkpointed')
+        _fold_wal(real)
+        os.chmod(new, stat.S_IMODE(seen.st_mode))
+        replaced_meanwhile = not os.path.samestat(seen, os.stat(real))
+        if not replaced_meanwhile:
+            kept = _keep_copy(real)
+            print(f'Warning: the corrupt index is kept at {kept}', file=sys.stderr)
+            # SQLite would apply these to the next file at this path. A reader
+            # of the old file keeps its own handles on them.
+            for suffix in ('-wal', '-shm', '-journal'):
+                Path(real + suffix).unlink(missing_ok=True)
+            os.replace(new, real)
+    finally:
+        _remove_db(new)
+    if replaced_meanwhile:  # by another recovery: rebuild its index as usual
+        _ingest_locked(vault_path, db_path)
+        return
+    _record_ingested_head(db_path, head)
+    print(f'Warning: the index was rebuilt with {aliases} concept aliases. If any '
+          f'are missing, they may still be in {kept}', file=sys.stderr)
+    if alias_error is not None:
+        print(f'Warning: some concept aliases could not be read and are only in '
+              f'{kept}: {alias_error}', file=sys.stderr)
+
+
 def ingest(vault_path: str, db_path: str, serialize: bool = True):
+    """Rebuild the index. A file that SQLite reports as corrupt or as not a
+    database would fail every later rebuild too, so it is replaced."""
     # One rebuild of this index at a time (#928). serialize=False is the
     # caller's fallback after a bounded wait on a stuck holder timed out.
     with reindex_lock(db_path) if serialize else contextlib.nullcontext():
-        _ingest_locked(vault_path, db_path)
+        try:
+            _ingest_locked(vault_path, db_path)
+        except _DB_ERRORS as e:
+            damaged = isinstance(e, UnicodeDecodeError) or _is_corruption(e)
+            if not (damaged and _index_is_corrupt(db_path)):
+                raise
+            print(f'Warning: the index is corrupt ({e}); rebuilding it.',
+                  file=sys.stderr)
+            try:
+                _replace_corrupt_index(vault_path, db_path)
+            except (sqlite3.Error, OSError) as failure:
+                raise IndexRecoveryError(
+                    f'the index is corrupt and could not be replaced: {failure}'
+                ) from failure
 
 
 def _ingest_locked(vault_path: str, db_path: str):
+    _record_ingested_head(db_path, _ingest_file(vault_path, db_path))
+
+
+def _ingest_file(vault_path: str, db_path: str) -> str:
+    """Ingest into `db_path` and return the HEAD that was indexed."""
     vault = Path(vault_path).resolve()
     schema_path = Path(__file__).parent / 'schema.sql'
     # Read before the scan: a commit that lands mid-ingest then leaves the
@@ -1230,7 +1453,7 @@ def _ingest_locked(vault_path: str, db_path: str):
         _ingest_into(conn, vault, schema_path)
     finally:
         conn.close()
-    _record_ingested_head(db_path, head)
+    return head
 
 
 def _record_ingested_head(db_path: str, head: str) -> None:
@@ -1654,6 +1877,10 @@ def _ingest_into(conn: sqlite3.Connection, vault: Path, schema_path: Path) -> in
     conn.execute(
         "DELETE FROM concept_aliases WHERE duplicate_slug = canonical_slug"
     )
+    # concept_aliases is the one table the DROPs above leave in place, so damage
+    # to it or its index would otherwise outlive every rebuild.
+    if conn.execute('PRAGMA integrity_check(concept_aliases)').fetchall() != [('ok',)]:
+        raise _DamagedSideTable('concept_aliases fails integrity_check')
     # user_version lives in the DB header and is transactional, so the
     # completion marker lands atomically with the data commit (#244). The
     # stamped value is the index schema version (schema/index-contract.json;
@@ -1696,7 +1923,9 @@ def main() -> None:
         sys.exit(1)
     except sqlite3.DatabaseError as e:
         # The MCP reader looks for "database is locked" in this line.
-        print(f'Error: index rebuild failed, previous index kept: {e}', file=sys.stderr)
+        # A corrupt index that could not be replaced is no previous index to keep.
+        kept = '' if isinstance(e, IndexRecoveryError) else ', previous index kept'
+        print(f'Error: index rebuild failed{kept}: {e}', file=sys.stderr)
         sys.exit(1)
 
 

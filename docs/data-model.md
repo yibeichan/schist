@@ -43,7 +43,10 @@ Key facts the design builds on:
 
 - The index is **disposable**: `schist-ingest` is a full rebuild
   (`cli/schist/ingest.py` re-scans everything; `concept_aliases` is the one
-  MCP-written table that survives rebuilds — `cli/schist/schema.sql:115`).
+  MCP-written table that survives rebuilds — `cli/schist/schema.sql:115`). An index
+  that SQLite reports as corrupt is replaced; the old file is kept as
+  `schist.db.bak.<timestamp>-<id>`, and the aliases that can be read are copied.
+  Aliases on a damaged page, or between two of them, may remain only in the kept file.
 - `user_version` today is a **completion marker**, not a schema version:
   ingest sets 0 before DDL (`ingest.py:329`) and 1 atomically with the data
   commit (`ingest.py:495`); `get_db` heals on `0 + empty docs`
