@@ -24,6 +24,7 @@ behavior without spawning real git or its hooks.
 """
 
 import contextlib
+import os
 import shutil
 import subprocess
 from argparse import Namespace
@@ -1185,6 +1186,8 @@ class TestReviewLockHardening:
         notes = tmp_path / "notes"
         notes.mkdir(mode=0o555)
         try:
+            if os.access(notes, os.W_OK):
+                pytest.skip("running with permissions that ignore modes")
             with pytest.raises(SystemExit) as exc:
                 commands.add(_add_args("Note"),
                              str(tmp_path), str(tmp_path / ".schist" / "schist.db"))
@@ -1206,6 +1209,8 @@ class TestReviewLockHardening:
         lock = lock_dir / "write.lock"
         lock.touch(mode=0o400)
         try:
+            if _os.access(lock, _os.W_OK):
+                pytest.skip("running with permissions that ignore modes")
             with git_ops.vault_write_lock(str(tmp_path)):
                 fd = _os.open(str(lock), _os.O_RDONLY)
                 try:

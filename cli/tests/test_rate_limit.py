@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import os
 import sqlite3
 import sys
 import threading
@@ -206,6 +207,8 @@ class TestInitDb:
         readonly.mkdir()
         readonly.chmod(0o500)
         try:
+            if os.access(readonly, os.W_OK):
+                pytest.skip("running with permissions that ignore modes")
             with pytest.raises((OSError, sqlite3.OperationalError)):
                 _init_db(readonly / "subdir" / "db.sqlite")
         finally:
@@ -472,6 +475,8 @@ class TestFailOpen:
         readonly.mkdir()
         readonly.chmod(0o500)
         try:
+            if os.access(readonly, os.W_OK):
+                pytest.skip("running with permissions that ignore modes")
             result = check_rate_limit(
                 "agent-a", ["notes/a.md"], acl_sub,
                 now=1000,
