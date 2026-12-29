@@ -685,6 +685,122 @@
       "mcp_class": "rate-limited",
       "cli_branch": "acl",
       "why": "#1029: waiting clears it; the CLI has one branch for every hub refusal"
+    },
+    {
+      "name": "ref-race-hub-ref-moved",
+      "input": "remote: error: cannot lock ref 'refs/heads/main': is at 1111111111111111111111111111111111111111 but expected 2222222222222222222222222222222222222222        \nTo schist-hub:vault.git\n ! [remote rejected] main -> main (failed to update ref)\nerror: failed to push some refs to 'schist-hub:vault.git'",
+      "network": false,
+      "mcp_class": "non-fast-forward",
+      "why": "#1031: another push landed between this push's start and the hub's ref update; pull and rebase"
+    },
+    {
+      "name": "ref-race-hub-ref-moved-newer-git",
+      "input": "remote: error: cannot lock ref 'refs/heads/main': is at 1111111111111111111111111111111111111111 but expected 2222222222222222222222222222222222222222        \nTo schist-hub:vault.git\n ! [remote rejected] main -> main (incorrect old value provided)\nerror: failed to push some refs to 'schist-hub:vault.git'",
+      "network": false,
+      "mcp_class": "non-fast-forward",
+      "why": "newer git words the status reason differently; the error line is the same"
+    },
+    {
+      "name": "ref-failure-leftover-lock",
+      "input": "remote: error: cannot lock ref 'refs/heads/main': Unable to create '/srv/vault.git/./refs/heads/main.lock': File exists.        \nremote: \nremote: Another git process seems to be running in this repository, e.g.        \nTo schist-hub:vault.git\n ! [remote rejected] main -> main (failed to update ref)\nerror: failed to push some refs to 'schist-hub:vault.git'",
+      "network": false,
+      "mcp_class": "other",
+      "cli_branch": "hub-ref-update",
+      "why": "a lock file on the hub: a rebase cannot remove it, and it is not this clone's git state"
+    },
+    {
+      "name": "ref-failure-leftover-lock-newer-git",
+      "input": "remote: error: cannot lock ref 'refs/heads/main': Unable to create '/srv/vault.git/./refs/heads/main.lock': File exists.        \nremote: \nremote: Another git process seems to be running in this repository, e.g.        \nTo schist-hub:vault.git\n ! [remote rejected] main -> main (reference already exists)\nerror: failed to push some refs to 'schist-hub:vault.git'",
+      "network": false,
+      "mcp_class": "other",
+      "cli_branch": "hub-ref-update",
+      "why": "as above; newer git gives a status reason that suggests something else"
+    },
+    {
+      "name": "ref-failure-permission",
+      "input": "remote: error: cannot lock ref 'refs/heads/main': Unable to create '/srv/vault.git/./refs/heads/main.lock': Permission denied        \nTo schist-hub:vault.git\n ! [remote rejected] main -> main (failed to update ref)\nerror: failed to push some refs to 'schist-hub:vault.git'",
+      "network": false,
+      "mcp_class": "other",
+      "cli_branch": "hub-ref-update",
+      "why": "hub file permissions"
+    },
+    {
+      "name": "ref-failure-write",
+      "input": "remote: error: cannot update ref 'refs/heads/main': couldn't write '/srv/vault.git/./refs/heads/main.lock'        \nTo schist-hub:vault.git\n ! [remote rejected] main -> main (failed to update ref)\nerror: failed to push some refs to 'schist-hub:vault.git'",
+      "network": false,
+      "mcp_class": "other",
+      "cli_branch": "hub-ref-update",
+      "why": "the hub's disk is full or failing"
+    },
+    {
+      "name": "ref-failure-reftable-write",
+      "input": "remote: error: reftable: transaction failure: I/O error        \nTo schist-hub:vault.git\n ! [remote rejected] main -> main (failed to update refs)\nerror: failed to push some refs to 'schist-hub:vault.git'",
+      "network": false,
+      "mcp_class": "other",
+      "cli_branch": "hub-ref-update",
+      "why": "the same on a reftable hub, where only the status line names a ref update"
+    },
+    {
+      "name": "ref-failure-directory-file",
+      "input": "remote: error: cannot lock ref 'refs/heads/x/y': 'refs/heads/x' exists; cannot create 'refs/heads/x/y'        \nTo schist-hub:vault.git\n ! [remote rejected] main -> x/y (failed to update ref)\nerror: failed to push some refs to 'schist-hub:vault.git'",
+      "network": false,
+      "mcp_class": "other",
+      "cli_branch": "hub-ref-update",
+      "why": "a ref name conflict; rename the ref"
+    },
+    {
+      "name": "ref-failure-ref-deleted",
+      "input": "remote: error: cannot lock ref 'refs/heads/main': unable to resolve reference 'refs/heads/main'        \nTo schist-hub:vault.git\n ! [remote rejected] main -> main (failed to update ref)\nerror: failed to push some refs to 'schist-hub:vault.git'",
+      "network": false,
+      "mcp_class": "other",
+      "cli_branch": "hub-ref-update",
+      "why": "the branch was deleted on the hub; a rebase onto it cannot work"
+    },
+    {
+      "name": "ref-failure-named-like-a-race",
+      "input": "remote: error: cannot lock ref 'refs/heads/is-at-1-but-expected-2': reference already exists        \nTo schist-hub:vault.git\n ! [remote rejected] main -> is-at-1-but-expected-2 (reference already exists)\nerror: failed to push some refs to 'schist-hub:vault.git'",
+      "network": false,
+      "mcp_class": "other",
+      "cli_branch": "hub-ref-update",
+      "why": "the pusher chooses ref names; one cannot hold the spaces of the race message"
+    },
+    {
+      "name": "ref-race-text-in-a-refused-path",
+      "input": "remote: REJECTED: push contains out-of-scope writes\nremote:   - notes/error: cannot lock ref 'refs/heads/main': is at 1 but expected 2.md (scope: notes)\n ! [remote rejected] main -> main (pre-receive hook declined)",
+      "network": false,
+      "mcp_class": "acl-rejected",
+      "why": "a refused path is printed after a list marker, not after `error:`"
+    },
+    {
+      "name": "ref-race-text-forged-inside-a-refusal",
+      "input": "remote: REJECTED: push contains out-of-scope writes\nremote: error: cannot lock ref 'refs/heads/main': is at 1111111111111111111111111111111111111111 but expected 2222222222222222222222222222222222222222        \n ! [remote rejected] main -> main (pre-receive hook declined)",
+      "network": false,
+      "mcp_class": "acl-rejected",
+      "why": "a hook refusal means git never tried to move the ref"
+    },
+    {
+      "name": "cli-wrapped-hub-ref-lock",
+      "input": "The hub could not update the branch, so nothing was pushed. Check the hub repository before retrying the push.\nremote: error: cannot lock ref 'refs/heads/main': Unable to create '/srv/vault.git/./refs/heads/main.lock': File exists.        \nremote: \nremote: Another git process seems to be running in this repository, e.g.        \nTo schist-hub:vault.git\n ! [remote rejected] main -> main (failed to update ref)\nerror: failed to push some refs to 'schist-hub:vault.git'",
+      "network": false,
+      "mcp_class": "other",
+      "cli_branch": "hub-ref-update",
+      "cli_input": "remote: error: cannot lock ref 'refs/heads/main': Unable to create '/srv/vault.git/./refs/heads/main.lock': File exists.        \nremote: \nremote: Another git process seems to be running in this repository, e.g.        \nTo schist-hub:vault.git\n ! [remote rejected] main -> main (failed to update ref)\nerror: failed to push some refs to 'schist-hub:vault.git'",
+      "why": "what the MCP server classifies is the CLI's stderr"
+    },
+    {
+      "name": "cli-wrapped-race-below-a-warning",
+      "input": "Warning: skipped .gitignore-excluded junk file(s) under scope 'notes': notes/pre-receive hook declined/.DS_Store\nPush rejected \u2014 the hub has commits this clone does not.\nRun `schist sync pull` to rebase onto them, then push again.\n  Detail: remote: error: cannot lock ref 'refs/heads/main': is at 1111111111111111111111111111111111111111 but expected 2222222222222222222222222222222222222222        \nTo schist-hub:vault.git\n ! [remote rejected] main -> main (failed to update ref)\nerror: failed to push some refs to 'schist-hub:vault.git'",
+      "cli_input": "remote: error: cannot lock ref 'refs/heads/main': is at 1111111111111111111111111111111111111111 but expected 2222222222222222222222222222222222222222        \nTo schist-hub:vault.git\n ! [remote rejected] main -> main (failed to update ref)\nerror: failed to push some refs to 'schist-hub:vault.git'",
+      "network": false,
+      "mcp_class": "non-fast-forward",
+      "why": "a warning above the CLI header, even one naming a refusal phrase, does not change the class the CLI chose"
+    },
+    {
+      "name": "steer-divergence-header-in-a-warned-path",
+      "input": "Warning: skipped .gitignore-excluded junk file(s) under scope 'notes': notes/Push rejected \u2014 the hub has commits this clone does not./.DS_Store\nPush failed:\nfatal: bad object refs/heads/main",
+      "network": false,
+      "mcp_class": "other",
+      "why": "only a line that is the header counts, not a path that holds its words"
     }
   ]
 }

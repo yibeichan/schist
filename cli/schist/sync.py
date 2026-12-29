@@ -1213,12 +1213,41 @@ def _is_acl_rejection(output: str) -> bool:
                 or "pre-receive hook declined" in output.lower())
 
 
+# The hub's git can fail to move a ref after the hook has accepted the push.
+# One cause is another push landing first, which git reports as "is at <id>
+# but expected <id>": a pull and rebase fixes that. The others (a leftover
+# .lock file, permissions, a full disk, a directory/file name conflict) are
+# faults a rebase cannot fix. The wording of the `! [remote rejected]` reason
+# differs between git versions, and newer git says "reference already exists"
+# for a lock file, so the race is read from the hub's `error:` line. A ref
+# name cannot hold a space or a colon, and a refused path is never printed
+# after `error:`, so the pusher cannot write that line.
+_REF_MOVED_RE = re.compile(
+    r"^\s*remote:[ \t]*error: cannot lock ref 'refs/[^ :\n]+': "
+    r"is at [0-9a-f]+ but expected [0-9a-f]+[ \t\r]*$", re.MULTILINE)
+_HUB_REF_FAILURE_RE = re.compile(
+    r"^\s*remote:[ \t]*error: cannot (?:lock|update) ref '"
+    r"|^\s*!\s*\[remote rejected\][^\n]* \((?:failed to update refs?|refname conflict"
+    r"|reference already exists|reference does not exist"
+    r"|incorrect old value provided)\)[ \t\r]*$", re.MULTILINE)
+
+
+def _hook_refused(output: str) -> bool:
+    """Did a hub hook refuse the push before git tried to move any ref?"""
+    return bool(_ACL_REJECTION_RE.search(output)) or "pre-receive hook declined" in output.lower()
+
+
+def _lost_ref_race(output: str) -> bool:
+    """Did the hub's ref move while the push ran?"""
+    return bool(_REF_MOVED_RE.search(output)) and not _hook_refused(output)
+
+
 def _is_non_fast_forward(output: str) -> bool:
     """Was the push refused because the hub has commits we do not have?
 
     Fixed on the spoke with `schist sync pull` — never with a scope grant.
     """
-    return bool(_NON_FAST_FORWARD_RE.search(output))
+    return bool(_NON_FAST_FORWARD_RE.search(output)) or _lost_ref_race(output)
 
 
 # The hub's own ERROR lines (pre_receive.py): it timed out diffing the push,
@@ -1248,12 +1277,15 @@ HUB_TRANSIENT_HEADER = ("The hub could not finish checking the push and asks for
                         "changes saved locally. Push again later; if it keeps failing, the hub "
                         "admin should look at the hub.")
 
+HUB_REF_UPDATE_HEADER = ("The hub could not update the branch, so nothing was pushed. "
+                         "Check the hub repository before retrying the push.")
+
 
 def classify_push_failure(output: str) -> str:
     """Which branch `sync_push` takes for a failed push.
 
-    Returns non-fast-forward, hub-transient, hub-inspection, acl, network or
-    other. Mirrors the CLASS taxonomy of classifyPushFailure in
+    Returns non-fast-forward, hub-transient, hub-inspection, hub-ref-update,
+    acl, network or other. Mirrors the CLASS taxonomy of classifyPushFailure in
     mcp-server/src/tools.ts (`acl` is its `acl-rejected`, `network` its
     `transport`).
 
@@ -1277,6 +1309,9 @@ def classify_push_failure(output: str) -> str:
         return "hub-transient"
     if _HUB_DIFF_ERROR_RE.search(reasons):
         return "hub-inspection"
+    # Before ACL, which reads every `! [remote rejected]` as a refusal.
+    if not _hook_refused(output) and _HUB_REF_FAILURE_RE.search(output):
+        return "hub-ref-update"
     if _is_acl_rejection(output):
         return "acl"
     if _is_network_error(output):
@@ -1526,6 +1561,8 @@ def sync_push(args, vault_path: str, db_path: str) -> None:
             print(f"{HUB_TRANSIENT_HEADER}\n{output}", file=sys.stderr)
         elif branch == "hub-inspection":
             print(f"The hub could not inspect the changes. Check the hub repository before retrying the push.\n{output}", file=sys.stderr)
+        elif branch == "hub-ref-update":
+            print(f"{HUB_REF_UPDATE_HEADER}\n{output}", file=sys.stderr)
         elif branch == "acl":
             print(f"Push rejected by hub:\n{output}", file=sys.stderr)
         elif branch == "network":
