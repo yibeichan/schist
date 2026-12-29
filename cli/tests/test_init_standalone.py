@@ -514,7 +514,163 @@ class TestDispatchInit:
         assert called["db_path"] == os.path.join("foo", ".schist", "schist.db")
 
 
+def _fake_bin(directory: Path, name: str) -> str:
+    directory.mkdir(parents=True, exist_ok=True)
+    path = directory / name
+    path.write_text("#!/bin/sh\n")
+    path.chmod(0o755)
+    return str(path)
+
+
+def _client_file(out: str, fmt: str, home: Path) -> Path:
+    """Save the printed JSON where that client reads it, as a user would."""
+    if fmt == "cursor":
+        path, text = home / ".cursor" / "mcp.json", out[out.index("{"):]
+    else:
+        lines = [line[2:] for line in out.splitlines() if line.startswith("# ")]
+        text = "\n".join(lines[lines.index("{"):])
+        path = (home / ".claude.json" if fmt == "claude"
+                else home / ".config" / "opencode" / "opencode.json")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text)
+    return path
+
+
+class TestPrintMcpConfigPaths:
+    """The printed config names absolute paths that doctor accepts (#946)."""
+
+    @pytest.fixture
+    def host(self, tmp_path, monkeypatch):
+        home = tmp_path / "home dir"
+        tools = home / ".local" / "bin"
+        node = _fake_bin(tmp_path / "node bin", "node")
+        _fake_bin(tools, "schist")
+        _fake_bin(tools, "schist-ingest")
+        monkeypatch.setenv("HOME", str(home))
+        monkeypatch.setenv("PATH", f"{Path(node).parent}{os.pathsep}{tools}")
+        for var in ("SCHIST_BIN", "SCHIST_INGEST_BIN", "SCHIST_MEMORY_DB",
+                    "SCHIST_IDENTITY", "SCHIST_VAULT_PATH", "XDG_CONFIG_HOME",
+                    "CLAUDE_CONFIG_DIR"):
+            monkeypatch.delenv(var, raising=False)
+        entry = tmp_path / "server dir" / "index.js"
+        entry.parent.mkdir()
+        entry.write_text("// fake")
+        vault = tmp_path / "my vault"
+        vault.mkdir()
+        return SimpleNamespace(home=home, tools=tools, node=node,
+                               entry=str(entry), vault=str(vault))
+
+    def _print(self, host, capsys, fmt="claude", **kwargs):
+        from schist.sync import _dispatch_init
+
+        _dispatch_init(_args(
+            print_mcp_config=True, mcp_format=fmt, vault=host.vault,
+            identity="laptop", mcp_server_path=host.entry, **kwargs))
+        return capsys.readouterr()
+
+    @pytest.mark.parametrize("fmt", ["claude", "cursor", "opencode"])
+    def test_doctor_accepts_the_printed_config(self, host, capsys, monkeypatch, fmt):
+        from schist import doctor
+
+        monkeypatch.setattr(doctor, "_auto_detect_mcp_path", lambda: host.entry)
+        printed = self._print(host, capsys, fmt)
+        assert printed.err == ""
+        _client_file(printed.out, fmt, host.home)
+
+        assert doctor.check_mcp_config(host.vault).status == "PASS"
+        spawn = doctor.check_mcp_cli_spawn(host.vault)
+        assert spawn.status == "PASS", spawn.message
+        memory = doctor.check_memory_db_path(host.vault)
+        assert memory.status == "PASS" and "do not pin" not in memory.message
+        [(_, _, entry)] = doctor._discover_mcp_schist_entries(host.vault)
+        assert entry["command"] == host.node
+
+    @pytest.mark.parametrize("fmt", ["claude", "opencode"])
+    def test_command_survives_the_shell(self, host, capsys, fmt):
+        out = self._print(host, capsys, fmt, agent_id="second-client").out
+        command = next(line for line in out.splitlines() if " mcp add " in line)
+        words = shlex.split(command)
+        assert words[words.index("--") + 1:] == [host.node, host.entry]
+        assert f"SCHIST_BIN={host.tools / 'schist'}" in words
+        assert "SCHIST_AGENT_ID=second-client" in words
+        assert "SCHIST_IDENTITY=laptop" in words
+
+    def test_unresolved_paths_are_left_out_with_a_warning(
+            self, host, capsys, monkeypatch, tmp_path):
+        for name in ("schist", "schist-ingest"):
+            (host.tools / name).unlink()
+        monkeypatch.setenv("PATH", str(tmp_path / "empty"))
+        legacy = host.home / ".openclaw" / "memory" / "agent-state.db"
+        legacy.parent.mkdir(parents=True)
+        legacy.write_text("")
+
+        printed = self._print(host, capsys, "cursor")
+
+        config = json.loads(printed.out[printed.out.index("{"):])["mcpServers"]["schist"]
+        assert config["command"] == "node"
+        assert sorted(config["env"]) == [
+            "SCHIST_AGENT_ID", "SCHIST_IDENTITY", "SCHIST_VAULT_PATH"]
+        for name in ("SCHIST_BIN", "SCHIST_INGEST_BIN", "SCHIST_MEMORY_DB", "`node`"):
+            assert name in printed.err
+
+    @pytest.mark.parametrize("bucket", ["archive-v0", "builds-v0", "environments-v2"])
+    def test_a_path_in_a_uv_cache_is_not_printed(
+            self, host, capsys, monkeypatch, tmp_path, bucket):
+        # A UV_CACHE_DIR with no `.cache/uv` in it, as on a cluster.
+        env_bin = tmp_path / "scratch" / "uvcache" / bucket / "x1" / "bin"
+        for name in ("schist", "schist-ingest", "node"):
+            _fake_bin(env_bin, name)
+        # A link into the cache is as short-lived as its target.
+        (host.tools / "schist").unlink()
+        (host.tools / "schist").symlink_to(env_bin / "schist")
+        (host.tools / "schist-ingest").unlink()
+        monkeypatch.setenv("PATH", str(env_bin))
+        monkeypatch.setenv("SCHIST_INGEST_BIN", str(env_bin / "schist-ingest"))
+
+        printed = self._print(host, capsys, "cursor")
+
+        assert bucket not in printed.out
+        for name in ("SCHIST_BIN", "SCHIST_INGEST_BIN", "`node`"):
+            assert name in printed.err
+
+    @pytest.mark.parametrize("found, kept", [
+        ("/scratch/me/uvcache/builds-v0/.tmp1/bin/schist", False),
+        ("/scratch/me/uvcache/archive-v0/abc/bin/schist", False),
+        ("/scratch/me/uvcache/environments-v2/s-1/bin/schist", False),
+        ("/opt/tools/bin/schist", True),
+    ])
+    def test_cli_found_on_path(self, host, monkeypatch, found, kept):
+        # Not under tmp_path: a `tmp` directory in the path is left out anyway.
+        from schist.doctor import _stable_cli_path
+
+        (host.tools / "schist").unlink()
+        monkeypatch.setattr("shutil.which", lambda name, path=None: found)
+
+        assert _stable_cli_path("schist") == (found if kept else None)
+
+    def test_agent_id_flag_reaches_the_config(self, host, capsys, monkeypatch):
+        from schist.__main__ import main
+
+        monkeypatch.setattr("sys.argv", [
+            "schist", "--vault", host.vault, "init", "--print-mcp-config",
+            "--format", "cursor", "--identity", "laptop", "--agent-id", "claude-code",
+            "--mcp-server-path", host.entry])
+        with pytest.raises(SystemExit) as exit_info:
+            main()
+        assert exit_info.value.code == 0
+        out = capsys.readouterr().out
+        env = json.loads(out[out.index("{"):])["mcpServers"]["schist"]["env"]
+        assert (env["SCHIST_AGENT_ID"], env["SCHIST_IDENTITY"]) == ("claude-code", "laptop")
+
+
 class TestPrintMcpConfig:
+    @pytest.fixture(autouse=True)
+    def _no_host_paths(self, monkeypatch):
+        # What is installed differs by machine; TestPrintMcpConfigPaths covers
+        # how the paths are resolved.
+        monkeypatch.setattr("schist.sync._node_path", lambda: "node")
+        monkeypatch.setattr("schist.sync._client_env_paths", dict)
+
     def test_claude_emits_mcp_add_command(self, tmp_path, capsys):
         """`--format claude` prints a runnable `claude mcp add` command — Claude
         Code's user-scope config lives in ~/.claude.json, registered via the

@@ -4190,15 +4190,31 @@ _EPHEMERAL_BIN_MARKERS = (
 )
 
 
+# uv's cache directories that hold environments, which `uv run --with`, `uvx`,
+# and script runs use and `uv cache` removes. They are matched by their own
+# names because UV_CACHE_DIR can put the cache anywhere.
+_UV_CACHE_ENV_DIRS = tuple(
+    f"{os.sep}{name}{os.sep}"
+    for name in ("archive-v0", "builds-v0", "environments-v2"))
+
+
+def _in_uv_cache(path: str) -> bool:
+    """Whether `path`, or the file it links to, is in an environment in uv's cache."""
+    return any(d in p for p in (path, os.path.realpath(path))
+               for d in _UV_CACHE_ENV_DIRS)
+
+
 def _stable_cli_path(name: str) -> Optional[str]:
     """Absolute path to `name` that is safe to write into a client config."""
     # ~/.local/bin is where both documented install methods land
     # (`uv tool install`, `pipx install`) and is stable across upgrades.
     preferred = Path.home() / ".local" / "bin" / name
-    if preferred.is_file() and os.access(preferred, os.X_OK):
+    if (preferred.is_file() and os.access(preferred, os.X_OK)
+            and not _in_uv_cache(str(preferred))):
         return str(preferred)
     found = shutil.which(name)
-    if found and not any(m in found for m in _EPHEMERAL_BIN_MARKERS):
+    if (found and not _in_uv_cache(found)
+            and not any(m in found for m in _EPHEMERAL_BIN_MARKERS)):
         return found
     return None
 

@@ -147,8 +147,13 @@ schist --vault ~/vault init --print-mcp-config --format claude --identity laptop
 # then run the printed `claude mcp add ...` line
 ```
 
-The command bakes in `SCHIST_VAULT_PATH`, `SCHIST_AGENT_ID`, and
-`SCHIST_IDENTITY` from the flags above. On older Claude Code CLIs that
+The command bakes in `SCHIST_VAULT_PATH` and `SCHIST_IDENTITY` from the flags
+above, and `SCHIST_AGENT_ID`, which is the identity unless `--agent-id` names
+this client (for example, two clients on one spoke). It also writes the absolute
+paths of `node`, `schist` (`SCHIST_BIN`), `schist-ingest`
+(`SCHIST_INGEST_BIN`), and the memory database (`SCHIST_MEMORY_DB`), so a client
+started outside your shell finds them. A path it cannot resolve is left out,
+with a warning. On older Claude Code CLIs that
 predate `mcp add`, the same output also includes a commented JSON
 fallback — uncomment that block and hand-merge it under the top-level
 `mcpServers` key in `~/.claude.json`. The fallback shape is:
@@ -157,12 +162,15 @@ fallback — uncomment that block and hand-merge it under the top-level
 {
   "mcpServers": {
     "schist": {
-      "command": "node",
+      "command": "/usr/local/bin/node",
       "args": ["/path/to/schist/mcp-server/dist/index.js"],
       "env": {
         "SCHIST_VAULT_PATH": "/home/you/vault",
         "SCHIST_AGENT_ID": "laptop",
-        "SCHIST_IDENTITY": "laptop"
+        "SCHIST_IDENTITY": "laptop",
+        "SCHIST_BIN": "/home/you/.local/bin/schist",
+        "SCHIST_INGEST_BIN": "/home/you/.local/bin/schist-ingest",
+        "SCHIST_MEMORY_DB": "/home/you/.schist/memory/agent-state.db"
       }
     }
   }
