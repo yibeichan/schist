@@ -779,6 +779,23 @@ def name_collisions(names, added) -> list[tuple[bytes, bytes]]:
     return found
 
 
+def existing_collisions(git_dir: str) -> list[tuple[str, str]]:
+    """Pairs of paths at `git_dir`'s HEAD that collide as name_collisions
+    describes, for `schist doctor`: the hook reports only those a push adds.
+    Raises as _git_nul_tokens does."""
+    names: dict[bytes, set[bytes]] = {}
+    totals = [0, 0]
+    for path in _git_nul_tokens(["git", "--no-replace-objects", "--git-dir", git_dir, "ls-tree",
+                                 "-r", "-t", "-z", "--name-only", "--full-tree", "HEAD"], 60):
+        _count_listed(path, totals)
+        parent, slash, name = path.rpartition(b"/")
+        names.setdefault(parent + slash, set()).add(name)
+    return [((prefix + other).decode("utf-8", "backslashreplace"),
+             (prefix + name).decode("utf-8", "backslashreplace"))
+            for prefix, here in names.items()
+            for name, other in name_collisions(here, here)]
+
+
 def find_uncheckoutable(oldrev: str, newrev: str,
                         collisions: dict[str, str] | None = None) -> list[str]:
     """Paths in `newrev` that break a checkout or a later pull on a Linux or

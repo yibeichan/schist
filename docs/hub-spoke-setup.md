@@ -319,7 +319,8 @@ them. Each violation says why:
   is already on the hub does not block unrelated pushes: either side can still
   be edited, renamed or removed. Moving or renaming a directory that holds such
   a pair counts as adding its names, so that push is refused unless it also
-  renames or removes one of the pair.
+  renames or removes one of the pair. `schist doctor --hub-path` warns about
+  such pairs.
 
 A push can also be refused for its refs and its files at once, including
 files on the refused ref itself; the message then lists both, under

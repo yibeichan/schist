@@ -7033,6 +7033,42 @@ class TestHubWildcardWriters:
         assert "Hub wildcard writers" in labels
 
 
+class TestHubNameCollisions:
+    """#1028: the hook lets a pair already on the hub stay, so doctor names it."""
+
+    def _hub(self, tmp_path, *paths):
+        hub = tmp_path / "hub.git"
+        subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(hub)], check=True)
+        stream = b"commit refs/heads/main\ncommitter t <t@example.com> 0 +0000\ndata 2\nc\n"
+        for path in paths:
+            stream += b"M 100644 inline " + path.encode() + b"\ndata 2\nx\n\n"
+        subprocess.run(["git", "fast-import", "--quiet"], cwd=hub, input=stream, check=True)
+        return str(hub)
+
+    def test_pairs_are_named(self, tmp_path):
+        from schist.doctor import check_hub_name_collisions
+        r = check_hub_name_collisions(self._hub(
+            tmp_path, "research/Report.md", "research/report.md", "Notes/a.md", "notes/b.md"))
+        assert r.status == "WARN"
+        assert "2 pair(s)" in r.message
+        assert "research/Report.md and research/report.md" in r.message
+        assert "Notes and notes" in r.message
+        assert "rename one of that inner pair first" in r.fix
+
+    def test_clean_hub_passes_and_is_registered(self, tmp_path):
+        from schist.doctor import check_hub_name_collisions, run_doctor
+        hub = self._hub(tmp_path, "research/a.md", "notes/a.md")
+        assert check_hub_name_collisions(hub).status == "PASS"
+        assert "Hub name collisions" in [r.label for r in run_doctor(None, None, hub_path=hub)]
+
+    def test_skips_what_it_cannot_read(self, tmp_path):
+        from schist.doctor import check_hub_name_collisions
+        assert check_hub_name_collisions(None).status == "SKIP"
+        empty = tmp_path / "empty.git"
+        subprocess.run(["git", "init", "-q", "--bare", str(empty)], check=True)
+        assert check_hub_name_collisions(str(empty)).status == "SKIP"       # unborn HEAD
+
+
 class TestMcpServerPathResolution:
     """Which server file the connection-rule check reads for a configured
     command: a missing node script, a relative path, and npx package lists."""
