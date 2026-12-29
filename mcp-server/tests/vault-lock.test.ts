@@ -9,6 +9,7 @@ import * as path from "path";
 import { fileURLToPath } from "url";
 import { withVaultLock, helperWaitedOnLock, VaultLockTimeout, VaultLockFailed, _resetVaultLockWarningForTests } from "../src/vault-lock.js";
 import { localSchistWrapperScript, spawnHolder, tryLock } from "./local-schist-bin.js";
+import { isRunning } from "./process-liveness.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, "..", "..");
@@ -36,19 +37,6 @@ afterAll(() => {
   else process.env.SCHIST_LOCK_BIN = prevBin;
   fs.rmSync(tmp, { recursive: true, force: true });
 });
-
-// A process that was killed but not yet reaped still answers kill(pid, 0). In
-// a container whose PID 1 does not reap orphans, a group-killed background
-// child stays a zombie for good, so liveness reads the state from /proc (#741).
-// /proc is Linux-specific: elsewhere the read fails and this reports "running".
-function isRunning(pid: number): boolean {
-  // Only ESRCH means no such process; EPERM means it exists.
-  try { process.kill(pid, 0); } catch (e) { if ((e as NodeJS.ErrnoException).code === "ESRCH") return false; }
-  try {
-    const stat = fs.readFileSync(`/proc/${pid}/stat`, "utf-8");
-    return stat.slice(stat.lastIndexOf(")") + 2, stat.lastIndexOf(")") + 3) !== "Z";
-  } catch { return true; }
-}
 
 const probe = () => tryLock(wrapper, vault, 0.2);
 

@@ -24,6 +24,7 @@ import * as path from "path";
 import * as os from "os";
 import { execFile as execFileCb } from "child_process";
 import { promisify } from "util";
+import { isRunning } from "./process-liveness.js";
 
 const execFile = promisify(execFileCb);
 
@@ -123,9 +124,8 @@ async function assertHookChainKilled(pidFile: string, marker: string): Promise<v
   expect(pid).toBeGreaterThan(0);
   // Past the 500ms SIGTERM→SIGKILL escalation window.
   await sleep(900);
-  // Signal 0 probes liveness; the detached-group kill must have taken the
-  // hook's shell down with git.
-  expect(() => process.kill(pid, 0)).toThrow();
+  // The detached-group kill must have taken the hook's shell down with git.
+  expect(isRunning(pid)).toBe(false);
   // Once the hook's full sleep window since its PID appeared has elapsed, its
   // completion marker must still be absent — the sleep was killed.
   await sleep(HOOK_SLEEP_S * 1000 + 500 - 900);
