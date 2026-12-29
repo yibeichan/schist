@@ -16,9 +16,10 @@ Entry format, one line per entry::
 A value is written bare when it has no space and no double quote.
 Otherwise it is wrapped in double quotes. Inside either form a backslash is
 written ``\\\\`` and, inside quotes, a double quote ``\\"``. Control
-characters, other whitespace, line separators and undecodable bytes are
-written as ``\\xNN`` or ``\\uNNNN`` escapes, so a value never holds a
-character that ends a line or splits a field. A list value is written
+characters, other whitespace, line separators, invisible format characters
+and undecodable bytes are written as ``\\xNN``, ``\\uNNNN`` or
+``\\UNNNNNNNN`` escapes, so a value never holds a character that ends a line,
+splits a field or changes how the rest is displayed. A list value is written
 ``[item, item]`` with each item formatted like a scalar value.
 
 A reader splits each field on its first ``=``. The ``files`` list is the last
@@ -34,6 +35,7 @@ import datetime
 import logging
 import os
 import re
+import unicodedata
 from pathlib import Path
 from typing import Sequence, Union
 
@@ -58,7 +60,8 @@ def sanitize_log_field(value: str) -> str:
 
 
 def _escape_char(c: str) -> str:
-    """One character, with control bytes and undecodable bytes made visible.
+    """One character, with control bytes, format characters and undecodable
+    bytes made visible.
 
     A filename that is not valid UTF-8 reaches us as surrogate
     escapes (U+DC80..U+DCFF, one per raw byte). Those cannot be encoded to the
@@ -78,6 +81,10 @@ def _escape_char(c: str) -> str:
     # refused path could carry a forged "REJECTED: rate limit" line (#813).
     if 0x80 <= o <= 0x9F or o in (0x2028, 0x2029):
         return "\\u%04x" % o
+    # Format characters are invisible, and some (U+202E RIGHT-TO-LEFT OVERRIDE)
+    # reorder the text around them, so a name would look like another name.
+    if o > 0x9F and unicodedata.category(c) == "Cf":
+        return "\\u%04x" % o if o <= 0xFFFF else "\\U%08x" % o
     return c
 
 
