@@ -3800,3 +3800,190 @@ class TestUncheckoutable:
         r = push(_tree_with(git_in, deep))
         assert r.returncode != 0 and tip() == before
         assert "path longer than 1023 bytes" in r.stderr
+
+
+# ── Names a case-insensitive disk cannot tell apart ─────────────────────────
+
+
+def _commit_paths(git_in, paths, parent):
+    """A commit holding vault.yaml and exactly `paths` (path -> content),
+    written without a working tree, so it works on any filesystem."""
+    def write(node):
+        entries = []
+        for name, value in node.items():
+            if isinstance(value, dict):
+                entries.append(("40000", name, write(value)))
+            else:
+                entries.append(("100644", name,
+                                git_in("hash-object", "-w", "--stdin", data=value)))
+        entries.sort(key=lambda e: e[1] + (b"/" if e[0] == "40000" else b""))
+        raw = b"".join(m.encode() + b" " + n + b"\0" + bytes.fromhex(o) for m, n, o in entries)
+        return git_in("hash-object", "-t", "tree", "-w", "--literally", "--stdin", data=raw)
+
+    root: dict = {b"vault.yaml": _HISTORY_VAULT}
+    for path, content in paths.items():
+        *dirs, name = path.encode("utf-8", "surrogateescape").split(b"/")
+        node = root
+        for d in dirs:
+            node = node.setdefault(d, {})
+        node[name] = content
+    return git_in("commit-tree", write(root), "-p", parent, "-m", "x")
+
+
+def _files(*paths):
+    return {path: f"{path!r}\n".encode() for path in paths}
+
+
+_BASE = ("research/Report.md", "research/plain.md", "research/Notes/a.md")
+
+# id: (paths the push leaves besides _BASE, (added path, the one it collides with))
+_COLLIDING = {
+    "with-a-file-already-there": (["research/report.md"],
+                                  ("research/report.md", "research/Report.md")),
+    "two-added-at-once": (["research/New.md", "research/new.md"],
+                          ("research/new.md", "research/New.md")),
+    "two-directories": (["research/notes/b.md"], ("research/notes", "research/Notes")),
+    "file-and-directory": (["research/notes"], ("research/notes", "research/Notes")),
+    "directory-and-file": (["research/PLAIN.md/x.md"],
+                           ("research/PLAIN.md", "research/plain.md")),
+    "non-ascii-case": (["research/Été.md", "research/été.md"],
+                       ("research/été.md", "research/Été.md")),
+    "full-case-folding": (["research/STRASSE.md", "research/straße.md"],
+                          ("research/straße.md", "research/STRASSE.md")),
+    "nfc-and-nfd": (["research/caf\u00e9.md", "research/cafe\u0301.md"],
+                    ("research/caf\u00e9.md", "research/cafe\u0301.md")),
+    "not-utf8": (["research/\udce9A.md", "research/\udce9a.md"],
+                 ("research/\udce9a.md", "research/\udce9A.md")),
+    "at-the-root": (["Research/x.md"], ("Research", "research")),
+}
+
+
+@pytest.fixture
+def collision_hub(raw_hub, monkeypatch):
+    """raw_hub with _BASE on `main`. `tip_of(paths)` is a commit on the hub's
+    tip holding exactly `paths`."""
+    hub, git_in, push, tip = raw_hub
+    r = push(_commit_paths(git_in, _files(*_BASE), "main"), identity="admin")
+    assert r.returncode == 0, r.stderr
+    monkeypatch.chdir(hub.parent / "work")
+
+    def tip_of(paths):
+        return _commit_paths(git_in, paths, tip())
+
+    return hub, git_in, push, tip, tip_of
+
+
+def _put_unchecked(hub, git_in, commit):
+    """Set the hub's `main` to `commit` with the hook aside."""
+    hook = hub / "hooks" / "pre-receive"
+    hook.rename(hook.with_suffix(".off"))
+    git_in("push", "-q", "--force", str(hub), f"{commit}:refs/heads/main")
+    hook.with_suffix(".off").rename(hook)
+
+
+def _collisions(old, new):
+    found: dict[str, str] = {}
+    assert pre_receive.find_uncheckoutable(old, new, found) == []
+    return found
+
+
+@pytest.mark.reads_blobs
+class TestNameCollisions:
+    @pytest.mark.parametrize("case", _COLLIDING)
+    def test_an_added_name_that_collides_is_found_and_named(self, collision_hub, case):
+        _hub, _git_in, _push, tip, tip_of = collision_hub
+        added, expected = _COLLIDING[case]
+        kept = [p for p in _BASE if not any(a == p or p.startswith(a + "/") for a in added)]
+        assert _collisions(tip(), tip_of(_files(*kept, *added))) == dict([expected])
+
+    def test_names_that_differ_otherwise_are_accepted(self, collision_hub):
+        _hub, _git_in, push, _tip, tip_of = collision_hub
+        r = push(tip_of(_files(*_BASE, "research/report2.md", "research/cafe.md",
+                               "research/caf\u00e9.md", "research/Notes/Report.md",
+                               "research/other/a.md")))
+        assert r.returncode == 0, r.stderr
+
+    def test_a_case_only_rename_is_accepted(self, collision_hub):
+        _hub, _git_in, push, _tip, tip_of = collision_hub
+        r = push(tip_of(_files("research/report.md", "research/plain.md", "research/notes/a.md")))
+        assert r.returncode == 0, r.stderr
+
+    @pytest.mark.parametrize("identity", ["alpha", "admin"])
+    def test_the_push_is_refused_with_both_paths(self, collision_hub, identity):
+        _hub, _git_in, push, tip, tip_of = collision_hub
+        before = tip()
+        r = push(tip_of(_files(*_BASE, "research/report.md")), identity=identity)
+        assert r.returncode != 0
+        assert ("research/report.md and research/Report.md "
+                "(scope: (names that differ only in letter case or Unicode form))") in r.stderr
+        assert "REJECTED: push contains files the hub refuses for every identity" in r.stderr
+        assert "git reset --soft origin/main" in r.stderr
+        assert "Check vault.yaml" not in r.stderr
+        assert tip() == before
+
+    def test_a_new_served_branch_is_checked_against_nothing(self, collision_hub):
+        _hub, _git_in, _push, _tip, tip_of = collision_hub
+        new = tip_of(_files(*_BASE, "research/report.md"))
+        assert _collisions("0" * 40, new) == {"research/report.md": "research/Report.md"}
+
+    def test_a_pair_already_on_the_hub_blocks_only_new_collisions(self, collision_hub):
+        hub, git_in, push, tip, tip_of = collision_hub
+        # Put the pair there as an older hub would have.
+        pair = _files(*_BASE, "research/report.md")
+        old = tip_of(pair)
+        _put_unchecked(hub, git_in, old)
+
+        def accepted(paths):
+            r = push(tip_of(paths))
+            assert r.returncode == 0, r.stderr
+
+        accepted({**pair, "research/unrelated.md": b"u\n"})
+        accepted({**pair, "research/report.md": b"edited\n"})
+        r = push(tip_of({**pair, "research/REPORT.md": b"third\n"}))
+        assert r.returncode != 0 and "research/REPORT.md and research/Report.md" in r.stderr
+        accepted(_files(*_BASE, "research/report-2.md"))           # one side renamed
+        assert tip() != old
+
+    def test_one_side_of_a_pair_can_be_removed(self, collision_hub):
+        hub, git_in, push, _tip, tip_of = collision_hub
+        old = tip_of(_files(*_BASE, "research/report.md"))
+        _put_unchecked(hub, git_in, old)
+        r = push(tip_of(_files(*_BASE)))
+        assert r.returncode == 0, r.stderr
+
+    @pytest.mark.parametrize("identity", ["alpha", "admin"])
+    def test_a_moved_directory_adds_its_names(self, collision_hub, identity):
+        hub, git_in, push, tip, tip_of = collision_hub
+        pair = _files(*_BASE, "research/d/Q.md", "research/d/q.md")
+        _put_unchecked(hub, git_in, tip_of(pair))
+        before = tip()
+
+        def moved(*names):
+            return tip_of(_files(*_BASE, *(f"research/e/{n}" for n in names)))
+
+        r = push(moved("Q.md", "q.md"), identity=identity)
+        assert r.returncode != 0
+        assert "research/e/q.md and research/e/Q.md" in r.stderr
+        assert tip() == before
+        r = push(moved("Q.md", "q-2.md"), identity=identity)
+        assert r.returncode == 0, r.stderr
+
+    def test_renaming_a_colliding_directory_needs_its_inner_pair_renamed(self, collision_hub):
+        """`research/notes/` collides with `research/Notes/` and holds a pair."""
+        hub, git_in, push, _tip, tip_of = collision_hub
+        _put_unchecked(hub, git_in,
+                       tip_of(_files(*_BASE, "research/notes/B.md", "research/notes/b.md")))
+        r = push(tip_of(_files(*_BASE, "research/kept/B.md", "research/kept/b.md")))
+        assert r.returncode != 0 and "research/kept/b.md and research/kept/B.md" in r.stderr
+        r = push(tip_of(_files(*_BASE, "research/kept/B.md", "research/kept/b-2.md")))
+        assert r.returncode == 0, r.stderr
+
+    def test_many_collisions_are_capped(self, collision_hub, monkeypatch):
+        _hub, _git_in, _push, tip, tip_of = collision_hub
+        monkeypatch.setattr("schist.pre_receive.MAX_REPORTED_VIOLATIONS", 3)
+        names = [f"research/{c}{i}.md" for i in range(9) for c in "nN"]
+        assert len(_collisions(tip(), tip_of(_files(*_BASE, *names)))) == 3
+
+    def test_an_overlong_name_is_not_normalized(self):
+        long = b"a" * 256
+        assert pre_receive.name_collisions([long, long.upper()], {long, long.upper()}) == []

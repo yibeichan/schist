@@ -23,6 +23,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import unicodedata
 from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
@@ -177,6 +178,8 @@ NON_UTF8_SCOPE = "(path is not valid UTF-8)"
 AGENT_FILE_SCOPE = "(agent-instruction file; needs '*' write)"
 # Violation.scope for a path that would make `git checkout` fail on a spoke
 CHECKOUT_SCOPE = "(git could not check this path out)"
+# Violation.scope for two names in one directory that a macOS disk cannot hold
+COLLISION_SCOPE = "(names that differ only in letter case or Unicode form)"
 
 
 @dataclass
@@ -187,6 +190,7 @@ class Violation:
     filepath: str
     scope: str
     refname: str
+    other: str | None = None    # the second path of a name collision
 
 
 def resolve_identity() -> str | None:
@@ -747,12 +751,50 @@ def _misplaced(entries: list[tuple[bytes, bytes, bytes]]) -> set[bytes]:
     return bad
 
 
-def find_uncheckoutable(oldrev: str, newrev: str) -> list[str]:
+def _fold_name(name: bytes) -> str:
+    """The form under which two names are one file on a case-insensitive disk
+    that also ignores Unicode normalization, as macOS is by default: canonical
+    caseless matching (NFD, full case folding, NFD). Bytes that are not UTF-8
+    are kept as they are."""
+    if name.isascii():
+        return name.lower().decode("ascii")     # the same result, faster
+    text = unicodedata.normalize("NFD", name.decode("utf-8", "surrogateescape"))
+    return unicodedata.normalize("NFD", text.casefold())
+
+
+def name_collisions(names, added) -> list[tuple[bytes, bytes]]:
+    """(name in `added`, the name it collides with) for the names of one
+    directory. A collision between two names not in `added` is not listed. An
+    added name is paired with one that was already there, if any. Names over
+    MAX_NAME_BYTES are left out: no checkout takes them, and normalizing an
+    unbounded name can take quadratic time."""
+    first: dict[str, bytes] = {}
+    found = []
+    for name in sorted(names, key=lambda n: (n in added, n)):
+        if len(name) > MAX_NAME_BYTES:
+            continue
+        other = first.setdefault(_fold_name(name), name)
+        if other != name and name in added:
+            found.append((name, other))
+    return found
+
+
+def find_uncheckoutable(oldrev: str, newrev: str,
+                        collisions: dict[str, str] | None = None) -> list[str]:
     """Paths in `newrev` that break a checkout or a later pull on a Linux or
     macOS spoke: names git or the filesystem will not take, entries that are
     not what their mode says, and malformed directories. Git accepts all of
-    these in a push, and one is enough to stop every spoke. Names that only
-    collide on a case-insensitive filesystem are not looked for.
+    these in a push, and one is enough to stop every spoke.
+
+    `collisions`, when given, is filled with {added path: the other path} for
+    each name the push adds to a directory that differs from another name there
+    only in letter case or Unicode form: git takes both, and a default macOS
+    disk holds one file for the two. A directory's name counts like a file's.
+    Names already in a directory are not reported, so a push can change, rename
+    or remove either side of an existing pair. A moved or renamed directory is
+    compared with nothing at its new path, so every name in it counts as added:
+    a pair inside it refuses the push unless one of the two is renamed or
+    removed in that push.
 
     Tree objects are read as stored. `ls-tree -r` cannot stand in for that: it
     omits an empty directory, and shows an entry named `a/b` as a file in `a`.
@@ -795,6 +837,16 @@ def find_uncheckoutable(oldrev: str, newrev: str) -> list[str]:
             for name in _misplaced(entries) - _misplaced(old_entries):
                 _count_listed(prefix + name, totals)
                 bad[prefix + name] = None
+            if collisions is not None:
+                names_here = {name for _mode, name, _id in entries}
+                added = names_here - {name for _mode, name, _id in old_entries}
+                if added:
+                    for name, other in name_collisions(names_here, added):
+                        if len(collisions) >= MAX_REPORTED_VIOLATIONS:
+                            break
+                        _count_listed(prefix + name, totals)
+                        collisions[(prefix + name).decode("utf-8", "surrogateescape")] = (
+                            (prefix + other).decode("utf-8", "surrogateescape"))
             unchanged = set(old_entries)
             for entry in entries:
                 if entry in unchanged:
@@ -943,7 +995,7 @@ def check_push(
 def format_rejection(violations: list[Violation], branch: str = "refs/heads/main") -> str:
     """Format a human-readable rejection message. `branch` is the served
     branch, which the frontmatter hint tells the pusher to reset to."""
-    content_only = (NON_UTF8_SCOPE, FRONTMATTER_SCOPE, CHECKOUT_SCOPE)
+    content_only = (NON_UTF8_SCOPE, FRONTMATTER_SCOPE, CHECKOUT_SCOPE, COLLISION_SCOPE)
     # Both spoke-side classifiers key on the `REJECTED:` prefix, not on the
     # words after it, so the header may say what was refused (#795).
     if all(v.scope in content_only for v in violations):
@@ -959,7 +1011,10 @@ def format_rejection(violations: list[Violation], branch: str = "refs/heads/main
         "Violations:",
     ]
     for v in violations[:MAX_REPORTED_VIOLATIONS]:
-        lines.append(f"  - {_sanitize_log_field(v.filepath)} (scope: {_sanitize_log_field(v.scope)})")
+        path = _sanitize_log_field(v.filepath)
+        if v.other is not None:
+            path += f" and {_sanitize_log_field(v.other)}"
+        lines.append(f"  - {path} (scope: {_sanitize_log_field(v.scope)})")
     if len(violations) > MAX_REPORTED_VIOLATIONS:
         lines.append(f"  ... and {len(violations) - MAX_REPORTED_VIOLATIONS} more")
     lines.append("")
@@ -980,6 +1035,14 @@ def format_rejection(violations: list[Violation], branch: str = "refs/heads/main
             f"`git reset --soft origin/{_sanitize_log_field(branch.removeprefix('refs/heads/'))}` "
             "and recommit."
         )
+    if any(v.scope == COLLISION_SCOPE for v in violations):
+        lines.append(
+            "A default macOS disk holds only one file for two such names, so a spoke there "
+            "could not check both out; they are refused for every identity. Each line names "
+            "the path this push adds, then the one it collides with. Rename or remove one, then "
+            f"`git reset --soft origin/{_sanitize_log_field(branch.removeprefix('refs/heads/'))}` "
+            "and recommit."
+        )
     bad_refs = {v.refname for v in violations if v.scope == FRONTMATTER_SCOPE}
     if bad_refs:
         # Reset to the ref that carried the note, so the hint never squashes
@@ -995,8 +1058,8 @@ def format_rejection(violations: list[Violation], branch: str = "refs/heads/main
         )
     agent_files = {v.filepath for v in violations if v.scope == AGENT_FILE_SCOPE}
     if agent_files:
-        # A checkout fault is listed for one path of several, so any counts.
-        refused_for_all = any(v.scope == CHECKOUT_SCOPE
+        # A checkout fault or collision is listed for one path of several, so any counts.
+        refused_for_all = any(v.scope in (CHECKOUT_SCOPE, COLLISION_SCOPE)
                               or v.scope in content_only and v.filepath in agent_files
                               for v in violations)
         lines.append(
@@ -1395,7 +1458,8 @@ def main(
             changed_files = get_changed_files(oldrev, newrev, totals=scope_totals)
             bad_frontmatter = find_bad_frontmatter(oldrev, newrev, changed_files,
                                                    totals=scan_totals)
-            uncheckoutable = (find_uncheckoutable(oldrev, newrev)
+            collisions: dict[str, str] = {}
+            uncheckoutable = (find_uncheckoutable(oldrev, newrev, collisions)
                               if refname == branch else [])
         except ScanLimitExceeded as e:
             _report_ref_reasons(identity, ref_reasons, log_path)
@@ -1439,6 +1503,9 @@ def main(
         all_violations.extend(Violation(identity=identity, filepath=path,
                                         scope=CHECKOUT_SCOPE, refname=refname)
                               for path in uncheckoutable)
+        all_violations.extend(Violation(identity=identity, filepath=path, other=other,
+                                        scope=COLLISION_SCOPE, refname=refname)
+                              for path, other in collisions.items())
 
     _report_ref_reasons(identity, ref_reasons, log_path)
 

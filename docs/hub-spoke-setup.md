@@ -310,8 +310,16 @@ them. Each violation says why:
   says), which ordinary git commands never write. Rename or remove the path,
   then reset and recommit the same way. Only what the push changes on the
   served branch is checked, so such a path already on the hub can still be
-  removed. Names that differ only in letter case or Unicode form are not refused,
-  though they collide on a default macOS disk.
+  removed.
+- `(names that differ only in letter case or Unicode form)`: the push adds a
+  file or directory whose name differs from another in the same directory only
+  that way (`Report.md` beside `report.md`, `Notes/` beside `notes/`, or a
+  composed and a decomposed `é`). A default macOS disk holds one file for the
+  two. Rename or remove one, then reset and recommit the same way. A pair that
+  is already on the hub does not block unrelated pushes: either side can still
+  be edited, renamed or removed. Moving or renaming a directory that holds such
+  a pair counts as adding its names, so that push is refused unless it also
+  renames or removes one of the pair.
 
 A push can also be refused for its refs and its files at once, including
 files on the refused ref itself; the message then lists both, under
