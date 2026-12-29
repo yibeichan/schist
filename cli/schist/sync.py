@@ -1158,20 +1158,10 @@ _ACL_REJECTION_RE = re.compile(
 _REMOTE_DECLINED_RE = re.compile(
     r"^\s*!\s*\[remote rejected\]", re.MULTILINE)
 
-# classifyPushFailure in mcp-server/src/tools.ts already made this
-# distinction — the CLI is the half that never got it — and the branch ORDER
-# here matches it deliberately. The token MATCHING does not: tools.ts tests
-# `text.includes("updates were rejected")` and the two parentheticals as bare
-# substrings against combined output, which the filepath-echo described below
-# steers exactly as it steered this regex's first draft. There it is worse
-# than a wrong header, because a `non-fast-forward` verdict is what triggers
-# #500's auto-recovery, so a crafted filename aims a pull-rebase-push loop at
-# a refusal that can never succeed. Filed separately rather than fixed here.
-#
-# Nothing ENFORCES the alignment either — no fixture covers push-failure
-# classification (#543/#594) — so this comment is the only link between them;
-# the shared fixture lands with the #594 half, where both consumers can be
-# written at once.
+# classifyPushFailure in mcp-server/src/tools.ts makes the same distinction,
+# in the same branch order. schema/transport-classification-parity.json holds
+# the hub's refusal messages and the class each gets; both test suites read
+# it, so the two classifiers cannot drift apart on them unnoticed.
 #
 # Both alternatives are anchored at LINE START, and that anchoring is the
 # whole point rather than tidiness. The hub echoes the offending FILEPATH

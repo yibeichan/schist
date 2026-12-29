@@ -649,6 +649,42 @@
       "network": false,
       "mcp_class": "other",
       "why": "a vault path on a line no transport producer wrote is not transport evidence"
+    },
+    {
+      "name": "hub-refusal-out-of-scope-write",
+      "input": "remote: REJECTED: push contains out-of-scope writes\nremote: Identity: cluster-mario\nremote: \nremote: Violations:\nremote:   - decisions/plan.md (scope: decisions)\nremote: \nremote: Check vault.yaml access rules for your identity.\nTo schist-hub:vault.git\n ! [remote rejected] main -> main (pre-receive hook declined)\nerror: failed to push some refs to 'schist-hub:vault.git'",
+      "network": false,
+      "mcp_class": "acl-rejected",
+      "why": "#1029: only a vault.yaml grant or moving the file helps"
+    },
+    {
+      "name": "hub-refusal-agent-instruction-file",
+      "input": "remote: REJECTED: push contains agent-instruction files this identity may not change\nremote: Identity: cluster-mario\nremote: \nremote: Violations:\nremote:   - research/CLAUDE.md (scope: (agent-instruction file; needs '*' write))\nremote: \nremote: Outside shared/skills/, only a '*' writer may add, change or delete files that coding agents load as instructions (CLAUDE.md, AGENTS.md, .claude/, .mcp.json and others, in any letter case). Rename the file or move it out of the synced directories (`schist sync push` commits what is left there), then `git reset --soft` the unpushed commits and recommit without it. A '*' writer can push it.\nTo schist-hub:vault.git\n ! [remote rejected] main -> main (pre-receive hook declined)\nerror: failed to push some refs to 'schist-hub:vault.git'",
+      "network": false,
+      "mcp_class": "acl-rejected",
+      "why": "#1029: the hub refuses the file from this identity every time"
+    },
+    {
+      "name": "hub-refusal-uncheckoutable-path",
+      "input": "remote: REJECTED: push contains files the hub refuses for every identity\nremote: Identity: cluster-mario\nremote: \nremote: Violations:\nremote:   - research/.git (scope: (git could not check this path out))\nremote: \nremote: A path git could not check out would stop every spoke's next pull, so it is refused for every identity: a name git reserves (`..`, `.git`), a name over 255 bytes, a symlink whose target is empty or over 1023 bytes, or a malformed directory (empty, a name used twice or out of order, an entry that is not what its mode says). Other paths may have the same fault: only one may be listed for each file, directory or name. Rename or remove them, then `git reset --soft origin/main` and recommit.\nTo schist-hub:vault.git\n ! [remote rejected] main -> main (pre-receive hook declined)\nerror: failed to push some refs to 'schist-hub:vault.git'",
+      "network": false,
+      "mcp_class": "acl-rejected",
+      "why": "#1029: the path has to be renamed and recommitted"
+    },
+    {
+      "name": "hub-refusal-other-ref",
+      "input": "remote: REJECTED: push updates refs this identity may not change\nremote:   - refs/heads/side: 'cluster-mario' may only push refs/heads/main\nTo schist-hub:vault.git\n ! [remote rejected] main -> main (pre-receive hook declined)\nerror: failed to push some refs to 'schist-hub:vault.git'",
+      "network": false,
+      "mcp_class": "acl-rejected",
+      "why": "#1029: shares its header with the fast-forward refusal; a rebase cannot help"
+    },
+    {
+      "name": "hub-refusal-rate-limit",
+      "input": "remote: REJECTED: rate limit exceeded (git_syncs_per_hour: 3/2)\nremote: Identity: cluster-mario\nremote: Retry after: 60 seconds (next slot available at 2023-11-14T22:14:20+00:00)\nTo schist-hub:vault.git\n ! [remote rejected] main -> main (pre-receive hook declined)\nerror: failed to push some refs to 'schist-hub:vault.git'",
+      "network": false,
+      "mcp_class": "rate-limited",
+      "cli_branch": "acl",
+      "why": "#1029: waiting clears it; the CLI has one branch for every hub refusal"
     }
   ]
 }

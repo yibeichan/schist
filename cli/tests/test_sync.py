@@ -6,6 +6,8 @@
 
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import os
 import shutil
@@ -2867,7 +2869,8 @@ def test_sync_push_prints_what_the_mcp_server_classifies(case, tmp_path, capsys)
 # The CLI branches that differ from CLI_BRANCH_FOR_MCP_CLASS for an asserted
 # MCP class: the hub's own ERROR lines are transport to MCP, and the CLI says
 # so in its own words.
-CLI_BRANCH_OVERRIDES = {("transport", "hub-transient"), ("other", "hub-inspection")}
+CLI_BRANCH_OVERRIDES = {("transport", "hub-transient"), ("other", "hub-inspection"),
+                        ("rate-limited", "acl")}
 
 
 def test_cli_wrapped_cases_are_what_the_cli_prints() -> None:
@@ -2879,6 +2882,31 @@ def test_cli_wrapped_cases_are_what_the_cli_prints() -> None:
     assert len(wrapped) >= 3
     for case in wrapped:
         assert case["input"] == f"{HUB_TRANSIENT_HEADER}\n{case['cli_input']}", case["name"]
+
+
+def test_hub_refusal_cases_open_with_the_line_the_hub_writes() -> None:
+    """A reworded refusal header must reach the corpus, or both classifiers
+    stay pinned to a message the hub no longer sends."""
+    from schist import pre_receive, rate_limit
+
+    def files(scope: str) -> str:
+        return pre_receive.format_rejection([pre_receive.Violation(
+            "cluster-mario", "research/x", scope, "refs/heads/main")])
+
+    err = io.StringIO()
+    with contextlib.redirect_stderr(err), patch("schist.pre_receive.log_ref_rejection"):
+        pre_receive._report_ref_reasons("cluster-mario", ["reason"], None)
+    messages = {
+        "hub-refusal-out-of-scope-write": files("decisions"),
+        "hub-refusal-agent-instruction-file": files(pre_receive.AGENT_FILE_SCOPE),
+        "hub-refusal-uncheckoutable-path": files(pre_receive.CHECKOUT_SCOPE),
+        "hub-refusal-other-ref": err.getvalue(),
+        "hub-refusal-rate-limit": rate_limit._format_rejection(
+            "cluster-mario", "git_syncs_per_hour", 2, 3, 60, 1_700_000_000),
+    }
+    cases = {c["name"]: c for c in _transport_parity_cases()}
+    for name, message in messages.items():
+        assert cases[name]["input"].splitlines()[0] == f"remote: {message.splitlines()[0]}", name
 
 
 def _expected_cli_branch(case: dict) -> str:
