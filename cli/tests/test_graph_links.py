@@ -81,6 +81,16 @@ def test_wikilink_parsing_is_linear_on_a_long_line(piece):
     assert time.monotonic() - start < 5
 
 
+def test_wikilink_parsing_is_linear_when_openers_find_no_partner():
+    # Single backticks inside a ``span``, then many escaped `` runs that each
+    # open a span of length one.
+    n = 40_000
+    body = "``" + " `" * n + " ``" + " \\`` x" * n
+    start = time.monotonic()
+    wikilink_targets(body)
+    assert time.monotonic() - start < 5
+
+
 def _edges(db: str) -> list[tuple[str, str, str]]:
     conn = sqlite3.connect(db)
     try:

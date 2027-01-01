@@ -1019,10 +1019,11 @@ def _blank_code_spans(text: str) -> str:
         k = seen.get(end - start, 0)
         while k < len(candidates) and candidates[k] <= i:
             k += 1
+        # Kept even without a partner, so no run is passed over twice.
+        seen[end - start] = k
         if k == len(candidates):
             i += 1
         else:
-            seen[end - start] = k
             i = candidates[k]
             out.append(text[pos:start] + '\0')
             pos = runs[i][1]
