@@ -9,6 +9,7 @@ import * as os from "os";
 import * as path from "path";
 import { fileURLToPath } from "url";
 import { loadVaultConfig, create_note, update_note } from "../src/tools.js";
+import { writeWarnings, MAX_FILE_CALLS, type FileSystem } from "../src/write-warnings.js";
 import { formatToolResult, OUTPUT_SCHEMAS } from "../src/output-contract.js";
 import { TEST_AGENT, useWriteToolEnv, makeVault, commitNote, execFile } from "./write-tools-vault.js";
 import { localIngestWrapperScript } from "./local-ingest-bin.js";
@@ -77,7 +78,7 @@ describe("create_note warnings", () => {
   it("warns about a note with no concepts and no connections, and still writes it", async () => {
     const vault = await vaultWithNotes();
     const result = await create(vault, { concepts: [] });
-    expect(result.warnings).toEqual([expect.stringContaining("no concepts and no ## Connections")]);
+    expect(result.warnings).toEqual([expect.stringContaining("no concepts, no ## Connections")]);
     await expect(fs.readFile(path.join(vault, result.id), "utf-8")).resolves.toContain("Body.");
     const linked = await create(vault, { title: "Linked", concepts: [], connections: [{ type: "extends", target: OTHER }] });
     expect(linked.warnings).toBeUndefined();
@@ -194,8 +195,11 @@ describe("create_note warnings", () => {
 
   it("writes without link warnings when the index is missing or unreadable", async () => {
     const vault = await makeVault();
-    const missing = await create(vault, { concepts: [], body: "[[nowhere]]" });
+    const missing = await create(vault, { concepts: [] });
     expect(missing.warnings).toEqual([expect.stringContaining("no concepts")]);
+    // With a wikilink and no index, whether the note is linked is unknown.
+    const unknown = await create(vault, { title: "Unknown", concepts: [], body: "See [[nowhere]]" });
+    expect(unknown.warnings).toBeUndefined();
 
     await fs.mkdir(path.join(vault, ".schist"), { recursive: true });
     await fs.writeFile(path.join(vault, ".schist", "schist.db"), "not a database");
@@ -242,5 +246,138 @@ describe("update_note warnings", () => {
     )) as Written;
     expect(concept.error).toBeUndefined();
     expect(concept.warnings).toBeUndefined();
+  }, 60000);
+});
+
+const READ_NOTES_AND_CONCEPTS = [
+  "vault_version: 1",
+  "name: T",
+  "scope_convention: flat",
+  "participants:",
+  `  - name: ${TEST_AGENT}`,
+  "    type: spoke",
+  "    default_scope: global",
+  "access:",
+  `  ${TEST_AGENT}:`,
+  "    read: [notes, concepts]",
+  "    write: ['*']",
+  "",
+].join("\n");
+
+/** The warnings for `body` and `rest` of a note, and the file calls made. */
+async function check(
+  vault: string,
+  body: string,
+  options: { concepts?: string[]; files?: FileSystem } = {},
+): Promise<{ warnings: string[]; lstat: string[]; readdir: string[] }> {
+  const real: FileSystem = options.files ?? {
+    lstat: (file) => fs.lstat(file),
+    readdir: (dir) => fs.readdir(dir, { withFileTypes: true }),
+  };
+  const lstat: string[] = [];
+  const readdir: string[] = [];
+  const warnings = await writeWarnings({
+    vaultRoot: vault,
+    directories: ["notes", "concepts", "private"],
+    owner: TEST_AGENT,
+    id: "notes/2026-02-01-new.md",
+    content: `---\ntitle: New\nconcepts: [${(options.concepts ?? []).join(", ")}]\n---\n${body}`,
+    normalizeSlug: (s) => s.toLowerCase(),
+    files: {
+      lstat: (file) => (lstat.push(file), real.lstat(file)),
+      readdir: (dir) => (readdir.push(dir), real.readdir(dir)),
+    },
+  });
+  return { warnings, lstat, readdir };
+}
+
+describe("read grants", () => {
+  it("gives the same warnings and hints for a hidden target as for an absent one", async () => {
+    const body =
+      "See [[stubsecret]] [[keyed-secret]] [[Stubsecret]] [[private/p.md]]\n\n## Connections\n" +
+      "- extends: Keyed-Secret\n- extends: Stubsecret\n- extends: concepts/stubsecret.md\n";
+    const results: string[][] = [];
+    for (const hidden of [true, false]) {
+      const vault = await vaultWithNotes();
+      if (hidden) {
+        await commitNote(vault, "private/p.md", "---\ntitle: P\nconcepts: [stubsecret]\n---\nBody.\n");
+        await commitNote(vault, "private/k.md", "---\nconcept: keyed-secret\ntitle: K\n---\nDefined.\n");
+      }
+      await fs.writeFile(
+        path.join(vault, "schist.yaml"),
+        "name: T\ndirectories: [notes, concepts, private]\nstatuses: [draft]\nconnection_types: [extends]\n",
+      );
+      await fs.writeFile(path.join(vault, "vault.yaml"), READ_NOTES_AND_CONCEPTS);
+      await index(vault);
+      results.push((await check(vault, body, { concepts: ["stubsecret", "keyed-secret"] })).warnings);
+    }
+    expect(results[0]).toEqual(results[1]);
+    expect(results[1]).toHaveLength(8);
+    expect(results[1].join()).not.toContain("write ");
+  }, 60000);
+});
+
+describe("file lookups", () => {
+  it("makes none for heading links, and a bounded number whatever the note holds", async () => {
+    const vault = await vaultWithNotes();
+    const headings = Array.from({ length: 300 }, (_, i) => `[[#h${i}]]`).join(" ");
+    const own = await check(vault, `See ${headings}`, { concepts: ["attention"] });
+    expect([own.warnings, own.lstat, own.readdir]).toEqual([[], [], []]);
+
+    const missing = Array.from({ length: 2000 }, (_, i) => `[[gone-${i}]] [[notes/gone-${i}#x]]`).join(" ");
+    const many = await check(vault, `See ${missing}`);
+    expect(many.warnings).toHaveLength(11);
+    expect(many.lstat.length).toBeGreaterThan(0);
+    // No more than the ten warnings and the one that shows there are more need.
+    expect(many.lstat.length + many.readdir.length).toBeLessThanOrEqual(11 * 6);
+
+    // Files the index does not hold yet count against the limit, not the cap.
+    for (let i = 0; i < 300; i++) await fs.writeFile(path.join(vault, `notes/late-${i}.md`), "x");
+    const late = await check(vault, `See ${Array.from({ length: 300 }, (_, i) => `[[notes/late-${i}]]`).join(" ")}`);
+    expect(late.warnings).toEqual([]);
+    expect(late.lstat.length + late.readdir.length).toBe(MAX_FILE_CALLS);
+    expect(late.readdir).toHaveLength(2);
+  }, 60000);
+
+  it("takes a file only in the spelling of its directory entry", async () => {
+    const vault = await vaultWithNotes();
+    await fs.writeFile(path.join(vault, "notes/late.md"), "x");
+    // A case-insensitive file system: lstat finds the file under any spelling.
+    const files: FileSystem = {
+      lstat: (file) => fs.lstat(file.replace("Late.md", "late.md").replace("/Notes/", "/notes/")),
+      readdir: (dir) => fs.readdir(dir, { withFileTypes: true }),
+    };
+    const result = await check(vault, "See [[notes/Late]] [[notes/late]]\n\n## Connections\n- extends: notes/Late.md\n", { files });
+    expect(result.warnings).toEqual([
+      expect.stringContaining('connection target "notes/Late.md" matches no'),
+      expect.stringContaining('wikilink "notes/Late" matches no'),
+    ]);
+  }, 60000);
+
+  it("takes no README, path out of normal form, or file through a symlink", async () => {
+    const vault = await vaultWithNotes();
+    await fs.writeFile(path.join(vault, "notes/README.md"), "x");
+    await fs.writeFile(path.join(vault, "notes/late.md"), "x");
+    await fs.symlink(path.join(vault, "notes"), path.join(vault, "notes/linked"));
+    const targets = ["notes/README.md", "notes/README", "notes//late.md", "notes/./late.md", "notes/linked/late.md"];
+    const result = await check(vault, `See ${targets.map((t) => `[[${t}]]`).join(" ")}`, { concepts: ["attention"] });
+    expect(result.warnings).toEqual(targets.map((t) => expect.stringContaining(`"${t}" matches no`)));
+    const odd = await check(vault, "See [[notes//late.md]] [[notes/./late.md]]", { concepts: ["attention"] });
+    expect([odd.warnings.length, odd.lstat]).toEqual([2, []]);
+  }, 60000);
+});
+
+describe("a note linked only by wikilinks", () => {
+  it("is not reported as unlinked when one resolves to something else", async () => {
+    const vault = await vaultWithNotes();
+    expect((await check(vault, `See [[${OTHER}]] [[attention]]`)).warnings).toEqual([]);
+    for (const body of ["See [[nowhere]]", "See [[notes/2026-02-01-new]] [[#part]]"]) {
+      const result = await check(vault, body);
+      expect(result.warnings[0]).toContain("no concepts, no ## Connections");
+      expect(result.warnings.filter((w) => w.includes('"#'))).toEqual([]);
+    }
+    // Nor is a file looked for when the note's only links are headings.
+    const headings = await check(vault, "See [[#one]] [[#two]]");
+    expect([headings.warnings.length, headings.lstat]).toEqual([1, []]);
   }, 60000);
 });

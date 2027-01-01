@@ -3082,7 +3082,7 @@ export async function create_note(
     // should see, so we don't try to distinguish.
     const syncWarning = await readSyncWarning(vaultRoot);
     const createdWarning = connectionsWarning(connectionsProblemOf(scanNoteConnections(noteContent).scan));
-    const warnings = writeWarnings({
+    const warnings = await writeWarnings({
       vaultRoot, directories: config.directories, owner, id: relPath, content: noteContent,
       normalizeSlug: normalizeConceptSlug,
     });
@@ -4234,7 +4234,7 @@ export async function update_note(
     const syncWarning = await readSyncWarning(vaultRoot);
     const writtenWarning =
       written === undefined ? undefined : connectionsWarning(connectionsProblemOf(scanNoteConnections(written).scan));
-    const warnings = written === undefined ? [] : writeWarnings({
+    const warnings = written === undefined ? [] : await writeWarnings({
       vaultRoot, directories: config.directories, owner, id: args.id, content: written,
       normalizeSlug: normalizeConceptSlug,
     });

@@ -108,6 +108,14 @@ export function wikilinkTargets(body: string): string[] {
   return targets;
 }
 
+/** The names `target` is read as, in order: itself, then without a `#heading`. */
+export function wikilinkCandidates(target: string): string[] {
+  const hash = target.indexOf("#");
+  return hash !== -1 && hash < target.length - 1
+    ? [target, trimConnectionWs(target.slice(0, hash))]
+    : [target];
+}
+
 /**
  * The document id or concept slug `target` names; null when it names none;
  * "ambiguous" when it could name either of two (ingest adds no edge then).
@@ -117,10 +125,7 @@ export function resolveWikilink(
   hasDoc: (id: string) => boolean,
   hasConcept: (slug: string) => boolean,
 ): { name: string } | "ambiguous" | null {
-  const candidates = [target];
-  const hash = target.indexOf("#");
-  if (hash !== -1 && hash < target.length - 1) candidates.push(trimConnectionWs(target.slice(0, hash)));
-  for (const candidate of candidates) {
+  for (const candidate of wikilinkCandidates(target)) {
     if (hasDoc(candidate) || hasConcept(candidate)) return { name: candidate };
     const lower = candidate.toLowerCase();
     const named = hasConcept(lower) ? [lower] : [];
