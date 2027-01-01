@@ -1081,7 +1081,8 @@ def wikilink_targets(body: str) -> list[str]:
 
 def resolve_wikilink(target: str, doc_ids: set[str], concept_slugs: set[str]) -> str | None:
     """The document id or concept slug `target` names, or None: an exact id or
-    slug, else the slug in another case; then the same without a `#heading`."""
+    slug, else either the slug in another case or the id written without `.md`
+    (None when both match); then the same without a `#heading`."""
     candidates = [target]
     name, _, heading = target.partition('#')
     if heading:
@@ -1089,8 +1090,12 @@ def resolve_wikilink(target: str, doc_ids: set[str], concept_slugs: set[str]) ->
     for candidate in candidates:
         if candidate in doc_ids or candidate in concept_slugs:
             return candidate
-        if candidate.lower() in concept_slugs:
-            return candidate.lower()
+        named = [candidate.lower()] if candidate.lower() in concept_slugs else []
+        # `#part` alone points into the note it is in, not at a file '#part.md'.
+        if not candidate.startswith('#') and f'{candidate}.md' in doc_ids:
+            named.append(f'{candidate}.md')
+        if named:
+            return named[0] if len(named) == 1 else None
     return None
 
 

@@ -396,11 +396,15 @@ link. The target names, in this order:
 
 1. the document with exactly that id (`notes/2026-01-01-x.md`), or the concept
    with exactly that slug;
-2. the concept whose slug is the target in lowercase;
-3. for `name#heading`, what `name` (trimmed) names by rules 1 and 2.
+2. the concept whose slug is the target in lowercase, or the document whose id
+   is the target followed by `.md` (`[[notes/2026-01-01-x]]`). When both exist
+   the link is ambiguous and names nothing. This rule does not apply to a
+   target that starts with `#`;
+3. for `name#heading`, what `name` (trimmed) names by rules 1 and 2, when
+   rules 1 and 2 find no match for the whole target.
 
-A title, a filename without its directory, or an id without `.md` does not
-resolve. A link that names nothing adds no edge.
+A title, or a filename without its directory (unless the file is at the vault
+root), does not resolve. A link that names nothing adds no edge.
 
 **No repeats.** No edge is added to a target the note already references, by
 `concepts:`, by a `references` connection, or by an earlier wikilink, where a

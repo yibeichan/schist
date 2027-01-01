@@ -189,7 +189,11 @@
       "notes/src.md",
       "notes/a.md",
       "concepts/foo.md",
-      "research/deep/b.md"
+      "research/deep/b.md",
+      "foo.md",
+      "Bar-baz.md",
+      "notes/a.md.md",
+      "#part.md"
     ],
     "concepts": [
       "foo",
@@ -210,10 +214,10 @@
         ]
       },
       {
-        "name": "no title, stem, or extensionless match",
+        "name": "no title or stem match",
         "source": "notes/src.md",
         "linked": [],
-        "body": "[[a]] [[a.md]] [[notes/a]] [[A Title]]",
+        "body": "[[a]] [[a.md]] [[A Title]]",
         "edges": []
       },
       {
@@ -321,6 +325,115 @@
         "source": "concepts/foo.md",
         "linked": [],
         "body": "[[foo]] [[concepts/foo.md]]",
+        "edges": []
+      },
+      {
+        "name": "document id without .md",
+        "source": "notes/src.md",
+        "linked": [],
+        "body": "[[notes/a]] [[research/deep/b|label]]",
+        "edges": [
+          "notes/a.md",
+          "research/deep/b.md"
+        ]
+      },
+      {
+        "name": "id without .md is case sensitive",
+        "source": "notes/src.md",
+        "linked": [],
+        "body": "[[Notes/a]] [[notes/A]]",
+        "edges": []
+      },
+      {
+        "name": "id without .md with a heading",
+        "source": "notes/src.md",
+        "linked": [],
+        "body": "[[research/deep/b#Part]] [[notes/a #x|label]]",
+        "edges": [
+          "research/deep/b.md",
+          "notes/a.md"
+        ]
+      },
+      {
+        "name": "an exact slug wins over an id without .md",
+        "source": "notes/src.md",
+        "linked": [],
+        "body": "[[foo]]",
+        "edges": [
+          "foo"
+        ]
+      },
+      {
+        "name": "an exact id wins over an id without .md",
+        "source": "notes/src.md",
+        "linked": [],
+        "body": "[[notes/a.md]]",
+        "edges": [
+          "notes/a.md"
+        ]
+      },
+      {
+        "name": "slug in another case and an id without .md are ambiguous",
+        "source": "notes/src.md",
+        "linked": [],
+        "body": "[[Bar-baz]]",
+        "edges": []
+      },
+      {
+        "name": "ambiguous with a heading too",
+        "source": "notes/src.md",
+        "linked": [],
+        "body": "[[Bar-baz#part]]",
+        "edges": []
+      },
+      {
+        "name": "a leading # is a heading, not a file name",
+        "source": "notes/src.md",
+        "linked": [],
+        "body": "[[#part]]",
+        "edges": []
+      },
+      {
+        "name": "one edge for an id with and without .md",
+        "source": "notes/src.md",
+        "linked": [],
+        "body": "[[notes/a]] [[notes/a.md]]",
+        "edges": [
+          "notes/a.md"
+        ]
+      },
+      {
+        "name": "one edge for a concept file in every form",
+        "source": "notes/src.md",
+        "linked": [],
+        "body": "[[concepts/foo]] [[foo]] [[concepts/foo.md]]",
+        "edges": [
+          "concepts/foo.md"
+        ]
+      },
+      {
+        "name": "concept file without .md, already referenced by slug",
+        "source": "notes/src.md",
+        "linked": [
+          "foo"
+        ],
+        "body": "[[concepts/foo]]",
+        "edges": []
+      },
+      {
+        "name": "id without .md, already referenced",
+        "source": "notes/src.md",
+        "linked": [
+          "notes/a.md"
+        ],
+        "body": "[[notes/a]]",
+        "edges": []
+      },
+      {
+        "name": "self link without .md",
+        "source": "notes/src.md",
+        "linked": [],
+        "body": "[[notes/src]] [[notes/src#top]]",
         "edges": []
       }
     ]
