@@ -3917,7 +3917,7 @@ class TestNameCollisions:
         assert ("research/report.md and research/Report.md "
                 "(scope: (names that differ only in letter case or Unicode form))") in r.stderr
         assert "REJECTED: push contains files the hub refuses for every identity" in r.stderr
-        assert "git reset --soft origin/main" in r.stderr
+        assert 'git reset --soft "$(git merge-base HEAD origin/main)"' in r.stderr
         assert "Check vault.yaml" not in r.stderr
         assert tip() == before
 

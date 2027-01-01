@@ -1057,7 +1057,7 @@ def format_rejection(violations: list[Violation], branch: str = "refs/heads/main
             "A default macOS disk holds only one file for two such names, so a spoke there "
             "could not check both out; they are refused for every identity. Each line names "
             "the path this push adds, then the one it collides with. Rename or remove one, then "
-            f"`git reset --soft origin/{_sanitize_log_field(branch.removeprefix('refs/heads/'))}` "
+            f"`git reset --soft \"$(git merge-base HEAD origin/{_sanitize_log_field(branch.removeprefix('refs/heads/'))})\"` "
             "and recommit."
         )
     bad_refs = {v.refname for v in violations if v.scope == FRONTMATTER_SCOPE}
