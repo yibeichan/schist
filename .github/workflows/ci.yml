@@ -143,3 +143,89 @@ jobs:
 
       - name: Run jest
         run: npm test
+
+  # git's argument parsing differs between versions: `git checkout` rejects
+  # --end-of-options before a branch in 2.43 and accepts it in the git that
+  # ubuntu-latest ships, so the mcp-server job cannot see that class of bug
+  # (#444). Run the same suite against 2.43, which many Linux hosts still ship.
+  mcp-server-old-git:
+    name: MCP server (git 2.43)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      OLD_GIT_VERSION: '2.43.0'
+      # From https://mirrors.edge.kernel.org/pub/software/scm/git/sha256sums.asc
+      OLD_GIT_SHA256: 5446603e73d911781d259e565750dcd277a42836c8e392cac91cf137aa9b76ec
+    defaults:
+      run:
+        working-directory: mcp-server
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Build the pinned git from its release tarball
+        working-directory: ${{ runner.temp }}
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y zlib1g-dev
+          tarball="git-${OLD_GIT_VERSION}.tar.xz"
+          curl -fsSL --retry 3 -O "https://mirrors.edge.kernel.org/pub/software/scm/git/${tarball}"
+          echo "${OLD_GIT_SHA256}  ${tarball}" | sha256sum --check --strict
+          tar -xf "$tarball"
+          make -C "git-${OLD_GIT_VERSION}" -j"$(nproc)" prefix="$RUNNER_TEMP/old-git" \
+            NO_CURL=1 NO_EXPAT=1 NO_GETTEXT=1 NO_OPENSSL=1 NO_PERL=1 NO_PYTHON=1 NO_TCLTK=1 \
+            install
+          echo "$RUNNER_TEMP/old-git/bin" >> "$GITHUB_PATH"
+
+      # A job that silently fell back to the system git would pass while
+      # testing nothing new.
+      - name: Check that the pinned git is the one on PATH
+        run: test "$(git --version)" = "git version ${OLD_GIT_VERSION}"
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce  # v7.2.0
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: mcp-server/package-lock.json
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: '3.12'
+
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
+        with:
+          version: 0.5.24
+          enable-cache: true
+          cache-dependency-glob: cli/uv.lock
+
+      - name: Install CLI (provides schist + schist-ingest for audit-script integration test)
+        working-directory: ${{ github.workspace }}
+        run: uv pip install --system -e ./cli
+
+      - name: Create cli/.venv for the test-local schist wrapper
+        working-directory: ${{ github.workspace }}/cli
+        env:
+          UV_SYSTEM_PYTHON: "false"
+        run: |
+          uv venv .venv
+          uv pip install --python .venv/bin/python -e .
+
+      - name: Configure git identity for fixture vault commits
+        run: |
+          git config --global user.email "ci@schist.test"
+          git config --global user.name "schist-ci"
+          git config --global init.defaultBranch main
+
+      - name: Upgrade npm
+        working-directory: ${{ github.workspace }}
+        run: npm install -g npm@11.17.0
+
+      - name: Install deps
+        run: npm ci
+
+      - name: Build
+        run: npm run build
+
+      - name: Run jest
+        run: npm test
