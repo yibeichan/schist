@@ -400,8 +400,8 @@ link. The target names, in this order:
    with exactly that slug;
 2. the concept whose slug is the target in lowercase, or the document whose id
    is the target followed by `.md` (`[[notes/2026-01-01-x]]`). When both exist
-   the link is ambiguous and names nothing. This rule does not apply to a
-   target that starts with `#`;
+   the link is ambiguous and names nothing. A target that starts with `#` is
+   never read as an id without `.md`;
 3. for `name#heading`, what `name` (trimmed) names by rules 1 and 2, when
    rules 1 and 2 find no match for the whole target.
 
