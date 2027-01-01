@@ -387,7 +387,9 @@ and trailing spaces or tabs; without one, the rest of the note is code. An
 inline code span runs from a backtick run to the next run of the same length in
 the same block: a paragraph, a list item, a heading, or a table row. A backtick
 after an odd number of backslashes does not open a span. Indented code blocks
-are read as text, since a list item's continuation looks the same.
+are read as text, since a list item's continuation looks the same. HTML comments
+are not code either: a link inside `<!-- -->` counts, and a fence line inside a
+comment starts a fence as it would outside one.
 
 **The target** is the text before the first `|`, trimmed of the whitespace set
 that connection lines use ([Connection Syntax](#connection-syntax)); it holds no `[`, `]`, or line break. A

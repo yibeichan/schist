@@ -182,11 +182,123 @@
       "targets": [
         "a"
       ]
+    },
+    {
+      "name": "text after a closing run does not close the fence",
+      "body": "```\n[[a]]\n``` text\n[[b]]",
+      "targets": []
+    },
+    {
+      "name": "a longer run closes a fence",
+      "body": "```\n[[a]]\n````\n[[b]]",
+      "targets": [
+        "b"
+      ]
+    },
+    {
+      "name": "a backtick on a tilde fence line",
+      "body": "~~~ `x`\n[[a]]\n~~~\n[[b]]",
+      "targets": [
+        "b"
+      ]
+    },
+    {
+      "name": "fence after an ordered list marker",
+      "body": "1. ```\n   [[a]]\n   ```\n2) ~~~\n[[b]]\n~~~\n[[c]]",
+      "targets": [
+        "c"
+      ]
+    },
+    {
+      "name": "two backticks or tildes are not a fence",
+      "body": "``\n[[a]]\n~~\n[[b]]",
+      "targets": [
+        "a",
+        "b"
+      ]
+    },
+    {
+      "name": "# without a space is not a heading",
+      "body": "a `\n#x\n[[a]] `",
+      "targets": []
+    },
+    {
+      "name": "seven # are not a heading",
+      "body": "a `\n####### x\n[[a]] `",
+      "targets": []
+    },
+    {
+      "name": "a line of spaces and tabs ends a block",
+      "body": "a ` b\n  \t\n[[a]] ` c",
+      "targets": [
+        "a"
+      ]
+    },
+    {
+      "name": "an empty quote line ends a block",
+      "body": "> a ` b\n>\n> [[a]] ` c",
+      "targets": [
+        "a"
+      ]
+    },
+    {
+      "name": "deeply indented lines are read",
+      "body": "text\n\n        [[a]]\n\n\t[[b]]\n    - [[c]]",
+      "targets": [
+        "a",
+        "b",
+        "c"
+      ]
+    },
+    {
+      "name": "HTML comments are not code",
+      "body": "<!-- [[a]] -->\n<!--\n[[b]]\n-->",
+      "targets": [
+        "a",
+        "b"
+      ]
+    },
+    {
+      "name": "a fence line in an HTML comment opens a fence",
+      "body": "[[a]]\n<!--\n```\n-->\n[[b]]",
+      "targets": [
+        "a"
+      ]
+    },
+    {
+      "name": "byte order mark is trimmed",
+      "body": "[[\ufefffoo\ufeff]]",
+      "targets": [
+        "foo"
+      ]
+    },
+    {
+      "name": "a code span inside a target leaves a NUL",
+      "body": "[[a`x`b]]",
+      "targets": [
+        "a\u0000b"
+      ]
+    },
+    {
+      "name": "a backslash is dropped only before a label",
+      "body": "[[a\\]] [[b\\\\|x]]",
+      "targets": [
+        "a\\",
+        "b\\"
+      ]
+    },
+    {
+      "name": "label may hold a pipe",
+      "body": "[[a|b|c]]",
+      "targets": [
+        "a"
+      ]
     }
   ],
   "resolution": {
     "docs": [
       "notes/src.md",
+      "concepts/sub/b.md",
       "notes/a.md",
       "concepts/foo.md",
       "research/deep/b.md",
@@ -199,7 +311,12 @@
       "foo",
       "bar-baz",
       "c",
-      "c#"
+      "c#",
+      "strasse",
+      "\u00fcber",
+      "#tag",
+      "foo#bar",
+      "b"
     ],
     "cases": [
       {
@@ -261,6 +378,85 @@
         "body": "[[c#]] [[C#]]",
         "edges": [
           "c#"
+        ]
+      },
+      {
+        "name": "lowercase, not case folding",
+        "source": "notes/src.md",
+        "linked": [],
+        "body": "[[Stra\u00dfe]]",
+        "edges": []
+      },
+      {
+        "name": "lowercase beyond ASCII",
+        "source": "notes/src.md",
+        "linked": [],
+        "body": "[[\u00dcber]]",
+        "edges": [
+          "\u00fcber"
+        ]
+      },
+      {
+        "name": "a slug that starts with # in another case",
+        "source": "notes/src.md",
+        "linked": [],
+        "body": "[[#Tag]]",
+        "edges": [
+          "#tag"
+        ]
+      },
+      {
+        "name": "a heading starts at the first #",
+        "source": "notes/src.md",
+        "linked": [],
+        "body": "[[foo#a#b]]",
+        "edges": [
+          "foo"
+        ]
+      },
+      {
+        "name": "an empty heading is not removed",
+        "source": "notes/src.md",
+        "linked": [],
+        "body": "[[foo#]]",
+        "edges": []
+      },
+      {
+        "name": "the name before a heading is trimmed",
+        "source": "notes/src.md",
+        "linked": [],
+        "body": "[[foo\ufeff#x]]",
+        "edges": [
+          "foo"
+        ]
+      },
+      {
+        "name": "a whole match wins over the heading rule",
+        "source": "notes/src.md",
+        "linked": [],
+        "body": "[[foo#bar]]",
+        "edges": [
+          "foo#bar"
+        ]
+      },
+      {
+        "name": "only concepts/<slug>.md is the same target as a slug",
+        "source": "notes/src.md",
+        "linked": [],
+        "body": "[[b]] [[research/deep/b.md]]",
+        "edges": [
+          "b",
+          "research/deep/b.md"
+        ]
+      },
+      {
+        "name": "a nested concept file is not the same target as the slug",
+        "source": "notes/src.md",
+        "linked": [],
+        "body": "[[b]] [[concepts/sub/b.md]]",
+        "edges": [
+          "b",
+          "concepts/sub/b.md"
         ]
       },
       {
