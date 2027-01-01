@@ -644,12 +644,21 @@ function sentinelAgeMs(
 function syncDirtyRemedy(cls: PushFailureClass | null, ageClause: string): string {
   switch (cls) {
     case "acl-rejected":
-      return "The hub refused this content, and retrying pushes the same rejection. The " +
-        "REJECTED: lines say why: a path out of scope for your identity (move the note under " +
-        "a directory it may write; see vault.yaml), a note that does not open with a plain `---` line, " +
-        "a path that is not valid UTF-8 (fix the file), or a file coding agents load as " +
-        "instructions (move it out of the synced directories, then `git reset --soft origin/<branch>` " +
-        "to undo the commit that holds it). Then run `sync_retry`.";
+      return "The hub refused this push, and retrying it unchanged gets the same refusal. The " +
+        "REJECTED: lines say why. Refused files (a path out of scope for your identity, see " +
+        "vault.yaml; a note that does not open with a plain `---` line; a path that is not valid " +
+        "UTF-8, or that a spoke could not check out; or a file coding agents load as instructions): " +
+        "a new commit on top can leave the old version in the history the hub checks, so run " +
+        "`git reset --soft origin/<branch>`, fix the files, stage the fix, and commit. Rename a " +
+        "new file with `git mv` (into a directory you may write, or to a name agents do not " +
+        "load), or leave it out with `git rm --cached -- <path>` and move it out of the synced " +
+        "directories. Undo a refused change to an existing file with " +
+        "`git restore --staged --worktree -- <path>`. A push too large to check, or a path that " +
+        "is too long: after the same reset, commit in smaller batches and push each, or shorten " +
+        "the path. A refused ref: push only the branch the hub serves, and if the hub says you " +
+        "may only fast-forward it, run `git pull --rebase`. An unknown or unpinned identity, a " +
+        "`schist-shell:` line, or a vault.yaml that fails to load: ask the hub admin. Then run " +
+        "`sync_retry`.";
     case "rate-limited":
       return "The hub rate-limited the push. It will accept a retry once the window resets; " +
         "writes stay blocked until then so the pending batch doesn't outgrow the hub's " +

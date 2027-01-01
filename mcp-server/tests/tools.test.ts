@@ -3949,6 +3949,30 @@ describe("class-aware write gate (#531)", () => {
     expect(result.message).not.toContain("Run `sync_retry` after checking `sync_status`");
   }, 15000);
 
+  test("the refusal remedy says what to do for each kind of hub refusal", async () => {
+    // The sentinel keeps only the tail of the hub's output, so the remedy
+    // has to cover every refusal without it.
+    const vault = await withSentinel(
+      "push failed [acl-rejected]: remote: REJECTED: push contains files the hub refuses for every identity");
+    const { message } = await write(vault, "Blocked by a refused path");
+
+    for (const needed of [
+      "a spoke could not check out",
+      "not valid UTF-8",
+      "plain `---` line",
+      "coding agents load as instructions",
+      // a refused file stays in the unpushed commits until they are redone
+      "git reset --soft origin/<branch>`, fix the files, stage the fix, and commit",
+      "git restore --staged --worktree",
+      "too large to check",
+      "path that is too long",
+      "git pull --rebase",
+      "hub admin",
+    ]) {
+      expect(message).toContain(needed);
+    }
+  });
+
   test("stale-git-state names the manual-resolution remedy, not just sync_retry (#642)", async () => {
     // sync_retry passes force=false on every caller-driven path — only
     // triggerSpokePush's own internal retry ever forces — so a still-live
