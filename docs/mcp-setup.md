@@ -59,9 +59,11 @@ parseable, with the hub pre-receive hook as the authoritative enforcement point
 for git pushes. Reads are unrestricted: `vault.yaml` read grants are not
 enforced by local MCP read tools.
 
-With `cascade: true`, `delete_note` checks the index for inbound links and
-repairs the linking files in the deletion commit. It removes exact-path
-references and preserves bare concept slugs when another file could claim
+With `cascade: true`, `delete_note` checks the index for inbound links and, in
+the deletion commit, removes the `## Connections` lines and frontmatter
+`concepts:` entries that point to the note. A body `[[wikilink]]` counts as an
+inbound link, but its text stays in the other note as written. Cascade removes
+exact-path references and preserves bare concept slugs when another file could claim
 them. If a known linking file cannot be read, the delete reports the path and
 stops. A missing index produces an `indexWarning` and the deletion proceeds
 without repairs. `schist doctor` checks the configured content on disk for

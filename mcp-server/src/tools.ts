@@ -3812,8 +3812,9 @@ export async function delete_note(
         error: "INBOUND_EDGES",
         message:
           `Cannot delete '${args.id}': ${inbound.length} note(s) link to it. ` +
-          `Remove those connections first, or pass cascade=true to delete and ` +
-          `auto-strip the dangling references.`,
+          `Remove those links first, or pass cascade=true to delete anyway. Cascade removes ` +
+          `the '## Connections' lines and concepts: entries that point to it; [[wikilink]] text ` +
+          `stays in the other notes.`,
         inbound_edges: inbound,
       } satisfies ToolError & { inbound_edges: Array<{ source: string; type: string }> };
     }
