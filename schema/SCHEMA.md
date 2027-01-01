@@ -372,6 +372,46 @@ GROUP BY c.slug
 A concept alias (`concept_aliases`) does not redirect edges: a link to an alias
 slug counts for the alias, not for its canonical concept.
 
+### Wikilinks
+
+Ingest adds a `references` edge (`context` NULL) for each `[[target]]` or
+`[[target|label]]` in a note's body that names an indexed document or concept.
+The frontmatter is not scanned. A link does not need a `## Connections` section,
+and one inside that section counts too.
+
+**Code is skipped.** A fence starts on a line of three or more backticks or
+tildes, after any spaces, tabs, block quote markers (`>`), and list markers. A
+backtick fence line holds no other backtick. It ends at a line of the same
+character, at least as many, with nothing else but leading spaces, tabs, or `>`
+and trailing spaces or tabs; without one, the rest of the note is code. An
+inline code span runs from a backtick run to the next run of the same length in
+the same block: a paragraph, a list item, a heading, or a table row. A backtick
+after an odd number of backslashes does not open a span. Indented code blocks
+are read as text, since a list item's continuation looks the same.
+
+**The target** is the text before the first `|`, trimmed of the whitespace set
+that connection lines use ([Connection Syntax](#connection-syntax)); it holds no `[`, `]`, or line break. A
+`\` before the `|` (as written in a table cell) is dropped, and `\[[` is not a
+link. The target names, in this order:
+
+1. the document with exactly that id (`notes/2026-01-01-x.md`), or the concept
+   with exactly that slug;
+2. the concept whose slug is the target in lowercase;
+3. for `name#heading`, what `name` (trimmed) names by rules 1 and 2.
+
+A title, a filename without its directory, or an id without `.md` does not
+resolve. A link that names nothing adds no edge.
+
+**No repeats.** No edge is added to a target the note already references, by
+`concepts:`, by a `references` connection, or by an earlier wikilink, where a
+concept's slug and `concepts/<slug>.md` count as one target. A note's link to
+itself adds nothing. Wikilinks do not consider `scope`, as connections do not:
+the index holds every note, and the link text is already in the linking note.
+
+`delete_note` counts a wikilink as an inbound link. With `cascade`, the
+wikilink text stays in the other note and no longer makes an edge.
+`schema/wikilink-parity.json` holds cases for these rules.
+
 ## Slug Derivation
 
 Given a title, derive the slug:

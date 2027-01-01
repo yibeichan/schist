@@ -4,11 +4,16 @@
 
 """Graph edges that come from concept links and body wikilinks."""
 
+import json
+import sqlite3
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
+import pytest
+
 from schist import commands, sqlite_query
-from schist.ingest import ingest
+from schist.ingest import ingest, wikilink_edge_targets, wikilink_targets
 from schist.viewer import agent
 
 
@@ -44,3 +49,78 @@ def test_related_finds_a_concept_by_either_name(tmp_path):
         ]
     assert agent.related(db, "alone")["connections"] == []
     db.close()
+
+
+PARITY = json.loads(
+    (Path(__file__).resolve().parents[2] / "schema" / "wikilink-parity.json")
+    .read_text(encoding="utf-8"))
+
+
+@pytest.mark.parametrize("case", PARITY["targets"], ids=lambda c: c["name"])
+def test_wikilink_targets_match_the_shared_cases(case):
+    assert wikilink_targets(case["body"]) == case["targets"]
+
+
+@pytest.mark.parametrize("case", PARITY["resolution"]["cases"], ids=lambda c: c["name"])
+def test_wikilink_resolution_matches_the_shared_cases(case):
+    tables = PARITY["resolution"]
+    assert wikilink_edge_targets(
+        case["source"], wikilink_targets(case["body"]),
+        set(tables["docs"]), set(tables["concepts"]), case["linked"],
+    ) == case["edges"]
+
+
+@pytest.mark.parametrize("piece", [
+    "[", "[[", "[[a|", "]", "`", "` ", "``` ", "\\", "\\`", "- ", "> ", " ", "#", "[[a]]", "x`y``",
+])
+def test_wikilink_parsing_is_linear_on_a_long_line(piece):
+    line = piece * (400_000 // len(piece))
+    start = time.monotonic()
+    for body in (line, line + "a", "[[" + line, "```\n" + line):
+        wikilink_targets(body)
+    assert time.monotonic() - start < 5
+
+
+def _edges(db: str) -> list[tuple[str, str, str]]:
+    conn = sqlite3.connect(db)
+    try:
+        return sorted(conn.execute("SELECT source, target, type FROM edges"))
+    finally:
+        conn.close()
+
+
+def test_ingest_adds_references_edges_for_body_wikilinks(tmp_path, capsys):
+    _write(tmp_path, "concepts/foo.md", "---\ntitle: Foo\n---\nSee [[foo]] and [[notes/later.md]].\n")
+    _write(tmp_path, "notes/a.md",
+           "---\ntitle: A\nconcepts: [foo]\nrelated: '[[notes/later.md]]'\n---\n"
+           "See [[concepts/foo.md]] [[notes/later.md]] [[notes/missing.md]] [[stub]]\n"
+           "`[[notes/quoted.md]]`\n"
+           "## Connections\n- extends: notes/later.md \"why\"\n- related: notes/quoted.md\n")
+    _write(tmp_path, "notes/later.md", "---\ntitle: Later\nconcepts: [stub]\n---\n")
+    _write(tmp_path, "notes/quoted.md", "---\ntitle: Quoted\n---\n[[FOO]]\n")
+    db = str(tmp_path / "schist.db")
+    ingest(str(tmp_path), db)
+    assert _edges(db) == [
+        ("concepts/foo.md", "notes/later.md", "references"),
+        ("notes/a.md", "foo", "references"),
+        ("notes/a.md", "notes/later.md", "extends"),
+        ("notes/a.md", "notes/later.md", "references"),
+        ("notes/a.md", "notes/quoted.md", "related"),
+        ("notes/a.md", "stub", "references"),
+        ("notes/later.md", "stub", "references"),
+        ("notes/quoted.md", "foo", "references"),
+    ]
+    assert "8 edges" in capsys.readouterr().out
+
+
+def test_a_wikilink_to_another_scope_is_indexed_like_a_connection(tmp_path):
+    _write(tmp_path, "notes/wide.md",
+           "---\ntitle: Wide\nscope: global\n---\nSee [[notes/narrow.md]].\n"
+           "## Connections\n- related: notes/narrow.md\n")
+    _write(tmp_path, "notes/narrow.md", "---\ntitle: Narrow\nscope: research/private\n---\n")
+    db = str(tmp_path / "schist.db")
+    ingest(str(tmp_path), db)
+    assert _edges(db) == [
+        ("notes/wide.md", "notes/narrow.md", "references"),
+        ("notes/wide.md", "notes/narrow.md", "related"),
+    ]

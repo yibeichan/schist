@@ -263,7 +263,7 @@ export function makeWriteTools(config: VaultConfig) {
     },
     {
       name: "delete_note",
-      description: "Delete a note via git rm. Auto-commits. Refuses with INBOUND_EDGES if other notes link to it (best-effort: inbound detection reads the graph index, which may lag connections added in the last moment before ingest finishes); pass cascade=true to delete anyway and strip the now-dangling connection lines from those notes in the same commit. Recoverable from git history.",
+      description: "Delete a note via git rm. Auto-commits. Refuses with INBOUND_EDGES if other notes link to it (best-effort: inbound detection reads the graph index, which may lag connections added in the last moment before ingest finishes); pass cascade=true to delete anyway and strip the now-dangling connection lines from those notes in the same commit. A body [[wikilink]] counts as a link and its text is not stripped. Recoverable from git history.",
       inputSchema: {
         type: "object" as const,
         properties: {
