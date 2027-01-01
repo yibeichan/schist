@@ -10,13 +10,14 @@ Linear setup guide. Each stage ends with `schist doctor` verification.
 | Node.js   | >=22    |
 | npm       | >=11.11 (only to build `mcp-server/` from source; Node 22 bundles npm 10) |
 | Git       | >=2.30  |
-| SQLite    | >=3.24, with FTS5 and the JSON functions, as loaded by Python |
+| SQLite    | >=3.24, with FTS5, as loaded by Python |
 
 The SQLite requirement is about the library that Python's `sqlite3` module
-loads, which the CLI and ingest use. The JSON functions are built in from SQLite
-3.38, and builds before that need the JSON1 extension. The MCP server uses the
-SQLite bundled with its `better-sqlite3` package, so the system library and the
-`sqlite3` command do not affect it.
+loads, which the CLI and ingest use. `schist serve` also needs the JSON
+functions, which are built in from SQLite 3.38; builds before that need the
+JSON1 extension. The MCP server uses the SQLite bundled with its
+`better-sqlite3` package, so the system library and the `sqlite3` command do not
+affect it.
 
 ---
 

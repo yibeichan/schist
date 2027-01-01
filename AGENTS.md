@@ -178,7 +178,7 @@ Memory DB (`~/.schist/memory/agent-state.db` by default — an existing pre-#565
 
 ## Requirements
 - Node.js >= 22, Python >= 3.12, Git >= 2.30
-- SQLite >= 3.24 with FTS5 and the JSON functions, in the library that Python's `sqlite3` module loads (the CLI and ingest). The MCP server uses the SQLite bundled with `better-sqlite3`, not the system library
+- SQLite >= 3.24 with FTS5, in the library that Python's `sqlite3` module loads (the CLI and ingest); `schist serve` also needs the JSON functions. The MCP server uses the SQLite bundled with `better-sqlite3`, not the system library
 - npm >= 11.11 for any npm command in `mcp-server/` (enforced through `devEngines`)
 
 ## Environment
