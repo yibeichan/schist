@@ -3967,7 +3967,7 @@ describe("class-aware write gate (#531)", () => {
       "Only for a change you may never push (out of scope, or an instructions file): " +
         "`git restore --staged --worktree -- <path>` discards it, so copy it first",
       "edit a bad first line in place",
-      "check `git status` for staged files you did not mean to share, and commit",
+      "check `git status` for unrelated staged files, and commit",
       "too large to check",
       "path that is too long",
       "git pull --rebase",

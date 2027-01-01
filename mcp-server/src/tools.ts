@@ -644,23 +644,21 @@ function sentinelAgeMs(
 function syncDirtyRemedy(cls: PushFailureClass | null, ageClause: string): string {
   switch (cls) {
     case "acl-rejected":
-      return "The hub refused this push, and retrying it unchanged gets the same refusal. The " +
-        "REJECTED: lines say why. Refused files (out of scope for your identity, see vault.yaml; " +
-        "a note not opening with a plain `---` line; a path that is not valid UTF-8, or that a " +
-        "spoke could not check out; or a file coding agents load as instructions): a new commit " +
-        "on top may not be enough, so run " +
-        "`git reset --soft \"$(git merge-base HEAD origin/<branch>)\"` (not onto origin/<branch>, " +
-        "which can be ahead of your files), fix the files (edit a bad first line in place), " +
-        "stage the fix, check `git status` for staged files you did not mean to share, and " +
-        "commit. Rename a new file with `git mv` (into a directory you may write, or to a name " +
-        "agents do not load), or keep it local with `git rm --cached -- <path>` and move it out " +
-        "of the synced directories. Only for a change you may never push (out of scope, or an " +
-        "instructions file): `git restore --staged --worktree -- <path>` discards it, so copy it " +
-        "first. A push too large to check, or a path that is too long: after the same reset, " +
-        "commit in smaller batches and push each, or shorten the path. A refused ref: push only " +
-        "the branch the hub serves; if told to fast-forward, run `git pull --rebase`. Unknown or " +
-        "unpinned identity, a `schist-shell:` line, or a vault.yaml that fails to load: ask the " +
-        "hub admin. Then run `sync_retry` with mode=pull-rebase-push.";
+      return "The hub refused this push and will refuse it again unchanged. The REJECTED: lines " +
+        "say why. Refused files (out of your scope, see vault.yaml; a note not opening with a " +
+        "plain `---` line; a path not valid UTF-8, or that a spoke could not check out; or a file " +
+        "coding agents load as instructions): run " +
+        "`git reset --soft \"$(git merge-base HEAD origin/<branch>)\"` (origin/<branch> itself " +
+        "may be ahead of your files), fix them (edit a bad first line in place), stage the fix, " +
+        "check `git status` for unrelated staged files, and commit. Rename a new file with " +
+        "`git mv` (into your scope, or to a name agents do not load), or keep it local with " +
+        "`git rm --cached -- <path>` and move it out of the synced directories. Only for a change " +
+        "you may never push (out of scope, or an instructions file): " +
+        "`git restore --staged --worktree -- <path>` discards it, so copy it first. A push too " +
+        "large to check, or a path that is too long: after the same reset, push smaller commits " +
+        "one at a time, or shorten the path. A refused ref: push only the served branch; if told " +
+        "to fast-forward, run `git pull --rebase`. Identity, `schist-shell:`, or vault.yaml " +
+        "errors: ask the hub admin. Then run `sync_retry` with mode=pull-rebase-push.";
     case "rate-limited":
       return "The hub rate-limited the push. It will accept a retry once the window resets; " +
         "writes stay blocked until then so the pending batch doesn't outgrow the hub's " +
