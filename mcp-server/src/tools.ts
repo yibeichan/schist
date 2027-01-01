@@ -3359,7 +3359,7 @@ async function conceptFiles(vaultRoot: string, dirs: string[]): Promise<ConceptA
   const walk = async (rel: string): Promise<void> => {
     for (const entry of await fs.readdir(path.join(vaultRoot, rel), { withFileTypes: true })) {
       const child = `${rel}/${entry.name}`;
-      if ([".git", ".schist"].includes(entry.name) || entry.name.toLowerCase() === "readme.md") continue;
+      if (inReservedDir(vaultRoot, path.join(vaultRoot, child)) || entry.name.toLowerCase() === "readme.md") continue;
       if (entry.isDirectory()) await walk(child);
       else if (entry.name.endsWith(".md")) out.push({ rel: child, regular: entry.isFile() });
     }

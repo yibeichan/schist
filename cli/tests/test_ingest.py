@@ -986,14 +986,15 @@ def test_ingest_skips_symlink_into_excluded_dir_in_any_case(tmp_path: Path, excl
     assert titles == {"Inside"}
 
 
-def test_ingest_keeps_a_real_note_in_a_differently_cased_directory(tmp_path: Path) -> None:
-    """The any-case rule is for symlink targets; a note reached without one is
-    filtered by its own path, as before."""
+def test_ingest_skips_a_real_note_in_a_differently_cased_directory(tmp_path: Path) -> None:
+    """A note reached without a symlink follows the same any-case rule: on a
+    case-insensitive filesystem `.GIT` is `.git`."""
     from schist.ingest import ingest
 
     vault = tmp_path / "vault"
     (vault / "notes" / ".GIT").mkdir(parents=True)
-    (vault / "notes" / ".GIT" / "real.md").write_text("---\ntitle: Kept\n---\n", encoding="utf-8")
+    (vault / "notes" / ".GIT" / "hidden.md").write_text("---\ntitle: Hidden\n---\n", encoding="utf-8")
+    _write_note(vault, "2026-07-07-real.md", "---\ntitle: Inside\n---\n\nBody.\n")
     db = tmp_path / "schist.db"
 
     ingest(str(vault), str(db))
@@ -1004,7 +1005,7 @@ def test_ingest_keeps_a_real_note_in_a_differently_cased_directory(tmp_path: Pat
     finally:
         conn.close()
 
-    assert titles == {"Kept"}
+    assert titles == {"Inside"}
 
 
 def test_ingest_nonstring_title_and_topic_fall_back_to_filename(tmp_path: Path) -> None:
@@ -2952,3 +2953,13 @@ def test_in_skipped_dir_matches_the_shared_parity_cases(case: dict) -> None:
     from schist.ingest import in_skipped_dir
 
     assert in_skipped_dir(Path(case["path"])) is case["reserved"]
+
+
+@pytest.mark.parametrize("case", json.loads(
+    (Path(__file__).resolve().parents[2] / "schema" / "reserved-dir-parity.json")
+    .read_text(encoding="utf-8")), ids=lambda c: ascii(c["path"]))
+def test_is_indexed_path_skips_reserved_dirs_in_any_case(case: dict) -> None:
+    from schist.ingest import is_indexed_path
+
+    rel = Path("notes") / case["path"] / "a.md"
+    assert is_indexed_path(rel, {"notes"}) is not case["reserved"]
