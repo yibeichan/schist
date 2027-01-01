@@ -97,6 +97,24 @@ that field. An absent status is returned as `null`. When a note has a
 connection warning, the read result uses `connections_warning`.
 The corresponding field in `create_note` and `update_note` is `connectionsWarning`.
 
+`create_note` and `update_note` also return `warnings`, a list of short
+sentences about links that will not connect the note just written. The note is
+written either way, and the field is absent when there is nothing to report:
+
+- the note has no `concepts` and no `## Connections` entries (concept notes
+  are not asked for either);
+- a body wikilink or a `## Connections` target matches no note or concept, or a
+  wikilink could name either of two (a wikilink follows the
+  [wikilink rules](../schema/SCHEMA.md#wikilinks); a connection target must be
+  the exact note id, concept slug, or `concepts/<slug>.md`, and the warning
+  names one that differs only in letter case or lacks `.md`);
+- a `concepts` slug has no concept file.
+
+At most 10 are listed, followed by a line saying there are more. A note or
+concept outside your `vault.yaml` read grants is reported like one that does
+not exist. Link checks use the index on disk and are skipped when there is none
+or it cannot be read.
+
 ### Consuming a cursor
 
 Each capped response wraps results in `{ <rows>: [...], cursor?: string }`.

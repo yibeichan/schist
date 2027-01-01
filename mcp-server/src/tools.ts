@@ -14,6 +14,7 @@ import { writeNote, rewriteNote, updateNote, deleteNote, writeMutex, vaultLockWa
 import { withVaultLock, VaultLockTimeout, VaultLockFailed } from "./vault-lock.js";
 import { PY_WHITESPACE, buildNote, buildConnectionLine, insertConnectionLine, parseNote, parseNoteForRewrite, frontmatterLength, hasNonYamlOpener, SLUG_WS_CHARS, containsLineBoundary, isRoundTrippableTarget, hasConnectionsHeading, trimConnectionWs, splitConnectionLines, normalizeNewlines, scanConnections, scanNoteConnections, connectionsProblemOf, verifyNoteConnections, isBlank, decodeNoteBytes, NoteDecodeError, ConnectionWriteError, FrontmatterSplitError, isIndexableConnectionType } from "./markdown-parser.js";
 import type { Connection } from "./types.js";
+import { writeWarnings } from "./write-warnings.js";
 import { validateOwner, resolveActiveOwner } from "./agent-identity.js";
 import { isConceptDirName, noteIdShapeError } from "./note-id.js";
 import type { VaultConfig, ToolError, SearchMemoryResponse, SearchNotesResponse, QueryGraphResponse, ListConceptsResponse, GetContextResponse, SyncRetryResponse, SyncStatusResponse, PushFailureClass, ComposeBriefResponse, Note, SearchResult } from "./types.js";
@@ -3081,6 +3082,10 @@ export async function create_note(
     // should see, so we don't try to distinguish.
     const syncWarning = await readSyncWarning(vaultRoot);
     const createdWarning = connectionsWarning(connectionsProblemOf(scanNoteConnections(noteContent).scan));
+    const warnings = writeWarnings({
+      vaultRoot, directories: config.directories, owner, id: relPath, content: noteContent,
+      normalizeSlug: normalizeConceptSlug,
+    });
     return {
       id: relPath,
       path: relPath,
@@ -3088,6 +3093,7 @@ export async function create_note(
       ...(result.commitWarning ? { commitWarning: result.commitWarning } : {}),
       ...(syncWarning !== undefined ? { syncWarning } : {}),
       ...(createdWarning !== undefined ? { connectionsWarning: createdWarning } : {}),
+      ...(warnings.length > 0 ? { warnings } : {}),
     };
   } catch (e: unknown) {
     return normalizeError(e, "GIT_ERROR");
@@ -4228,10 +4234,15 @@ export async function update_note(
     const syncWarning = await readSyncWarning(vaultRoot);
     const writtenWarning =
       written === undefined ? undefined : connectionsWarning(connectionsProblemOf(scanNoteConnections(written).scan));
+    const warnings = written === undefined ? [] : writeWarnings({
+      vaultRoot, directories: config.directories, owner, id: args.id, content: written,
+      normalizeSlug: normalizeConceptSlug,
+    });
     return {
       id: args.id,
       updated: result.committed,
       ...(writtenWarning !== undefined ? { connectionsWarning: writtenWarning } : {}),
+      ...(warnings.length > 0 ? { warnings } : {}),
       commitSha: result.commitSha,
       ...(result.commitWarning ? { commitWarning: result.commitWarning } : {}),
       ...(syncWarning !== undefined ? { syncWarning } : {}),

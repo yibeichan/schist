@@ -179,7 +179,7 @@ export function makeWriteTools(config: VaultConfig) {
     },
     {
       name: "create_note",
-      description: "Create a new note in the knowledge graph. Auto-commits to git.",
+      description: "Create a new note in the knowledge graph. Auto-commits to git. warnings lists links that will not connect the note, such as a target that matches no note or concept; the note is written either way.",
       inputSchema: {
         type: "object" as const,
         properties: {
@@ -246,7 +246,7 @@ export function makeWriteTools(config: VaultConfig) {
     },
     {
       name: "update_note",
-      description: "Update an existing note: replace its body and/or patch frontmatter fields. Concept nodes only allow title/tags changes, body prose without outgoing Connections, or deletion of legacy document-only fields. Auto-commits to git. At least one of body/frontmatter_patch is required; a no-op update is deduplicated. Does not rename the file when the title changes.",
+      description: "Update an existing note: replace its body and/or patch frontmatter fields. Concept nodes only allow title/tags changes, body prose without outgoing Connections, or deletion of legacy document-only fields. Auto-commits to git. warnings lists links that will not connect the note, as in create_note. At least one of body/frontmatter_patch is required; a no-op update is deduplicated. Does not rename the file when the title changes.",
       inputSchema: {
         type: "object" as const,
         properties: {
