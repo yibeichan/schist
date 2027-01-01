@@ -57,3 +57,11 @@ describe("wikilink parsing is linear on a long line", () => {
     expect(Date.now() - start).toBeLessThan(5000);
   }, 30000);
 });
+
+it("pairs backtick runs in linear time when many have no closer", () => {
+  const n = 200_000;
+  const body = `\`\`${" \`".repeat(n)} \`\`${" \\\`\` x".repeat(n)} [[a]]`;
+  const start = Date.now();
+  expect(wikilinkTargets(body)).toEqual(["a"]);
+  expect(Date.now() - start).toBeLessThan(5000);
+}, 120000);

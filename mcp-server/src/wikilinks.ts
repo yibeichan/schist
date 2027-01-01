@@ -46,10 +46,11 @@ function blankCodeSpans(text: string): string {
     const candidates = sameLength.get(end - start) ?? [];
     let k = seen.get(end - start) ?? 0;
     while (k < candidates.length && candidates[k] <= i) k++;
+    // Kept even without a closer, so no later run passes these again.
+    seen.set(end - start, k);
     if (k === candidates.length) {
       i++;
     } else {
-      seen.set(end - start, k);
       i = candidates[k];
       out.push(text.slice(pos, start), "\0");
       pos = runs[i][1];

@@ -126,8 +126,9 @@ export function writeWarnings(args: {
           yield `connection target ${quote(target)} matches no note or concept: ` +
             (existing !== undefined ? `write ${quote(existing)}` : "use a note id or concept slug");
         }
+        const reported = new Set(connectionTargets);
         for (const target of linkTargets) {
-          if (connectionTargets.includes(target)) continue;
+          if (reported.has(target)) continue;
           const resolved = resolveWikilink(target, hasDoc, hasConcept);
           if (resolved === "ambiguous") {
             yield `wikilink ${quote(target)} names both a concept and a note: write the exact slug or note id`;
