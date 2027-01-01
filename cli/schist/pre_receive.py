@@ -950,9 +950,12 @@ def format_rejection(violations: list[Violation], branch: str = "refs/heads/main
     content_only = (NON_UTF8_SCOPE, FRONTMATTER_SCOPE, CHECKOUT_SCOPE)
     # Both spoke-side classifiers key on the `REJECTED:` prefix, not on the
     # words after it, so the header may say what was refused (#795).
-    if all(v.scope in content_only for v in violations):
+    # The agent-file header is only for pushes a '*' writer could make: beside
+    # agent files, one file refused for every identity takes the first header.
+    if (any(v.scope in content_only for v in violations)
+            and all(v.scope in (*content_only, AGENT_FILE_SCOPE) for v in violations)):
         header = "REJECTED: push contains files the hub refuses for every identity"
-    elif all(v.scope in (*content_only, AGENT_FILE_SCOPE) for v in violations):
+    elif all(v.scope == AGENT_FILE_SCOPE for v in violations):
         header = "REJECTED: push contains agent-instruction files this identity may not change"
     else:
         header = "REJECTED: push contains out-of-scope writes"
