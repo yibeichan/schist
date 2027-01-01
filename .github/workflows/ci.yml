@@ -150,7 +150,9 @@ jobs:
   # (#444). Run the same suite against 2.43, which many Linux hosts still ship.
   mcp-server-old-git:
     name: MCP server (git 2.43)
-    runs-on: ubuntu-latest
+    # Pinned: building an old git depends on the image's compiler, and a new
+    # ubuntu-latest must not fail unrelated pull requests.
+    runs-on: ubuntu-26.04
     timeout-minutes: 20
     env:
       OLD_GIT_VERSION: '2.43.0'
@@ -173,7 +175,9 @@ jobs:
           curl -fsSL --retry 3 -O "https://mirrors.edge.kernel.org/pub/software/scm/git/${tarball}"
           echo "${OLD_GIT_SHA256}  ${tarball}" | sha256sum --check --strict
           tar -xf "$tarball"
+          # git 2.43 is not valid C23, the default of gcc 15 and later.
           make -C "git-${OLD_GIT_VERSION}" -j"$(nproc)" prefix="$RUNNER_TEMP/old-git" \
+            CFLAGS="-g -O2 -std=gnu17" \
             NO_CURL=1 NO_EXPAT=1 NO_GETTEXT=1 NO_OPENSSL=1 NO_PERL=1 NO_PYTHON=1 NO_TCLTK=1 \
             install
           echo "$RUNNER_TEMP/old-git/bin" >> "$GITHUB_PATH"
