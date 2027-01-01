@@ -760,7 +760,9 @@ def find_uncheckoutable(oldrev: str, newrev: str) -> list[str]:
     Only the tip is checked, since that is what a spoke checks out, and only
     what differs from `oldrev`, so a push can still remove such a path, or
     change others, on a hub that already holds one. Where one object or name
-    is at fault in several places, one of them is returned.
+    is at fault in several places, one of them is returned, except that an
+    object of the wrong type used both as a file and as a symlink has one
+    path of each returned.
     """
     if newrev == ZERO_SHA:
         return []
@@ -829,7 +831,9 @@ def find_uncheckoutable(oldrev: str, newrev: str) -> list[str]:
             targets = []
             for object_id, kind, size in _kinds([*files, *links]):
                 if kind != "blob":
-                    bad[files.get(object_id) or links[object_id]] = None
+                    # Both, where a file and a symlink use the one object.
+                    bad.update((used[object_id], None) for used in (files, links)
+                               if object_id in used)
                 elif object_id in links:
                     if 0 < size <= MAX_LINK_BYTES:
                         targets.append(object_id)

@@ -3778,6 +3778,22 @@ class TestUncheckoutable:
         assert "Other paths may have the same fault" in r.stderr
         assert "A '*' writer can push it" not in r.stderr
 
+    @pytest.mark.parametrize("kind", ["tree", "tag"])
+    def test_a_wrong_object_used_as_file_and_symlink_names_both_paths(self, raw_hub, kind):
+        _hub, git_in, push, tip = raw_hub
+        before = tip()
+        git_in("tag", "-a", "-m", "t", "v1", "main")
+
+        def both(tree, blob):
+            other = (tree([("100644", b"q", blob(b"q"))]) if kind == "tree"
+                     else git_in("rev-parse", "v1"))
+            return [("100644", b"f", other), ("120000", b"l", other)], True
+
+        r = push(_tree_with(git_in, both))
+        assert r.returncode != 0 and tip() == before
+        assert "- research/f (scope:" in r.stderr
+        assert "- research/l (scope:" in r.stderr
+
     def test_a_star_writer_is_not_offered_for_a_file_nobody_may_push(self, raw_hub):
         _hub, git_in, push, _tip = raw_hub
         r = push(_tree_with(git_in, _link(b"", b"CLAUDE.md")))
