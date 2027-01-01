@@ -3964,7 +3964,10 @@ describe("class-aware write gate (#531)", () => {
       // a refused file stays in the unpushed commits until they are redone
       'git reset --soft "$(git merge-base HEAD origin/<branch>)"`',
       "sync_retry` with mode=pull-rebase-push",
-      "git restore --staged --worktree",
+      "Only for a change you may never push (out of scope, or an instructions file): " +
+        "`git restore --staged --worktree -- <path>` discards it, so copy it first",
+      "edit a bad first line in place",
+      "check `git status` for staged files you did not mean to share, and commit",
       "too large to check",
       "path that is too long",
       "git pull --rebase",

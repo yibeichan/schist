@@ -19,7 +19,9 @@ import pytest
 from schist import pre_receive
 from schist.acl import VaultACL, parse_vault_data
 from schist.pre_receive import (
+    AGENT_FILE_SCOPE,
     FRONTMATTER_SCOPE,
+    NON_UTF8_SCOPE,
     Violation,
     check_push,
     derive_scope,
@@ -2302,6 +2304,16 @@ class TestRejectionMessages:
         assert 'git reset --soft "$(git merge-base HEAD origin/feature)"' in format_rejection(v, branch="refs/heads/trunk")
         tag = [Violation("x", "research/mario/x.md", FRONTMATTER_SCOPE, "refs/tags/v1")]
         assert 'git reset --soft "$(git merge-base HEAD origin/trunk)"' in format_rejection(tag, branch="refs/heads/trunk")
+
+    @pytest.mark.parametrize("scope,path", [(NON_UTF8_SCOPE, "research/bad\udcff.md"),
+                                            (AGENT_FILE_SCOPE, "research/CLAUDE.md")])
+    def test_the_other_reset_hints_name_the_merge_base(self, scope, path):
+        """A bare `git reset --soft` does nothing, and onto origin/<branch>
+        after a fetch it would revert what the fetch brought."""
+        msg = format_rejection([Violation("x", path, scope, "refs/heads/trunk")],
+                               branch="refs/heads/trunk")
+        assert 'git reset --soft "$(git merge-base HEAD origin/trunk)"' in msg
+        assert "`git reset --soft`" not in msg
 
     def test_files_on_a_refused_ref_are_reported_too(self, acl, tmp_path, capsys):
         """#790's usual form: one ref the identity may not push, carrying a

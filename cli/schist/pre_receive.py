@@ -967,7 +967,9 @@ def format_rejection(violations: list[Violation], branch: str = "refs/heads/main
         lines.append(
             "A path that is not valid UTF-8 is refused for every identity, so no "
             "vault.yaml change helps: rename the file (bytes are shown as \\xNN), "
-            "then `git reset --soft` the unpushed commit and recommit."
+            "then "
+            f"`git reset --soft \"$(git merge-base HEAD origin/{_sanitize_log_field(branch.removeprefix('refs/heads/'))})\"` "
+            "and recommit."
         )
     if any(v.scope == CHECKOUT_SCOPE for v in violations):
         lines.append(
@@ -1004,7 +1006,8 @@ def format_rejection(violations: list[Violation], branch: str = "refs/heads/main
             "delete files that coding agents load as instructions (CLAUDE.md, AGENTS.md, "
             ".claude/, .mcp.json and others, in any letter case). Rename the file or move it out "
             "of the synced directories (`schist sync push` commits what is left there), then "
-            "`git reset --soft` the unpushed commits and recommit without it."
+            f"`git reset --soft \"$(git merge-base HEAD origin/{_sanitize_log_field(branch.removeprefix('refs/heads/'))})\"` "
+            "and recommit without it."
             + ("" if refused_for_all else " A '*' writer can push it.")
         )
     if any(v.scope not in (*content_only, AGENT_FILE_SCOPE) for v in violations):

@@ -262,8 +262,8 @@ stages whatever is left there. If it is already in a local commit, also run
 `git reset --soft "$(git merge-base HEAD origin/<branch>)"` and recommit without
 it. Reset to that merge base, not to `origin/<branch>`: after a fetch without a
 rebase, the latter holds commits your files lack, and recommitting would revert
-them. Undo a change to one the hub already has with
-`git restore --staged --worktree -- <path>`. An up-to-date spoke stops before the
+them. `git restore --staged --worktree -- <path>` discards a change to one the
+hub already has, so copy it first if you need it. An up-to-date spoke stops before the
 commit and leaves the files staged; `sync pull` waits until that is resolved.
 
 To keep such a file on the hub, a `*` writer pushes it. If it is a symlink to,
