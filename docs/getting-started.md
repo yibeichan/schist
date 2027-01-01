@@ -10,7 +10,13 @@ Linear setup guide. Each stage ends with `schist doctor` verification.
 | Node.js   | >=22    |
 | npm       | >=11.11 (only to build `mcp-server/` from source; Node 22 bundles npm 10) |
 | Git       | >=2.30  |
-| SQLite    | >=3.39 (with FTS5) |
+| SQLite    | >=3.24, with FTS5 and the JSON functions, as loaded by Python |
+
+The SQLite requirement is about the library that Python's `sqlite3` module
+loads, which the CLI and ingest use. The JSON functions are built in from SQLite
+3.38, and builds before that need the JSON1 extension. The MCP server uses the
+SQLite bundled with its `better-sqlite3` package, so the system library and the
+`sqlite3` command do not affect it.
 
 ---
 
@@ -75,7 +81,7 @@ If neither Python 3.12+ nor Node 22+ is available, use the Singularity fallback 
 python3 --version   # expect 3.12+
 node --version      # expect v22+
 git --version       # expect 2.30+
-sqlite3 --version   # expect 3.39+
+python3 -c 'import sqlite3; print(sqlite3.sqlite_version)'   # expect 3.24+
 ```
 
 ---
