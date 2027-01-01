@@ -649,7 +649,8 @@ function syncDirtyRemedy(cls: PushFailureClass | null, ageClause: string): strin
         "vault.yaml; a note that does not open with a plain `---` line; a path that is not valid " +
         "UTF-8, or that a spoke could not check out; or a file coding agents load as instructions): " +
         "a new commit on top can leave the old version in the history the hub checks, so run " +
-        "`git reset --soft origin/<branch>`, fix the files, stage the fix, and commit. Rename a " +
+        "`git reset --soft \"$(git merge-base HEAD origin/<branch>)\"` (not onto origin/<branch>, which " +
+        "can be ahead of your files), fix the files, stage the fix, and commit. Rename a " +
         "new file with `git mv` (into a directory you may write, or to a name agents do not " +
         "load), or leave it out with `git rm --cached -- <path>` and move it out of the synced " +
         "directories. Undo a refused change to an existing file with " +
@@ -658,7 +659,7 @@ function syncDirtyRemedy(cls: PushFailureClass | null, ageClause: string): strin
         "the path. A refused ref: push only the branch the hub serves, and if the hub says you " +
         "may only fast-forward it, run `git pull --rebase`. An unknown or unpinned identity, a " +
         "`schist-shell:` line, or a vault.yaml that fails to load: ask the hub admin. Then run " +
-        "`sync_retry`.";
+        "`sync_retry` with mode=pull-rebase-push.";
     case "rate-limited":
       return "The hub rate-limited the push. It will accept a retry once the window resets; " +
         "writes stay blocked until then so the pending batch doesn't outgrow the hub's " +

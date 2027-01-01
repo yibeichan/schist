@@ -3962,7 +3962,8 @@ describe("class-aware write gate (#531)", () => {
       "plain `---` line",
       "coding agents load as instructions",
       // a refused file stays in the unpushed commits until they are redone
-      "git reset --soft origin/<branch>`, fix the files, stage the fix, and commit",
+      'git reset --soft "$(git merge-base HEAD origin/<branch>)"`',
+      "sync_retry` with mode=pull-rebase-push",
       "git restore --staged --worktree",
       "too large to check",
       "path that is too long",
