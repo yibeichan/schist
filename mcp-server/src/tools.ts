@@ -4426,18 +4426,28 @@ export async function compose_brief(
     const MAX_GRAPH_SEEDS = 200;
     const seedIds = [...byId.keys()].slice(0, MAX_GRAPH_SEEDS);
     if (seedIds.length > 0) {
-      const placeholders = seedIds.map(() => "?").join(", ");
+      // An edge names a concept by its slug or by its file, concepts/<slug>.md:
+      // seed with both names, and join a slug at the other end to its file.
+      const names = seedIds.flatMap((id) => {
+        const slug = id.match(/^concepts\/(.+)\.md$/)?.[1];
+        return slug === undefined ? [id] : [id, slug];
+      });
+      const values = names.map(() => "(?)").join(", ");
       const graph = await sqliteReader.queryGraph(
         vaultRoot,
         `
-          SELECT e.source, e.target, e.type, d.id, d.title, d.tags, d.body
-          FROM edges e
-          JOIN docs d
-            ON d.id = CASE WHEN e.source IN (${placeholders}) THEN e.target ELSE e.source END
-          WHERE e.source IN (${placeholders}) OR e.target IN (${placeholders})
+          WITH seeds(name) AS (VALUES ${values}),
+          linked AS (
+            SELECT type, CASE WHEN source IN (SELECT name FROM seeds) THEN target ELSE source END AS other
+            FROM edges
+            WHERE source IN (SELECT name FROM seeds) OR target IN (SELECT name FROM seeds)
+          )
+          SELECT linked.type, d.id, d.title, d.tags, d.body
+          FROM linked
+          JOIN docs d ON d.id = linked.other OR d.id = 'concepts/' || linked.other || '.md'
           ORDER BY d.date DESC, d.id ASC
         `,
-        [...seedIds, ...seedIds, ...seedIds],
+        names,
         { limit: 10 },
       );
       const idx = Object.fromEntries(graph.columns.map((col, i) => [col, i]));

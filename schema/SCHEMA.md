@@ -353,6 +353,25 @@ Agents do not need to duplicate these relationships in `## Connections`.
 Use explicit connections only when a more specific typed relationship or
 annotation is needed.
 
+### Concept Edge Targets
+
+The `edges` table names a concept in one of two ways: by its slug (`foo`, as
+frontmatter `concepts:` writes it) or by its file (`concepts/foo.md`, as a
+`## Connections` line may). Ingest stores each as written. A query about what a
+concept is connected to has to match both:
+
+```sql
+SELECT c.slug, COUNT(e.id) AS edge_count
+FROM concepts c
+LEFT JOIN edges e
+  ON e.source IN (c.slug, 'concepts/' || c.slug || '.md')
+  OR e.target IN (c.slug, 'concepts/' || c.slug || '.md')
+GROUP BY c.slug
+```
+
+A concept alias (`concept_aliases`) does not redirect edges: a link to an alias
+slug counts for the alias, not for its canonical concept.
+
 ## Slug Derivation
 
 Given a title, derive the slug:
