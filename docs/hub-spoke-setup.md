@@ -259,10 +259,12 @@ Files of other tools are not covered. Letter case is ignored, because
 
 Rename the file or move it out of the synced directories: `schist sync push`
 stages whatever is left there. If it is already in a local commit, also run
-`git reset --soft origin/<branch>` and recommit without it. Undo a change to one
-the hub already has with `git restore --staged --worktree -- <path>`. An
-up-to-date spoke stops before the commit and leaves the files staged; `sync pull`
-waits until that is resolved.
+`git reset --soft "$(git merge-base HEAD origin/<branch>)"` and recommit without
+it. Reset to that merge base, not to `origin/<branch>`: after a fetch without a
+rebase, the latter holds commits your files lack, and recommitting would revert
+them. Undo a change to one the hub already has with
+`git restore --staged --worktree -- <path>`. An up-to-date spoke stops before the
+commit and leaves the files staged; `sync pull` waits until that is resolved.
 
 To keep such a file on the hub, a `*` writer pushes it. If it is a symlink to,
 or imports, a file in a directory others can write, they control its text. A
@@ -297,8 +299,8 @@ them. Each violation says why:
 
 - `(note must open with a plain --- line)`: the note's first line names a
   frontmatter language (`---js`, `---yaml`). Make it a bare `---`, then
-  `git reset --soft origin/<branch>` (the message names the branch the note
-  was pushed to) and
+  `git reset --soft "$(git merge-base HEAD origin/<branch>)"` (the message names
+  the branch the note was pushed to) and
   recommit, so no unpushed commit keeps the old first line.
 - `(path is not valid UTF-8)`: rename the file, then reset and recommit the
   same way.
@@ -456,7 +458,7 @@ waiting — check which name is in the parentheses:
     or rewind and re-commit in batches before pushing:
 
     ```bash
-    git reset --soft origin/main   # keep the files, drop the one big commit
+    git reset --soft "$(git merge-base HEAD origin/main)"   # keep the files, drop the one big commit
     # then re-add and commit in groups under the cap, pushing after each
     ```
 

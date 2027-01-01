@@ -2293,15 +2293,15 @@ class TestRejectionMessages:
         branch."""
         v = [Violation("x", "research/mario/x.md", FRONTMATTER_SCOPE, "refs/heads/trunk")]
         msg = format_rejection(v, branch="refs/heads/trunk")
-        assert "git reset --soft origin/trunk" in msg and "origin/main" not in msg
+        assert 'git reset --soft "$(git merge-base HEAD origin/trunk)"' in msg and "origin/main" not in msg
 
     def test_frontmatter_hint_names_the_ref_that_carried_the_note(self):
         """A '*' writer pushing another branch is told to reset to that
         branch, not the served one, which would squash its history."""
         v = [Violation("x", "research/mario/x.md", FRONTMATTER_SCOPE, "refs/heads/feature")]
-        assert "git reset --soft origin/feature" in format_rejection(v, branch="refs/heads/trunk")
+        assert 'git reset --soft "$(git merge-base HEAD origin/feature)"' in format_rejection(v, branch="refs/heads/trunk")
         tag = [Violation("x", "research/mario/x.md", FRONTMATTER_SCOPE, "refs/tags/v1")]
-        assert "git reset --soft origin/trunk" in format_rejection(tag, branch="refs/heads/trunk")
+        assert 'git reset --soft "$(git merge-base HEAD origin/trunk)"' in format_rejection(tag, branch="refs/heads/trunk")
 
     def test_files_on_a_refused_ref_are_reported_too(self, acl, tmp_path, capsys):
         """#790's usual form: one ref the identity may not push, carrying a
@@ -3785,7 +3785,7 @@ class TestUncheckoutable:
         assert "git could not check this path out" in r.stderr
         assert "Only a '*' writer" in r.stderr or "only a '*' writer" in r.stderr
         assert "A '*' writer can push it" not in r.stderr
-        assert "git reset --soft origin/main" in r.stderr
+        assert 'git reset --soft "$(git merge-base HEAD origin/main)"' in r.stderr
 
     def test_a_path_no_macos_spoke_can_hold_is_refused(self, raw_hub):
         _hub, git_in, push, tip = raw_hub

@@ -372,6 +372,7 @@ def test_sync_push_refuses_an_agent_file_before_committing(tmp_path):
     r = schist("sync", "push")
     assert r.returncode == 1 and "research/x/CLAUDE.md" in r.stderr, r.stdout + r.stderr
     assert "Nothing was committed" in r.stderr
+    assert 'git reset --soft "$(git merge-base HEAD origin/<branch>)"' in r.stderr
     assert head(spoke) == before == head(hub)
 
     # The remedy the message gives works.

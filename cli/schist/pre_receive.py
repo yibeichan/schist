@@ -977,7 +977,7 @@ def format_rejection(violations: list[Violation], branch: str = "refs/heads/main
             "bytes, or a malformed directory (empty, a name used twice or out of order, an "
             "entry that is not what its mode says). Other paths may have the same fault: only one "
             "may be listed for each file, directory or name. Rename or remove them, then "
-            f"`git reset --soft origin/{_sanitize_log_field(branch.removeprefix('refs/heads/'))}` "
+            f"`git reset --soft \"$(git merge-base HEAD origin/{_sanitize_log_field(branch.removeprefix('refs/heads/'))})\"` "
             "and recommit."
         )
     bad_refs = {v.refname for v in violations if v.scope == FRONTMATTER_SCOPE}
@@ -990,7 +990,7 @@ def format_rejection(violations: list[Violation], branch: str = "refs/heads/main
         lines.append(
             "Notes must open with a plain `---` line (YAML frontmatter), for every "
             "identity. Fix the first line, then "
-            f"`git reset --soft origin/{_sanitize_log_field(ref.removeprefix('refs/heads/'))}` and "
+            f"`git reset --soft \"$(git merge-base HEAD origin/{_sanitize_log_field(ref.removeprefix('refs/heads/'))})\"` and "
             "recommit, so no unpushed commit keeps the old version."
         )
     agent_files = {v.filepath for v in violations if v.scope == AGENT_FILE_SCOPE}
