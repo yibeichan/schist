@@ -34,7 +34,7 @@ describe("a concept file in a reserved directory of any case", () => {
   beforeAll(() => { process.env.SCHIST_AGENT_ID = "test-agent"; });
   afterAll(() => { delete process.env.SCHIST_AGENT_ID; });
 
-  test.each([".git", ".GIT", ".Schist", ".\u017fchist"])("concepts/%s/x.md does not define x", async (dir) => {
+  test.each([".git", ".GIT", ".Schist", ".\u017fchist", ".schi\ufb06"])("concepts/%s/x.md does not define x", async (dir) => {
     const vault = await fs.mkdtemp(path.join(os.tmpdir(), "schist-reserved-"));
     try {
       await fs.mkdir(path.join(vault, "concepts", dir), { recursive: true });
