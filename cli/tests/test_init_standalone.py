@@ -48,6 +48,110 @@ def _args(**kwargs) -> SimpleNamespace:
     return SimpleNamespace(**defaults)
 
 
+class TestSchistYaml:
+    """A new vault has the schist.yaml that the MCP server requires (#1023)."""
+
+    def test_template_has_the_packaged_defaults(self):
+        import yaml
+        from schist.sync import SCHIST_YAML_TEMPLATE
+
+        template = yaml.safe_load(SCHIST_YAML_TEMPLATE.read_text(encoding="utf-8"))
+        default = yaml.safe_load(
+            SCHIST_YAML_TEMPLATE.with_name("default.yaml").read_text(encoding="utf-8"))
+        default["directories"] = [d.rstrip("/") for d in default["directories"].values()]
+        assert template == default
+
+    def test_standalone_vault_commits_it(self, tmp_path):
+        from schist.sync import SCHIST_YAML_TEMPLATE, init_standalone
+
+        target = tmp_path / "v"
+        init_standalone(_args(path=str(target)))
+
+        committed = subprocess.run(
+            ["git", "show", "HEAD:schist.yaml"], cwd=target,
+            capture_output=True, check=True).stdout
+        assert committed == SCHIST_YAML_TEMPLATE.read_bytes()
+
+    def test_hub_commits_it_and_a_spoke_checks_it_out(self, tmp_path, monkeypatch):
+        from schist.doctor import check_hub_acl_drift, check_hub_axis_grants, check_spoke_acl_drift
+        from schist.sync import SCHIST_YAML_TEMPLATE, init_hub, init_spoke
+
+        monkeypatch.setenv("SCHIST_IDENTITY", "laptop")
+        hub = tmp_path / "hub.git"
+        init_hub(_args(name="h", participant=["laptop", "hpc"]), str(hub))
+
+        committed = subprocess.run(
+            ["git", "-C", str(hub), "show", "main:schist.yaml"],
+            capture_output=True, check=True).stdout
+        assert committed == SCHIST_YAML_TEMPLATE.read_bytes()
+
+        spoke = tmp_path / "spoke"
+        init_spoke(_args(hub=str(hub), scope="research", identity="laptop"),
+                   str(spoke), str(spoke / ".schist" / "schist.db"))
+        assert (spoke / "schist.yaml").read_bytes() == committed
+
+        for result in (check_hub_acl_drift(str(hub)), check_hub_axis_grants(str(hub)),
+                       check_spoke_acl_drift(str(spoke))):
+            assert result.status == "PASS", result.message
+
+    @pytest.mark.parametrize("grants, directories, missing", [
+        # A peer can write both, or part of one, and this spoke cannot.
+        ({"hpc": ["projects", "logs"]}, None, "projects, logs"),
+        ({"hpc": ["projects/x"]}, None, "projects, logs"),
+        # This spoke has one of the two.
+        ({"laptop": ["logs"]}, None, "projects"),
+        ({"hpc": ["*"]}, None, "projects, logs"),
+        # A list narrowed or extended by hand.
+        ({}, ["notes", "logs"], "logs"),
+        ({}, "extended", "projects, logs, experiments"),
+    ])
+    def test_spoke_grant_gap_is_reported(self, tmp_path, grants, directories, missing):
+        import yaml
+        from schist.doctor import check_spoke_acl_drift
+        from schist.sync import _build_seed_vault, _write_schist_yaml
+
+        spoke = tmp_path / "spoke"
+        (spoke / ".schist").mkdir(parents=True)
+        (spoke / ".schist" / "spoke.yaml").write_text(
+            "hub: /hub.git\nidentity: laptop\nscope: global\n")
+        acl = _build_seed_vault("h", ["laptop", "hpc"])
+        for identity, write in grants.items():
+            acl["access"][identity]["write"] += write
+        (spoke / "vault.yaml").write_text(yaml.safe_dump(acl))
+        _write_schist_yaml(spoke)
+        if directories:
+            schema = yaml.safe_load((spoke / "schist.yaml").read_text(encoding="utf-8"))
+            if directories == "extended":
+                directories = schema["directories"] + ["experiments"]
+            schema["directories"] = directories
+            (spoke / "schist.yaml").write_text(yaml.safe_dump(schema))
+
+        result = check_spoke_acl_drift(str(spoke))
+
+        assert result.status == "WARN", result.message
+        assert f"no hub write grant for: {missing}." in result.message
+
+    def test_doctor_fix_adds_it_to_an_existing_vault(self, tmp_path):
+        from schist.doctor import check_schist_yaml
+        from schist.sync import init_standalone
+
+        target = tmp_path / "my vault"
+        init_standalone(_args(path=str(target)))
+        subprocess.run(["git", "rm", "-q", "schist.yaml"], cwd=target, check=True)
+        subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t",
+                        "commit", "-qm", "drop"], cwd=target, check=True)
+
+        result = check_schist_yaml(str(target))
+        assert result.status == "FAIL"
+        command = result.fix.split("`")[1]
+        env = dict(os.environ, GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@t",
+                   GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@t")
+        subprocess.run(command, shell=True, check=True, env=env)
+
+        assert check_schist_yaml(str(target)).status == "PASS"
+        subprocess.run(["git", "cat-file", "-e", "HEAD:schist.yaml"], cwd=target, check=True)
+
+
 class TestInitStandalone:
     def test_creates_vault_at_explicit_path(self, tmp_path):
         from schist.sync import init_standalone

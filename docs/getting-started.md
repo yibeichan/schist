@@ -132,7 +132,7 @@ schist init ~/my-vault --name my-vault --identity local
 Keep the vault out of folders that a sync client manages (iCloud Drive, Dropbox, OneDrive, Google Drive, Box, Nextcloud, Syncthing and the like): those clients rewrite files under `.git` and leave conflict copies, which corrupts the repository. Use the hub-and-spoke setup to share a vault between machines. `schist doctor` FAILs its "Vault location" check for a vault in the folder such a client uses by default; it cannot recognize a sync folder you created elsewhere or gave another name. On macOS, `~/Documents` and `~/Desktop` count too when iCloud's "Desktop & Documents Folders" setting is on; doctor cannot read that setting, so it WARNs for a vault there.
 
 This creates:
-- Git repo at `~/my-vault` with `vault.yaml`, `notes/`, `concepts/`, `papers/`
+- Git repo at `~/my-vault` with `vault.yaml`, `schist.yaml`, `notes/`, `concepts/`, `papers/`
 - Post-commit hook that rebuilds SQLite on every commit
 - Pre-commit hook that rejects staged secrets
 
@@ -306,7 +306,10 @@ hooks manually if other repositories use the external directory.
 ### 6. `MCP server fails to start`
 
 Checklist:
-- `schist.yaml` exists in vault root (created by `schist init`)
+- `schist.yaml` exists in vault root. `schist init` writes it for a new
+  standalone vault and a new hub. A vault made by schist 0.4.0 or earlier lacks
+  it: run `schist doctor --vault <vault>` and follow the fix under
+  `schist.yaml`
 - `SCHIST_VAULT_PATH` in the MCP config is an absolute path
 - `mcp-server/dist/index.js` exists at the path in the config
 - Node.js >=22 is on the PATH that launches the MCP server

@@ -61,8 +61,9 @@ packages = ["schist", "schist.viewer"]
 # inside the wheel as in-package data. Loaders (commands.py, rate_limit.py,
 # and mcp-server tools.ts) resolve it via
 # Path(__file__).parent / 'default.yaml' for both editable and wheel installs.
+# vault-schist.yaml is the schist.yaml that `schist init` writes into a new vault.
 [tool.setuptools.package-data]
-schist = ["*.sql", "default.yaml", "acl-fixtures/*.yaml", "acl-fixtures/*.json", "acl-fixtures/*.md"]
+schist = ["*.sql", "default.yaml", "vault-schist.yaml", "acl-fixtures/*.yaml", "acl-fixtures/*.json", "acl-fixtures/*.md"]
 # The viewer page is copied next to graph.json by `schist build`.
 "schist.viewer" = ["index.html"]
 

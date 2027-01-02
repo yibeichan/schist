@@ -63,7 +63,13 @@ schist init --hub \
 ```
 
 This creates `/srv/git/vault.git` as a bare repo, installs `hooks/pre-receive`,
-and seeds an initial commit containing `vault.yaml`. Each participant gets a
+and seeds an initial commit containing `vault.yaml` and `schist.yaml` (the content
+directories and vocabularies the MCP server reads; it does not start without the
+file). A hub made by schist 0.4.0 or earlier has no `schist.yaml`: run
+`schist doctor` on a spoke and follow the fix under `schist.yaml`. To give the file
+to every spoke, do this on a spoke whose identity can write `*`, then run
+`git add schist.yaml && git commit -m 'Add schist.yaml'` and `schist sync push`
+there; without such a writer, each spoke keeps its own copy. Each participant gets a
 default scope of `research/<name>` and a write grant for that scope; all
 participants get `read: ["*"]`.
 

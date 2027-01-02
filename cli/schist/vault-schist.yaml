@@ -1,0 +1,17 @@
+# Schema of this vault, read by the schist CLI and the MCP server. The MCP
+# server does not start without this file.
+#
+# `directories` lists the content directories that are indexed. Keep it a list:
+# a mapping is ignored and the default directories apply instead.
+connection_types: [extends, contradicts, supports, replicates, applies-method-of, reinterprets, related, references]
+statuses: [draft, review, final, archived]
+directories:
+  - notes
+  - papers
+  - concepts
+  - research
+  - decisions
+  - ops
+  - projects
+  - logs
+write_branch: drafts
