@@ -8,11 +8,14 @@ import * as path from "path";
 import { fileURLToPath } from "url";
 import { types as utilTypes } from "util";
 import { spawn } from "child_process";
-import { load as yamlLoad } from "js-yaml";
+import {
+  load as yamlLoad, FAILSAFE_SCHEMA, boolCoreTag, defineScalarTag, floatCoreTag, intCoreTag,
+  mergeTag, nullCoreTag, timestampTag, NOT_RESOLVED,
+} from "js-yaml";
 import * as sqliteReader from "./sqlite-reader.js";
 import { writeNote, rewriteNote, updateNote, deleteNote, writeMutex, vaultLockWaitMs, inReservedDir } from "./git-writer.js";
 import { withVaultLock, VaultLockTimeout, VaultLockFailed } from "./vault-lock.js";
-import { PY_WHITESPACE, buildNote, buildConnectionLine, insertConnectionLine, parseNote, parseNoteForRewrite, frontmatterLength, hasNonYamlOpener, SLUG_WS_CHARS, containsLineBoundary, isRoundTrippableTarget, hasConnectionsHeading, trimConnectionWs, splitConnectionLines, normalizeNewlines, scanConnections, scanNoteConnections, connectionsProblemOf, verifyNoteConnections, isBlank, decodeNoteBytes, NoteDecodeError, ConnectionWriteError, FrontmatterSplitError, isIndexableConnectionType } from "./markdown-parser.js";
+import { PY_WHITESPACE, buildNote, buildConnectionLine, insertConnectionLine, parseNote, parseNoteForRewrite, frontmatterLength, patchFrontmatterFlowHashtags, hasNonYamlOpener, SLUG_WS_CHARS, containsLineBoundary, isRoundTrippableTarget, hasConnectionsHeading, trimConnectionWs, splitConnectionLines, normalizeNewlines, scanConnections, scanNoteConnections, connectionsProblemOf, verifyNoteConnections, isBlank, decodeNoteBytes, NoteDecodeError, ConnectionWriteError, FrontmatterSplitError, isIndexableConnectionType } from "./markdown-parser.js";
 import type { Connection } from "./types.js";
 import { validateOwner, resolveActiveOwner } from "./agent-identity.js";
 import { isConceptDirName, noteIdShapeError } from "./note-id.js";
@@ -3452,6 +3455,39 @@ export function tomlLineMayClaimConcept(line: string): boolean {
   return i >= n || line[i] === "]" || line[i] === ".";
 }
 
+// The plain scalars PyYAML, which ingest parses with, does not read as strings:
+// its YAML 1.1 implicit resolvers for bool, null, int, float, timestamp, and
+// `=`. js-yaml's schemas differ from them in both directions (`on`, `y`, `1e3`).
+const PYYAML_NON_STRING = new RegExp(
+  "^(?:" + [
+    "yes|Yes|YES|no|No|NO|true|True|TRUE|false|False|FALSE|on|On|ON|off|Off|OFF",
+    "~|null|Null|NULL|",
+    "[-+]?[0-9][0-9_]*\\.[0-9_]*(?:[eE][-+][0-9]+)?",
+    "\\.[0-9][0-9_]*(?:[eE][-+][0-9]+)?",
+    "[-+]?[0-9][0-9_]*(?::[0-5]?[0-9])+\\.[0-9_]*",
+    "[-+]?\\.(?:inf|Inf|INF)|\\.(?:nan|NaN|NAN)",
+    "[-+]?0b[0-1_]+|[-+]?0[0-7_]+|[-+]?(?:0|[1-9][0-9_]*)|[-+]?0x[0-9a-fA-F_]+",
+    "[-+]?[1-9][0-9_]*(?::[0-5]?[0-9])+",
+    "[0-9]{4}-[0-9]{2}-[0-9]{2}",
+    "[0-9]{4}-[0-9]{1,2}-[0-9]{1,2}(?:[Tt]|[ \\t]+)[0-9]{1,2}:[0-9]{2}:[0-9]{2}(?:\\.[0-9]*)?" +
+      "(?:[ \\t]*(?:Z|[-+][0-9]{1,2}(?::[0-9]{2})?))?",
+    "=",
+  ].join("|") + ")$",
+);
+
+// Reads a plain scalar as a string exactly when PyYAML does. A non-string is
+// marked with a leading NUL, which keeps distinct mapping keys distinct. The
+// other tags apply only when written out (`!!int`).
+const INGEST_YAML_SCHEMA = FAILSAFE_SCHEMA.withTags(
+  mergeTag,
+  defineScalarTag("tag:schist,2026:non-string", {
+    implicit: true,
+    resolve: (source: string) => (PYYAML_NON_STRING.test(source) ? `\0${source}` : NOT_RESOLVED),
+    identify: () => false,
+  }),
+  ...[boolCoreTag, intCoreTag, floatCoreTag, nullCoreTag, timestampTag].map((tag) => ({ ...tag, implicit: false })),
+);
+
 /**
  * The `concept:` key of a regular file inside the vault, from its first
  * CLAIMANT_HEAD_BYTES bytes. Throws when the file cannot be read as a regular
@@ -3487,10 +3523,15 @@ async function readConceptKey(vaultRoot: string, rel: string, stemPath: string =
       if (hasNonYamlOpener(text)) throw new Error("unrecognized frontmatter");
       return null;
     }
-    const header = text.slice(0, length).trim();
+    // Ingest quotes `#tags` in flow collections before it parses.
+    const header = patchFrontmatterFlowHashtags(text.slice(0, length)).trim();
     const lines = header.split("\n");
     let metadata: unknown;
-    if (/^-{3,}$/.test(lines[0].trim())) metadata = yamlLoad(lines.slice(1, -1).join("\n"));
+    if (/^-{3,}$/.test(lines[0].trim())) {
+      // With two `<<` keys PyYAML takes the second and js-yaml the first.
+      if (header.split("<<").length > 2) throw new Error("unrecognized frontmatter");
+      metadata = yamlLoad(lines.slice(1, -1).join("\n"), { schema: INGEST_YAML_SCHEMA });
+    }
     else if (lines[0].trim() === "{") metadata = JSON.parse(header);
     else if (/^\+{3,}$/.test(lines[0].trim())) {
       // Ingest reads a TOML block with tomllib, and older ingest environments
@@ -3503,7 +3544,8 @@ async function readConceptKey(vaultRoot: string, rel: string, stemPath: string =
     }
     else throw new Error("unrecognized frontmatter");
     if (!metadata || typeof metadata !== "object" || !("concept" in metadata)) return null;
-    return typeof metadata.concept === "string" ? normalizeConceptSlug(metadata.concept)
+    return typeof metadata.concept === "string" && !metadata.concept.startsWith("\0")
+      ? normalizeConceptSlug(metadata.concept)
       : normalizeConceptSlug(path.posix.basename(stemPath, ".md"));
   } finally {
     await handle.close();
@@ -3515,7 +3557,8 @@ async function readConceptKey(vaultRoot: string, rel: string, stemPath: string =
  * does not hold would otherwise be committed and then minted as a stub concept
  * node by the next ingest, so a misspelling shows up as a real concept. Refuses
  * the slugs (already normalized) that neither the index nor a concept file under
- * the concept directory (the index can lag a just-created concept) knows, except
+ * the concept directory (conceptFileSlug; the index can lag a just-created
+ * concept) knows, except
  * those in `present`, which the note already carries. Allows everything when the
  * index cannot be read, so writes stay possible before the first ingest.
  */
@@ -3532,12 +3575,13 @@ async function unknownConceptsError(
   let unknown = candidates.filter((slug) => !known.has(slug));
   if (unknown.length === 0) return null;
   try {
-    const stems = new Set(
-      (await conceptFiles(vaultRoot, config.directories))
-        .filter(({ rel }) => isConceptDirName(rel.split("/")[0]))
-        .map(({ rel }) => normalizeConceptSlug(path.posix.basename(rel, ".md"))),
-    );
-    unknown = unknown.filter((slug) => !stems.has(slug));
+    const defined = new Set<string>();
+    for (const file of await conceptFiles(vaultRoot, config.directories)) {
+      if (!isConceptDirName(file.rel.split("/")[0])) continue;
+      const slug = await conceptFileSlug(vaultRoot, file);
+      if (slug !== null) defined.add(slug);
+    }
+    unknown = unknown.filter((slug) => !defined.has(slug));
   } catch {
     // A tree that cannot be listed leaves the index's answer as it is.
   }
@@ -3548,6 +3592,31 @@ async function unknownConceptsError(
       `unknown concept slugs: ${unknown.map((slug) => JSON.stringify(slug)).join(", ")}. ` +
       "Find an existing slug with list_concepts, or create the concept with create_concept first.",
   };
+}
+
+/**
+ * The slug ingest indexes for a file under the concepts directory: its
+ * `concept:` key when that is a non-blank string, else its filename stem. A
+ * symlink is read through its target, and null for one ingest skips (dangling,
+ * looping, to a directory, outside the vault, or into .git/.schist). The stem
+ * also stands for a file whose frontmatter cannot be read here.
+ */
+async function conceptFileSlug(vaultRoot: string, { rel, regular }: ConceptAxisFile): Promise<string | null> {
+  const stem = normalizeConceptSlug(path.posix.basename(rel, ".md"));
+  let keyPath = rel;
+  try {
+    if (!regular) {
+      const realRoot = await fs.realpath(vaultRoot);
+      const target = await fs.realpath(path.join(vaultRoot, rel));
+      const inside = path.relative(realRoot, target);
+      if (inside === ".." || inside.startsWith(".." + path.sep) || path.isAbsolute(inside)) return null;
+      if (inReservedDir(realRoot, target) || (await fs.stat(target)).isDirectory()) return null;
+      keyPath = inside.split(path.sep).join("/");
+    }
+    return (await readConceptKey(vaultRoot, keyPath, rel)) || stem;
+  } catch (e) {
+    return ["ENOENT", "ELOOP", "ENOTDIR"].includes((e as NodeJS.ErrnoException).code ?? "") ? null : stem;
+  }
 }
 
 /**

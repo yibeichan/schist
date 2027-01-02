@@ -6,6 +6,7 @@
  * Tests for schist-memory CLI commands
  * Uses a temp DB for isolation.
  */
+import Database from "better-sqlite3";
 import { execSync } from "child_process";
 import * as fs from "fs";
 import * as os from "os";
@@ -122,6 +123,19 @@ describe("schist-memory CLI", () => {
       expect(result.code).toBe(0);
       expect(result.stdout).toContain("untagged entry");
       expect(result.stdout).not.toContain("tags:");
+    });
+
+    it("prints the related note of an entry, and no line without one", () => {
+      const env = { SCHIST_MEMORY_DB: tmpDb, SCHIST_AGENT_ID: "sansan" };
+      run(`add-memory --agent sansan --type lesson "linked entry"`, env);
+      expect(run(`search "linked"`, env).stdout).not.toContain("doc:");
+      // add-memory has no option for related_doc; add_memory over MCP sets it.
+      const db = new Database(tmpDb);
+      db.prepare("UPDATE agent_memory SET related_doc = ?").run("notes/source.md");
+      db.close();
+      const result = run(`search "linked"`, env);
+      expect(result.code).toBe(0);
+      expect(result.stdout).toContain("doc:        notes/source.md");
     });
 
     it("filters by --agent", () => {

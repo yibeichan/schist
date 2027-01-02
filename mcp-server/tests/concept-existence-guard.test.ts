@@ -10,11 +10,14 @@ import * as os from "os";
 import * as path from "path";
 import { execFile as execFileCb } from "child_process";
 import { promisify } from "util";
+import { fileURLToPath } from "url";
 import Database from "better-sqlite3";
-import { create_note, update_note, loadVaultConfig } from "../src/tools.js";
+import { create_note, update_note, delete_note, loadVaultConfig, normalizeConceptSlug } from "../src/tools.js";
 import { parseNote } from "../src/markdown-parser.js";
 import { tryKnownConceptSlugs } from "../src/sqlite-reader.js";
+import { localIngestWrapperScript } from "./local-ingest-bin.js";
 
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const execFile = promisify(execFileCb);
 const TEST_AGENT = "test-agent";
 const created: string[] = [];
@@ -394,4 +397,141 @@ describe("unreadable index states are reported, only a missing path is silent (#
       spy.mockRestore();
     }
   }, 30000);
+});
+
+// The fallback reads each concept file the way ingest does, so it accepts the slug
+// ingest indexes for it: the `concept:` key when there is one, else the filename.
+describe("the concept-file fallback accepts the slugs ingest would index (#993)", () => {
+  async function ingest(vault: string): Promise<string[]> {
+    const bin = path.join(vault, ".git", "test-ingest");
+    await fs.writeFile(bin, localIngestWrapperScript(path.resolve(__dirname, "..", "..")), { mode: 0o755 });
+    await fs.mkdir(path.join(vault, ".schist"), { recursive: true });
+    const db = path.join(vault, ".schist", "schist.db");
+    await execFile(bin, ["--vault", vault, "--db", db]);
+    const conn = new Database(db, { readonly: true });
+    try {
+      return conn.prepare("SELECT slug FROM concepts ORDER BY slug").all().map((r) => (r as { slug: string }).slug);
+    } finally {
+      conn.close();
+    }
+  }
+
+  async function put(vault: string, rel: string, text: string): Promise<void> {
+    await fs.mkdir(path.dirname(path.join(vault, rel)), { recursive: true });
+    await fs.writeFile(path.join(vault, rel), text);
+  }
+
+  async function link(vault: string, rel: string, target: string): Promise<void> {
+    await fs.mkdir(path.dirname(path.join(vault, rel)), { recursive: true });
+    await fs.symlink(target, path.join(vault, rel));
+  }
+
+  async function accepts(vault: string, config: Config, slug: string): Promise<boolean> {
+    const res = await create_note(
+      vault, { owner: TEST_AGENT, title: `uses ${slug}`, body: "b", concepts: [slug] }, config,
+    ) as Res;
+    if (res.error !== undefined) expect(res.message).toContain(`unknown concept slugs: "${slug}"`);
+    return res.error === undefined;
+  }
+
+  const KEYED = "---\ntitle: T\nconcept: Real Concept\n---\nb\n";
+
+  it("goes by the target's concept: key for a symlink, not the link's filename", async () => {
+    const { vault, config } = await makeVault();
+    await put(vault, "notes/target.md", KEYED);
+    await link(vault, "concepts/my-concept.md", "../notes/target.md");
+    expect(await ingest(vault)).toEqual(["real-concept"]);
+    expect(await accepts(vault, config, "my-concept")).toBe(false);
+    expect(await accepts(vault, config, "real-concept")).toBe(true);
+  }, 60000);
+
+  it("answers the same while the index lags, for links and regular files", async () => {
+    const { vault, config } = await makeVault();
+    await ingest(vault);
+    await put(vault, "notes/target.md", KEYED);
+    await link(vault, "concepts/my-concept.md", "../notes/target.md");
+    await put(vault, "concepts/file-name.md", "---\nconcept: declared-name\n---\nb\n");
+    await put(vault, "notes/plain.md", "---\ntitle: Plain\n---\nb\n");
+    await link(vault, "concepts/link-stem.md", "../notes/plain.md");
+    await put(vault, "concepts/blank-key.md", "---\nconcept: \"\"\n---\nb\n");
+    await put(vault, "concepts/bad-yaml.md", "---\ntitle: [\n---\nb\n");
+    for (const slug of ["my-concept", "file-name"]) expect(await accepts(vault, config, slug)).toBe(false);
+    for (const slug of ["real-concept", "declared-name", "link-stem", "blank-key"]) {
+      expect(await accepts(vault, config, slug)).toBe(true);
+    }
+    // A file whose frontmatter cannot be read here keeps its filename.
+    expect(await accepts(vault, config, "bad-yaml")).toBe(true);
+  }, 60000);
+
+  // One file per frontmatter value. What ingest indexes for each comes from a
+  // real ingest run, then the index is emptied so the files alone answer.
+  it("reads each concept: value the way the ingester does", async () => {
+    const values = [
+      "plain-name", "on", "off", "yes", "No", "true", "y", "n", "null", "~", "",
+      "42", "012", "09", "0x1F", "0b11", "0o7", "1_000", "+5", "-7", "1e3", "1.0e3", "1.0e+3", ".5", "1.", ".inf", ".nan",
+      "2026-01-01", "2026-1-1", "2026-01-02 10:00:00", "12:30", "1:2:3.5", "08:30",
+      "'55'", "\"false\"", "!!str 77", "!!int \"88\"", "[listed]",
+    ];
+    const bodies = values.map((value) => `concept: ${value}`);
+    bodies.push(
+      "concept: hashtag-name\ntags: [a, #b]",
+      "base: &base {concept: merged-name}\n<<: *base",
+      "count: !!int \"3\"\nconcept: tagged-name",
+    );
+    const { vault, config } = await makeVault();
+    const candidates = new Set<string>();
+    for (const [i, body] of bodies.entries()) {
+      await put(vault, `concepts/file-${i}.md`, `---\n${body}\n---\nb\n`);
+      candidates.add(`file-${i}`);
+      const written = /concept: (?:!!\w+ )?["'[]?([^"'\]\n}]*)/.exec(body)![1];
+      if (written !== "") candidates.add(normalizeConceptSlug(written));
+    }
+    const indexed = new Set(await ingest(vault));
+    await fs.rm(path.join(vault, ".schist"), { recursive: true });
+    await seedIndex(vault, []);
+    const res = await create_note(
+      vault, { owner: TEST_AGENT, title: "T", body: "b", concepts: [...candidates] }, config,
+    ) as Res;
+    const refused = [...res.message!.split(". Find")[0].matchAll(/"([^"]*)"/g)].map((m) => m[1]);
+    expect(refused.sort()).toEqual([...candidates].filter((slug) => !indexed.has(slug)).sort());
+  }, 60000);
+
+  // The same reading decides whether delete_note may strip a bare slug: a file
+  // whose key is not a string claims its own filename, not the written value.
+  it.each([
+    ["concept: on", true],
+    ["concept: \"on\"", false],
+    ["concept: on\ntags: [a, #b]", true],
+    ["concept: \"on\"\ntags: [a, #b]", false],
+    // Ingest takes the second merge here, so this file defines "on".
+    ["a: &a {concept: q}\nb: &b {concept: \"on\"}\n<<: *a\n<<: *b", false],
+  ])("strips a bare slug on delete unless another file claims it: %j", async (other, stripped) => {
+    const { vault, config } = await makeVault();
+    await put(vault, "concepts/on.md", "---\ntitle: On\n---\nb\n");
+    await put(vault, "concepts/other.md", `---\n${other}\n---\nb\n`);
+    await put(vault, "notes/ref.md", "---\ntitle: Ref\n---\nb\n\n## Connections\n- extends: on\n");
+    await execFile("git", ["add", "concepts", "notes"], { cwd: vault });
+    await execFile("git", ["commit", "-m", "fixtures"], { cwd: vault });
+    await ingest(vault);
+    const res = await delete_note(vault, { owner: TEST_AGENT, id: "concepts/on.md", cascade: true }, config);
+    expect(res).toHaveProperty("deleted", true);
+    const ref = await fs.readFile(path.join(vault, "notes", "ref.md"), "utf-8");
+    expect(ref.includes("extends: on")).toBe(!stripped);
+  }, 60000);
+
+  it("counts nothing for a link that ingest skips", async () => {
+    const { vault, config } = await makeVault();
+    await ingest(vault);
+    const outside = await fs.mkdtemp(path.join(os.tmpdir(), "schist-concept-outside-"));
+    created.push(outside);
+    await fs.writeFile(path.join(outside, "secret.md"), "---\nconcept: outside-key\n---\nb\n");
+    await link(vault, "concepts/escapes.md", path.join(outside, "secret.md"));
+    await link(vault, "concepts/dangles.md", "nowhere.md");
+    await link(vault, "concepts/reserved.md", "../.git/description");
+    await fs.mkdir(path.join(vault, "notes"), { recursive: true });
+    await link(vault, "concepts/folder.md", "../notes");
+    for (const slug of ["escapes", "outside-key", "dangles", "reserved", "folder"]) {
+      expect(await accepts(vault, config, slug)).toBe(false);
+    }
+  }, 60000);
 });

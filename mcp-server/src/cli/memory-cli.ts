@@ -103,12 +103,13 @@ function formatEntry(e: Record<string, unknown>): void {
     Array.isArray(e.tags) && e.tags.length > 0
       ? `\n  tags:       ${JSON.stringify(e.tags)}`
       : "";
+  const doc = e.related_doc ? `\n  doc:        ${e.related_doc}` : "";
   const ref = e.source_ref ? `\n  ref:        ${e.source_ref}` : "";
   const conf = e.confidence ? `\n  confidence: ${e.confidence}` : "";
   console.log(
     `[${e.id}] ${e.date} | ${e.owner} | ${e.entry_type}${conf}` +
     `\n  ${e.content}` +
-    tags + ref +
+    tags + doc + ref +
     `\n  created: ${e.created_at}\n`
   );
 }
