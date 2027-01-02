@@ -1903,6 +1903,68 @@ def _build_standalone_vault(name: str, identity: str) -> dict:
     }
 
 
+def _unresolved(what: str, reason: str) -> None:
+    print(f"Warning: {what} left out of the MCP config: {reason}", file=sys.stderr)
+
+
+def _node_path() -> str:
+    """Absolute path of `node` for a client config, or the bare name."""
+    from schist.doctor import _in_uv_cache
+
+    found = shutil.which("node")
+    if found and "fnm_multishells" in found:
+        # fnm's per-shell directory is removed with the shell.
+        found = os.path.realpath(found)
+    if found and os.path.isabs(found) and not _in_uv_cache(found):
+        return found
+    print("Warning: no lasting `node` found on PATH; the MCP config runs it by name.",
+          file=sys.stderr)
+    return "node"
+
+
+def _client_env_paths() -> dict[str, str]:
+    """The SCHIST_BIN, SCHIST_INGEST_BIN, and SCHIST_MEMORY_DB of a client
+    config, leaving out, with a warning, each one that cannot be resolved.
+
+    A client started from a desktop launcher has neither the shell's PATH nor,
+    when sandboxed, its HOME, so the server needs absolute paths. A value
+    already set in this environment is kept when it is absolute, unless it is
+    a CLI in uv's cache."""
+    from schist.doctor import (LEGACY_MEMORY_DB_RELPATH, MEMORY_DB_RELPATH,
+                               _in_uv_cache, _stable_cli_path)
+
+    env: dict[str, str] = {}
+    for var, name in (("SCHIST_BIN", "schist"), ("SCHIST_INGEST_BIN", "schist-ingest")):
+        path = os.environ.get(var, "").strip()
+        if not (os.path.isabs(path) and os.path.isfile(path)
+                and os.access(path, os.X_OK) and not _in_uv_cache(path)):
+            path = _stable_cli_path(name) or ""
+        if os.path.isabs(path):
+            env[var] = path
+        else:
+            _unresolved(var, f"no lasting install of `{name}` found "
+                             "(`uv tool install schist` makes one)")
+
+    override = os.environ.get("SCHIST_MEMORY_DB", "").strip()
+    home = Path.home()
+    canonical = home / Path(*MEMORY_DB_RELPATH)
+    legacy = home / Path(*LEGACY_MEMORY_DB_RELPATH)
+    if override:
+        if os.path.isabs(override):
+            env["SCHIST_MEMORY_DB"] = override
+        else:
+            _unresolved("SCHIST_MEMORY_DB", "it is set to a relative path")
+    elif legacy.exists() and not canonical.exists():
+        # Pinning the new path would hide the entries in the old one, and
+        # pinning the old one would keep the client there after a migration.
+        _unresolved("SCHIST_MEMORY_DB",
+                    f"the memory database is still at {legacy} "
+                    "(`schist doctor` prints how to move it)")
+    else:
+        env["SCHIST_MEMORY_DB"] = os.path.realpath(canonical)
+    return env
+
+
 def _print_mcp_config(args) -> None:
     """Print a ready-to-paste MCP server config. Does not create files."""
     import json as _json
@@ -1934,9 +1996,14 @@ def _print_mcp_config(args) -> None:
     # when the MCP server's auto-push fires. Set both when an identity is
     # provided so the user doesn't have to discover the second one later.
     env = {"SCHIST_VAULT_PATH": vault_path}
+    # --agent-id tells apart the clients that share one machine identity.
+    agent_id = getattr(args, "agent_id", None) or identity
+    if agent_id:
+        env["SCHIST_AGENT_ID"] = agent_id
     if identity:
-        env["SCHIST_AGENT_ID"] = identity
         env["SCHIST_IDENTITY"] = identity
+    env.update(_client_env_paths())
+    node = _node_path()
 
     fmt = getattr(args, "mcp_format", "claude")
     if fmt == "claude":
@@ -1949,14 +2016,14 @@ def _print_mcp_config(args) -> None:
         # '~/Library/Application Support/...').
         env_flags = " ".join("-e " + shlex.quote(f"{k}={v}") for k, v in env.items())
         print("# Run to register schist with Claude Code (user scope):")
-        print(f"claude mcp add --scope user schist {env_flags} -- node {shlex.quote(mcp_path)}")
+        print(f"claude mcp add --scope user schist {env_flags} -- {shlex.quote(node)} {shlex.quote(mcp_path)}")
         # Fallback for older Claude Code CLIs that predate `mcp add` /
         # `--scope` — emit a commented JSON block the user can hand-merge
         # under the top-level `mcpServers` key in ~/.claude.json. See #42.
         fallback = {
             "mcpServers": {
                 "schist": {
-                    "command": "node",
+                    "command": node,
                     "args": [mcp_path],
                     "env": env,
                 }
@@ -1978,13 +2045,14 @@ def _print_mcp_config(args) -> None:
         env_flags = " ".join(
             "--env " + shlex.quote(f"{k}={v}") for k, v in env.items())
         print("# Run to register schist with OpenCode (global):")
-        print(f"opencode mcp add schist --global {env_flags} -- node {shlex.quote(mcp_path)}")
+        print(f"opencode mcp add schist --global {env_flags} "
+              f"-- {shlex.quote(node)} {shlex.quote(mcp_path)}")
         fallback = {
             "mcp": {
                 "servers": {
                     "schist": {
                         "type": "local",
-                        "command": ["node", mcp_path],
+                        "command": [node, mcp_path],
                         "environment": env,
                     }
                 }
@@ -1999,7 +2067,7 @@ def _print_mcp_config(args) -> None:
         config = {
             "mcpServers": {
                 "schist": {
-                    "command": "node",
+                    "command": node,
                     "args": [mcp_path],
                     "env": env,
                 }

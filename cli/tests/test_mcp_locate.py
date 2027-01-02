@@ -156,6 +156,7 @@ class TestFindMcpServerEntry:
 
 def test_print_mcp_config_uses_the_npm_global_install(tmp_path, monkeypatch, capsys):
     from schist.sync import _print_mcp_config
+    monkeypatch.setattr("schist.sync._node_path", lambda: "node")
     monkeypatch.setattr(mcp_locate, "_checkout_entry", lambda: tmp_path / "absent.js")
     entry = _global_install(tmp_path / "npm")
     args = SimpleNamespace(vault=str(tmp_path / "vault"), identity="local",

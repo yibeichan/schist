@@ -3780,6 +3780,7 @@ _NODE_VALUE_OPTIONS = frozenset({
     "--env-file", "--env-file-if-exists", "--input-type", "--conditions", "-C",
     "--title", "--disable-warning", "--watch-path", "--inspect-port",
     "--openssl-config", "--redirect-warnings",
+    "--preload",  # bun's --require
     # Listed by `node --help` as taking a value (`--opt=...`).
     "--allow-fs-read", "--allow-fs-write", "--build-snapshot-config",
     "--cpu-prof-dir", "--cpu-prof-interval", "--cpu-prof-name",
@@ -3896,6 +3897,11 @@ def _node_script(args: list, runner: str = "node") -> Optional[str]:
             name, eq, val = a.partition("=")
             if name.startswith("--"):
                 name = name.replace("_", "-")
+            if runner == "bun" and name in ("-c", "-i"):
+                # bun's --config <file> and --install, not node's --check and
+                # --interactive.
+                skip_value = not eq and name == "-c"
+                continue
             if name in _NODE_NO_SCRIPT_OPTIONS:
                 return None
             skip_value = not eq and name in _NODE_VALUE_OPTIONS
@@ -3908,7 +3914,9 @@ def _node_script(args: list, runner: str = "node") -> Optional[str]:
             return first
     except (OSError, ValueError):
         return first
-    if runner not in ("bun", "tsx"):
+    # A script suffix tells a relative script, which is not a file from here,
+    # from a subcommand: what follows it is the script's own arguments.
+    if runner not in ("bun", "tsx") or first.endswith(_SCRIPT_SUFFIXES):
         return first
     return next((a for a in later if a.endswith(_SCRIPT_SUFFIXES)), first)
 
@@ -3954,8 +3962,12 @@ def _mcp_server_dist_dir(entry: dict) -> Optional[Path]:
     if runner in _PACKAGE_RUNNERS:
         packages, positional = _runner_packages(args)
         if not packages and len(positional) > 1 and positional[0] in _NODE_RUNNERS:
-            # `npx tsx <script>`: the script is the server.
-            return dist_of(Path(positional[1]))
+            # `npx tsx <script>`: what follows the runner is its own command
+            # line, with its options and subcommand (`tsx watch`, `bun run`).
+            words = [str(a) for a in args]
+            rest = words[words.index(positional[0]) + 1:]
+            script = _node_script(rest, positional[0])
+            return None if script is None else dist_of(Path(script))
         # npx, bunx and pnpx run the package from their own cache, which
         # doctor cannot read; the npm global install is not what they run.
         return None
@@ -4190,15 +4202,31 @@ _EPHEMERAL_BIN_MARKERS = (
 )
 
 
+# uv's cache directories that hold environments, which `uv run --with`, `uvx`,
+# and script runs use and `uv cache` removes. They are matched by their own
+# names because UV_CACHE_DIR can put the cache anywhere.
+_UV_CACHE_ENV_DIRS = tuple(
+    f"{os.sep}{name}{os.sep}"
+    for name in ("archive-v0", "builds-v0", "environments-v2"))
+
+
+def _in_uv_cache(path: str) -> bool:
+    """Whether `path`, or the file it links to, is in an environment in uv's cache."""
+    return any(d in p for p in (path, os.path.realpath(path))
+               for d in _UV_CACHE_ENV_DIRS)
+
+
 def _stable_cli_path(name: str) -> Optional[str]:
     """Absolute path to `name` that is safe to write into a client config."""
     # ~/.local/bin is where both documented install methods land
     # (`uv tool install`, `pipx install`) and is stable across upgrades.
     preferred = Path.home() / ".local" / "bin" / name
-    if preferred.is_file() and os.access(preferred, os.X_OK):
+    if (preferred.is_file() and os.access(preferred, os.X_OK)
+            and not _in_uv_cache(str(preferred))):
         return str(preferred)
     found = shutil.which(name)
-    if found and not any(m in found for m in _EPHEMERAL_BIN_MARKERS):
+    if (found and not _in_uv_cache(found)
+            and not any(m in found for m in _EPHEMERAL_BIN_MARKERS)):
         return found
     return None
 

@@ -148,6 +148,13 @@ export SCHIST_VAULT_PATH=~/my-vault
 schist --vault ~/my-vault init --print-mcp-config --format claude --identity local
 ```
 
+Besides the vault path and identity, the config sets `SCHIST_AGENT_ID` (the
+identity, unless you pass `--agent-id` to tell this client apart from others on
+the machine) and the absolute paths of `node`, `schist`, `schist-ingest`, and
+the memory database, so a client started outside your shell finds them. A path
+that cannot be resolved is left out, with a warning, and so is one in uv's cache
+(from `uv run --with` or `uvx`).
+
 This prints a runnable `claude mcp add` command — paste-and-run to register
 schist as a user-scope MCP server (stored in `~/.claude.json`). It also emits
 a commented-out JSON fallback below the command for older Claude Code CLIs

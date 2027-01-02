@@ -239,6 +239,8 @@ def main():
     p_init.add_argument('--scope', help='(spoke) Scope to sync: a directory path, or "global" for every content directory')
     p_init.add_argument('--identity', default=os.environ.get('SCHIST_IDENTITY'),
                         help='(spoke/standalone) Identity name (or set SCHIST_IDENTITY)')
+    p_init.add_argument('--agent-id', dest='agent_id',
+                        help='(--print-mcp-config) SCHIST_AGENT_ID of this client (default: the identity)')
     p_init.add_argument('--hub-path', dest='hub_path',
                         help='(hub) Path to the bare repo to create')
     p_init.add_argument('--name', help='(hub/standalone) Vault name for vault.yaml')

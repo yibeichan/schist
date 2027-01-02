@@ -7363,3 +7363,49 @@ class TestPaperCitationMetadata:
         assert r.message.count("a.md") == 1 and r.message.count("b.md") == 1
         assert "PAPERS/" not in r.message
         assert r.message.startswith("2 note(s)")
+
+
+@pytest.mark.parametrize("args", [
+    ["tsx", "dist/index.js"],
+    ["tsx", "watch", "dist/index.js"],
+    ["bun", "run", "dist/index.js"],
+    ["--yes", "tsx", "watch", "--clear-screen=false", "dist/index.js"],
+    ["tsx", "--tsconfig", "tsconfig.json", "dist/index.js"],
+    ["tsx", "--import", "./loader.mjs", "dist/index.js"],
+    ["tsx", "watch", "dist/index.js", "extra.js"],
+    ["tsx", "dist/index.js", "extra.js"],
+    ["bun", "--preload", "./setup.ts", "run", "dist/index.js"],
+    ["bun", "-c", "bunfig.toml", "dist/index.js"],
+    ["bun", "-i", "dist/index.js"],
+])
+def test_server_dist_is_found_behind_npx_and_a_script_runner(tmp_path, args):
+    """The runner's subcommand and options are not the server script (#938)."""
+    from schist.doctor import _mcp_server_dist_dir
+
+    dist = tmp_path / "dist"
+    dist.mkdir()
+    (dist / "index.js").write_text("")
+    (dist / "markdown-parser.js").write_text("")
+
+    entry = {"command": "npx", "args": args, "cwd": str(tmp_path)}
+
+    assert _mcp_server_dist_dir(entry) == dist.resolve()
+
+
+@pytest.mark.parametrize("args", [
+    ["--preload", "./setup.ts", "dist/index.js"],
+    ["--preload", "./setup.ts", "run", "dist/index.js"],
+    ["-c", "bunfig.toml", "dist/index.js"],
+    ["-i", "run", "dist/index.js"],
+])
+def test_bun_options_are_not_the_server_script(tmp_path, args):
+    from schist.doctor import _mcp_server_dist_dir
+
+    dist = tmp_path / "dist"
+    dist.mkdir()
+    (dist / "index.js").write_text("")
+    (dist / "markdown-parser.js").write_text("")
+
+    entry = {"command": "bun", "args": args, "cwd": str(tmp_path)}
+
+    assert _mcp_server_dist_dir(entry) == dist.resolve()
