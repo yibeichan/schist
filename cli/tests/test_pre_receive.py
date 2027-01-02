@@ -2501,6 +2501,31 @@ class TestLineSeparatorsAndRefLog:
         assert "\\u2028" in out and "\\u2029" in out and "\\u0085" in out and "\\u009b" in out
         assert _sanitize_log_field("naïve—café.md") == "naïve—café.md"
 
+    @pytest.mark.parametrize("char, shown", [
+        ("\u202e", "\\u202e"),          # right-to-left override
+        ("\u2066", "\\u2066"),          # left-to-right isolate
+        ("\u200b", "\\u200b"),          # zero-width space
+        ("\ufeff", "\\ufeff"),          # zero-width no-break space
+        ("\U000e0061", "\\U000e0061"),  # tag letter, above U+FFFF
+    ])
+    def test_a_refused_path_is_shown_as_it_is(self, acl, tmp_path, capsys, char, shown):
+        """A character that reorders or hides text would make the message and
+        the log show a different name from the one refused."""
+        log = tmp_path / "rejected.log"
+        with patch("schist.pre_receive.get_changed_files",
+                   return_value=[f"security/x{char}dm.a"]):
+            rc = main(stdin=["aaa bbb refs/heads/main"], acl=acl, identity="cluster-mario",
+                      log_path=log, db_path=tmp_path / "rl.sqlite")
+        assert rc == 1
+        for text in (capsys.readouterr().err, log.read_text(encoding="utf-8")):
+            assert char not in text
+            assert f"security/x{shown}dm.a" in text
+
+    def test_letters_of_right_to_left_scripts_are_not_escaped(self):
+        from schist.pre_receive import _sanitize_log_field
+        for name in ("\u05e9\u05dc\u05d5\u05dd.md", "\u0633\u0644\u0627\u0645.md", "\u65e5\u672c.md", "\U0001f4dd.md"):
+            assert _sanitize_log_field(name) == name
+
     def test_a_refused_path_cannot_forge_a_line(self, acl, tmp_path, capsys):
         with patch("schist.pre_receive.get_changed_files", return_value=[self.FORGED]):
             rc = main(stdin=["aaa bbb refs/heads/main"], acl=acl, identity="cluster-mario",
