@@ -17,7 +17,7 @@ from unittest.mock import patch
 import pytest
 
 from schist import pre_receive
-from schist.acl import VaultACL, parse_vault_data
+from schist.acl import VaultACL, parse_vault_data, parse_vault_yaml
 from schist.pre_receive import (
     FRONTMATTER_SCOPE,
     Violation,
@@ -33,6 +33,8 @@ from schist.pre_receive import (
 # ---------------------------------------------------------------------------
 # Shared fixtures
 # ---------------------------------------------------------------------------
+
+ZERO_SHA = "0" * 40
 
 VAULT_DATA = {
     "name": "test-vault",
@@ -632,7 +634,7 @@ class TestGetChangedFilesRealGit:
         assert "theirs/b.md" in get_changed_files(hub, merge)
 
     def test_new_branch_form_lists_rename_sources_too(self, repo):
-        from schist.pre_receive import ZERO_SHA, get_changed_files
+        from schist.pre_receive import get_changed_files
 
         self._git("switch", "-q", "-c", "feature")
         self._git("mv", "theirs/b.md", "mine/b.md")
@@ -680,7 +682,7 @@ class TestNonUtf8VaultYaml:
 
 class TestGetChangedFiles:
     def test_deleted_branch_returns_empty(self):
-        from schist.pre_receive import ZERO_SHA, get_changed_files
+        from schist.pre_receive import get_changed_files
 
         result = get_changed_files("abc123", ZERO_SHA)
         assert result == []
@@ -707,7 +709,7 @@ class TestGetChangedFiles:
         ]
 
     def test_new_branch_uses_commit_history_not_tip_diff(self):
-        from schist.pre_receive import ZERO_SHA, get_changed_files
+        from schist.pre_receive import get_changed_files
 
         from schist.pre_receive import _SCAN_GIT as _PIN
         with patch("schist.pre_receive._git_nul_tokens",
@@ -1577,7 +1579,7 @@ class TestFrontmatterOpeners:
         """The bad version is in neither the tip nor any single-parent
         commit's diff, only in the merge's diff against its parents, so the
         scan's `-m` is what finds it."""
-        from schist.pre_receive import ZERO_SHA, find_bad_frontmatter
+        from schist.pre_receive import find_bad_frontmatter
         work, hub = tmp_path / "w", tmp_path / "hub.git"
         git = ["git", "-C", str(work), "-c", "user.name=t", "-c", "user.email=t@example.com"]
 
@@ -1637,7 +1639,7 @@ class TestFrontmatterOpeners:
     def test_a_root_commit_is_read_whatever_the_hub_git_config(self, tmp_path, monkeypatch):
         """`log.showRoot=false` in the hub user's git config hid a root
         commit's files from `git log`."""
-        from schist.pre_receive import ZERO_SHA, find_bad_frontmatter, get_changed_files
+        from schist.pre_receive import find_bad_frontmatter, get_changed_files
         repo, _ = _bare_repo_with(tmp_path, [SEED])
         stream = (b"commit refs/heads/orphan\ncommitter t <t@example.com> 1700000100 +0000\n"
                   b"data 2\nc\nM 100644 inline r.md\ndata 9\n---js\n{}\n\n\n")
@@ -1667,14 +1669,14 @@ class TestFrontmatterOpeners:
     def test_a_new_branch_push_with_a_bad_note_is_found(self, tmp_path, monkeypatch):
         """#792: oldrev == ZERO_SHA lists the pushed commits with
         rev-list --not --all instead of old..new."""
-        from schist.pre_receive import ZERO_SHA, find_bad_frontmatter, get_changed_files
+        from schist.pre_receive import find_bad_frontmatter, get_changed_files
         repo, new = self._unreferenced(tmp_path, {"research/mario/x.md": b"---js\n{}\n---\n"})
         monkeypatch.chdir(repo)
         assert find_bad_frontmatter(
             ZERO_SHA, new, get_changed_files(ZERO_SHA, new)) == ["research/mario/x.md"]
 
     def test_a_new_branch_push_with_clean_notes_is_not_flagged(self, tmp_path, monkeypatch):
-        from schist.pre_receive import ZERO_SHA, find_bad_frontmatter, get_changed_files
+        from schist.pre_receive import find_bad_frontmatter, get_changed_files
         repo, new = self._unreferenced(tmp_path, {"research/mario/x.md": b"---\ntitle: x\n---\n"})
         monkeypatch.chdir(repo)
         assert get_changed_files(ZERO_SHA, new) == ["research/mario/x.md"]
@@ -1735,9 +1737,9 @@ class TestFrontmatterOpeners:
 
         monkeypatch.setattr(subprocess, "Popen", spy)
         pr.get_changed_files(old, new)
-        pr.get_changed_files(pr.ZERO_SHA, new)
+        pr.get_changed_files(ZERO_SHA, new)
         pr._pushed_markdown_blobs(old, new)
-        pr._pushed_markdown_blobs(pr.ZERO_SHA, new)
+        pr._pushed_markdown_blobs(ZERO_SHA, new)
         listings = [c for c in cmds if any(v in c for v in ("log", "diff", "diff-tree"))]
         assert len(listings) == 6
         for cmd in listings:
@@ -1754,7 +1756,7 @@ class TestFrontmatterOpeners:
         from the scope listing, so a scoped writer could add one at any path.
         A hub's `submodule.<name>.ignore` and a `.gitmodules` asking the same
         are covered too."""
-        from schist.pre_receive import ZERO_SHA, get_changed_files
+        from schist.pre_receive import get_changed_files
         repo, (old,) = _bare_repo_with(tmp_path, [{
             "research/mario/x.md": b"x\n",
             ".gitmodules": (b'[submodule "sub"]\n\tpath = other/sub\n\turl = x\n'
@@ -3219,6 +3221,90 @@ def _history_hub(tmp_path, monkeypatch):
                               text=True, check=True).stdout.strip()
 
     return hub, git, commit, tip
+
+
+def _hub_of_format(tmp_path, monkeypatch, object_format):
+    """_history_hub in the given object format, or a skip if git lacks it."""
+    probe = subprocess.run(["git", "init", "-q", "--bare", f"--object-format={object_format}",
+                            str(tmp_path / "probe")], capture_output=True)
+    if probe.returncode != 0:
+        pytest.skip(f"git cannot create a {object_format} repository")
+    monkeypatch.setenv("GIT_DEFAULT_HASH", object_format)
+    hub, git, commit, tip = _history_hub(tmp_path, monkeypatch)
+    assert len(tip()) == {"sha1": 40, "sha256": 64}[object_format]
+    # So that only the hook stands between a push and deleting the served branch.
+    subprocess.run(["git", "config", "receive.denyDeleteCurrent", "ignore"], cwd=hub, check=True)
+
+    def refs():
+        return subprocess.run(["git", "for-each-ref", "--format=%(refname) %(objectname)"],
+                              cwd=hub, capture_output=True, text=True, check=True).stdout
+
+    return git, commit, tip, refs
+
+
+@pytest.mark.reads_blobs
+@pytest.mark.parametrize("object_format", ["sha1", "sha256"])
+class TestObjectFormats:
+    def test_a_scoped_writer_may_push_but_not_delete_create_or_rewrite(
+            self, tmp_path, monkeypatch, object_format):
+        git, commit, tip, refs = _hub_of_format(tmp_path, monkeypatch, object_format)
+        commit("c.md")
+        r = git("push", "origin", "main", identity="alpha")
+        assert r.returncode == 0, r.stderr
+        assert git("push", "origin", "main:refs/heads/side", identity="admin").returncode == 0
+        before = refs()
+        for ref in ("main", "side"):
+            r = git("push", "origin", f":refs/heads/{ref}", identity="alpha")
+            assert r.returncode != 0
+            assert f"refs/heads/{ref}: only a '*' writer may delete a ref" in r.stderr
+        r = git("push", "origin", "main:refs/heads/new", identity="alpha")
+        assert r.returncode != 0 and "may only push refs/heads/main" in r.stderr
+        r = git("push", "--force", "origin", "HEAD~1:refs/heads/main", identity="alpha")
+        assert r.returncode != 0 and "may only fast-forward" in r.stderr
+        assert refs() == before
+
+    def test_a_wildcard_writer_may_create_rewrite_and_delete(
+            self, tmp_path, monkeypatch, object_format):
+        git, _commit, tip, refs = _hub_of_format(tmp_path, monkeypatch, object_format)
+        for args in (("push", "origin", "main:refs/heads/side"),
+                     ("push", "origin", "main:refs/tags/v1"),
+                     ("push", "--force", "origin", "HEAD~1:refs/heads/main"),
+                     ("push", "origin", ":refs/heads/side", ":refs/tags/v1")):
+            r = git(*args, identity="admin")
+            assert r.returncode == 0, r.stderr
+        assert refs() == f"refs/heads/main {tip()}\n"
+        r = git("push", "origin", ":refs/heads/main", identity="admin")
+        assert r.returncode == 0, r.stderr
+        assert refs() == ""
+
+    @pytest.mark.parametrize("identity", ["admin", "alpha"])
+    def test_the_served_branch_may_be_created(
+            self, tmp_path, monkeypatch, object_format, identity):
+        """The ACL is passed in: a bare hub without its served branch has no
+        vault.yaml for the hook to read."""
+        _git, _commit, tip, refs = _hub_of_format(tmp_path, monkeypatch, object_format)
+        hub, new = tmp_path / "hub.git", tip()
+        for ref, value in (("refs/heads/seed", f"{new}~1"), ("refs/heads/main", None)):
+            subprocess.run(["git", "update-ref", ref, value] if value else
+                           ["git", "update-ref", "-d", ref], cwd=hub, check=True)
+        (tmp_path / "acl.yaml").write_bytes(_HISTORY_VAULT)
+        monkeypatch.chdir(hub)
+        zero = "0" * len(new)
+        assert main(stdin=[f"{zero} {new} refs/heads/main"],
+                    acl=parse_vault_yaml(tmp_path / "acl.yaml"), identity=identity,
+                    log_path=tmp_path / "rejected.log", db_path=tmp_path / "rl.sqlite") == 0
+
+
+@pytest.mark.parametrize("old,new", [("0" * 40, "1" * 64), ("1" * 64, "0" * 40),
+                                     ("0" * 64, "1" * 40), ("1" * 40, "0" * 64)])
+@pytest.mark.parametrize("identity", ["admin", "cluster-mario"])
+def test_a_line_mixing_object_formats_is_refused(acl, tmp_path, monkeypatch, capsys,
+                                                 identity, old, new):
+    monkeypatch.setenv("GIT_DIR", str(tmp_path))
+    rc = main(stdin=[f"{old} {new} refs/heads/main"], acl=acl, identity=identity,
+              log_path=tmp_path / "rejected.log", db_path=tmp_path / "rl.sqlite")
+    assert rc == 1
+    assert "not a ref update the hook can read" in capsys.readouterr().err
 
 
 class TestScopedHistory:

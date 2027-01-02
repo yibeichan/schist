@@ -39,8 +39,10 @@ from schist.rejection_log import (
 
 logger = logging.getLogger("schist.pre_receive")
 
-# SHA representing a zero ref (new branch or deleted branch)
-ZERO_SHA = "0" * 40
+# The all-zero object id git sends for a ref that does not exist yet (creation)
+# or will not exist (deletion): 40 digits in a SHA-1 repository, 64 in a
+# SHA-256 one.
+ZERO_IDS = frozenset({"0" * 40, "0" * 64})
 
 # What the hook lists from git must not depend on the hub user's git config:
 # `log.showRoot=false` hid a root commit's files from the scope and
@@ -322,11 +324,11 @@ def get_changed_files(oldrev: str, newrev: str, totals: list[int] | None = None)
     `totals` is the push's running [entries, path bytes] for the caps in
     _count_listed; main() passes one list for every ref line of a push.
     """
-    if newrev == ZERO_SHA:
+    if newrev in ZERO_IDS:
         # Branch deletion — nothing to check
         return []
 
-    if oldrev == ZERO_SHA:
+    if oldrev in ZERO_IDS:
         # New branch — inspect commits introduced by this ref. Exclude commits
         # already reachable from existing refs so creating a branch at an
         # existing commit does not re-count old history.
@@ -427,7 +429,7 @@ def ref_rejection(identity: str, acl: VaultACL, newrev: str, refname: str,
     entry = acl.access.get(identity)
     if entry is not None and "*" in entry.write:
         return None
-    if newrev == ZERO_SHA:
+    if newrev in ZERO_IDS:
         return f"{refname}: only a '*' writer may delete a ref"
     if branch is None:
         return f"{refname}: the hub cannot read the branch it serves, so only a '*' writer may push"
@@ -500,10 +502,10 @@ def _pushed_markdown_blobs(oldrev: str, newrev: str,
     diff, yet lands on the branch. Read with -z, so a path may hold any
     byte. Raises ScanLimitExceeded past the caps in _count_listed, counted
     into `totals` (the push's running total) when given."""
-    rng = [newrev, "--not", "--all"] if oldrev == ZERO_SHA else [f"{oldrev}..{newrev}"]
+    rng = [newrev, "--not", "--all"] if oldrev in ZERO_IDS else [f"{oldrev}..{newrev}"]
     sources = [[*_SCAN_GIT, "log", "-m", "--root", "--no-renames", "--raw", "-z",
                 "--no-abbrev", "--format=%H", *rng]]
-    if oldrev != ZERO_SHA:
+    if oldrev not in ZERO_IDS:
         sources.append([*_SCAN_GIT, "diff-tree", "-r", "-z", "--no-abbrev", "--no-renames",
                         oldrev, newrev])
     # Paths per blob as a dict (an ordered set): one blob can sit at every
@@ -622,7 +624,7 @@ def find_bad_frontmatter(oldrev: str, newrev: str, changed_files: list[str],
     `changed_files` is kept for callers; the versions come from the commits
     and the net diff. Raises ScanLimitExceeded for a push too large to
     check; `totals` is the push's running total for those caps."""
-    if newrev == ZERO_SHA:
+    if newrev in ZERO_IDS:
         return []
     blobs = _pushed_markdown_blobs(oldrev, newrev, totals)
     if not blobs:
@@ -762,7 +764,7 @@ def find_uncheckoutable(oldrev: str, newrev: str) -> list[str]:
     change others, on a hub that already holds one. Where one object or name
     is at fault in several places, one of them is returned.
     """
-    if newrev == ZERO_SHA:
+    if newrev in ZERO_IDS:
         return []
     bad: dict[bytes, None] = {}
     # One path that uses it, for each file object, link object and name.
@@ -773,7 +775,7 @@ def find_uncheckoutable(oldrev: str, newrev: str) -> list[str]:
     totals = [0, 0]
     with _Objects(60) as objects:
         new_root, old_root = f"{newrev}^{{tree}}", None
-        if oldrev != ZERO_SHA:
+        if oldrev not in ZERO_IDS:
             old_root = f"{oldrev}^{{tree}}"
         id_bytes = len(newrev) // 2
         # Directories to compare, as (new tree, old tree at that path, path).
@@ -1334,9 +1336,10 @@ def main(
         # the no-argument split() and strip() treat as whitespace, and would
         # read `refs/heads/main<U+00A0>x` as the served branch.
         parts = line.rstrip("\n").split(" ", 2)
-        if len(parts) < 3:
-            # Git never writes such a line; refuse rather than let an update
-            # the hook could not read go unchecked.
+        if len(parts) < 3 or {len(parts[0]), len(parts[1])} == {40, 64}:
+            # Git never writes such a line (too few fields, or ids of both
+            # object formats); refuse rather than let an update the hook could
+            # not read go unchecked.
             if line.strip("\n"):
                 ref_reasons.append(f"{line}: not a ref update the hook can read")
             continue
@@ -1367,7 +1370,7 @@ def main(
     for oldrev, newrev, refname in updates:
         reason = ref_rejection(identity, acl, newrev, refname, branch)
         rewrite = False
-        if reason is None and not wildcard and ZERO_SHA not in (oldrev, newrev):
+        if reason is None and not wildcard and ZERO_IDS.isdisjoint((oldrev, newrev)):
             try:
                 reason = history_rejection(identity, oldrev, newrev, refname)
                 rewrite = reason is not None
@@ -1388,7 +1391,7 @@ def main(
             # branch and be refused again for the files (#790).
             # Not for a rewrite: its listing holds what the hub has and the
             # push lacks, and scope advice for those would mislead.
-            if newrev == ZERO_SHA or rewrite:
+            if newrev in ZERO_IDS or rewrite:
                 continue
 
         try:
