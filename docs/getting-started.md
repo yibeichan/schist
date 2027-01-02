@@ -311,14 +311,17 @@ Checklist:
 - `mcp-server/dist/index.js` exists at the path in the config
 - Node.js >=22 is on the PATH that launches the MCP server
 
-### 7. `better-sqlite3 build fails`
+### 7. `better-sqlite3` does not load or build
 
-Since better-sqlite3 v13 this should no longer happen: the npm package ships
-prebuilt binaries for `darwin-arm64`, `darwin-x64`, `linux-arm64`, `linux-x64`,
-`linuxmusl-arm64`, `linuxmusl-x64`, `win32-arm64` and `win32-x64` **inside the
-tarball**, and declares `gypfile: false`, so a normal install copies a binary
-into place and never invokes a compiler. On a supported platform the install
-takes well under a second and leaves no `build/` directory.
+The npm package of better-sqlite3 v13 ships prebuilt binaries for
+`darwin-arm64`, `darwin-x64`, `linux-arm64`, `linux-x64`, `linuxmusl-arm64`,
+`linuxmusl-x64`, `win32-arm64` and `win32-x64` **inside the tarball**, so a
+normal install does not invoke a compiler. A binary can still fail to load on a
+system older than the one it was built for. The `linux-x64` one needs glibc 2.34
+and `GLIBCXX_3.4.29`; RHEL 8 and its rebuilds have glibc 2.28.
+
+The MCP server still starts, and each call that reads the database fails.
+`schist doctor` reports this as "MCP native module" and names the fix.
 
 Two things that look like this failure but are not:
 
@@ -328,18 +331,36 @@ Two things that look like this failure but are not:
 - `EBADENGINE` naming `node: >=22` is a Node version problem, not a build
   problem — see the requirements table at the top of this page.
 
-If you are on a platform with no bundled prebuild, a source build needs a C++
-toolchain:
+To build from source, on such a system or one with no bundled binary, you need
+a C++20 compiler and Python 3.8 or newer. On Debian or macOS:
 
 ```bash
 sudo apt install -y build-essential python3     # Debian
 xcode-select --install                           # macOS
-npm rebuild better-sqlite3 --build-from-source
+cd /path/to/mcp-server/node_modules/better-sqlite3
+npm run build-release
 ```
 
-(`--build-from-source=false` was the v12-era escape hatch, when the binary was
-downloaded from GitHub releases at install time. v13 publishes no release
-assets, so that flag no longer does anything.)
+On RHEL 8 and its rebuilds, with `gcc-toolset-13` and
+[uv](https://docs.astral.sh/uv/) installed (`uv` supplies a Python that is new
+enough; the system `python3` is not):
+
+```bash
+cd /path/to/mcp-server/node_modules/better-sqlite3
+uv python install 3.12
+scl enable gcc-toolset-13 'env -u CC -u CXX npm_config_python="$(uv python find 3.12)" npm run build-release'
+```
+
+`npm rebuild better-sqlite3` does not compile anything, because the package
+declares `gypfile: false`. A compiled binary in `build/Release/` is loaded in
+place of the bundled one.
+
+The binary must load with the libraries the MCP client's environment provides.
+A compiler installed elsewhere (an environment module, Spack, or conda) links
+against its own newer `libstdc++`, so keep `CC` and `CXX` from pointing at it,
+or set `LD_LIBRARY_PATH` to that library's directory in the environment
+variables of the MCP entry. `g++ -print-file-name=libstdc++.so.6` names the
+file.
 
 If building from source is not an option, use the Singularity fallback:
 

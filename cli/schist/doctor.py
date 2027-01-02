@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import itertools
 import json
 import os
 import pwd
@@ -4284,6 +4285,139 @@ def check_mcp_cli_spawn(vault_path: Optional[str]) -> CheckResult:
     )
 
 
+# Loads better-sqlite3 as the server's files resolve it. The .node file is read
+# at the first Database, not at import.
+_NATIVE_PROBE = (
+    "new (require('module').createRequire(process.argv[1])"
+    "('better-sqlite3'))(':memory:').close()"
+)
+_NATIVE_PROBE_TIMEOUT = 30
+
+
+def _probe_native_module(node: str, dist: Path,
+                         env: dict[str, str]) -> subprocess.CompletedProcess:
+    # From the root directory, so that a relative PATH or library path in the
+    # entry cannot pick up a file from the directory doctor was started in.
+    return subprocess.run(
+        [node, "-e", _NATIVE_PROBE, str(dist / "markdown-parser.js")],
+        env=env, cwd=os.sep, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+        encoding="utf-8", errors="replace", timeout=_NATIVE_PROBE_TIMEOUT,
+    )
+
+
+def _compiler_library_dir() -> Optional[str]:
+    """The directory of the libstdc++ that this shell's C++ compiler uses."""
+    compiler = shutil.which(os.environ.get("CXX") or "g++")
+    if not compiler:
+        return None
+    try:
+        out = subprocess.run(
+            [compiler, "-print-file-name=libstdc++.so.6"], capture_output=True,
+            encoding="utf-8", errors="replace", timeout=10).stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        return None
+    # A compiler that has none prints the bare name back.
+    return os.path.dirname(os.path.normpath(out)) if os.path.isabs(out) else None
+
+
+def _native_module_problem(entry: dict) -> Optional[tuple[str, str]]:
+    """What stops `entry`'s node from loading its server's better-sqlite3, and
+    the fix: ("", "") when it loads, None when there is nothing to run."""
+    command = str(entry.get("command") or "")
+    dist = _mcp_server_dist_dir(entry)
+    if (dist is None or _runner_name(command) not in ("node", "nodejs")
+            or (os.sep in command and not os.path.isabs(command))):
+        return None
+    # A relative script is read from the client's directory. Without an absolute
+    # path to it, doctor would load modules from the directory it was started
+    # in, which someone else may have written.
+    args = entry.get("args") if isinstance(entry.get("args"), list) else []
+    if not any(isinstance(p, str) and os.path.isabs(os.path.expanduser(p))
+               for p in (_node_script(args), entry.get("cwd"))):
+        return None
+    block = entry.get("env") if isinstance(entry.get("env"), dict) else {}
+    block = {k: _expand_mcp_vars(v, None)[0]
+             for k, v in block.items() if isinstance(v, str)}
+    env = {"HOME": str(Path.home()), "PATH": _gui_launch_path(), **block}
+    # A version manager's node is on the shell's PATH only.
+    node = shutil.which(command, path=env["PATH"]) or shutil.which(command)
+    if node is None:
+        return None
+    result = _probe_native_module(node, dist, env)
+    if result.returncode == 0:
+        return "", ""
+
+    lines = [line.strip() for line in result.stderr.splitlines()]
+    start = next((i for i, line in enumerate(lines) if "Error" in line), 0)
+    error = " ".join(itertools.takewhile(
+        lambda line: line and not line.startswith("at "), lines[start:start + 4]))
+    for value in block.values():
+        if len(value) > 3:
+            error = error.replace(value, "***")
+    error = _printable(error[:300]) or f"node exited with status {result.returncode}"
+    server = _printable(str(dist.parent))
+
+    if "Cannot find module 'better-sqlite3'" in result.stderr:
+        return ("better-sqlite3 is not installed",
+                f"Run `npm install` for the server in {server}.")
+    if not re.search(r"better_sqlite3\.node|better-sqlite3[/\\]lib", result.stderr):
+        return (f"node failed before loading better-sqlite3: {error}",
+                "Check the entry's command and environment.")
+    fix = (f"Rebuild better-sqlite3 for the server in {server} "
+           "(docs/getting-started.md, section 7).")
+    directory = _compiler_library_dir()
+    # Offered only after a load with it succeeded.
+    if directory and _probe_native_module(
+            node, dist, {**env, "LD_LIBRARY_PATH": directory}).returncode == 0:
+        fix = (f'Set "LD_LIBRARY_PATH": "{_printable(directory)}" in the '
+               f"entry's environment variables (it loads with that), or "
+               f"{fix[0].lower()}{fix[1:]}")
+    return error, fix
+
+
+def check_mcp_native_module(vault_path: Optional[str]) -> CheckResult:
+    """Can each configured server's node load that server's better-sqlite3?
+
+    The server imports it lazily, so one that cannot be loaded still starts and
+    then fails every call that reads the database. Only the user's own client
+    configs are read: this runs the configured command, and a config inside the
+    vault may have been written by someone else."""
+    label = "MCP native module"
+    loaded: list[str] = []
+    problems: list[str] = []
+    fixes: list[str] = []
+    for path, name, entry in _discover_mcp_schist_entries(None):
+        try:
+            found = _native_module_problem(entry)
+        except subprocess.TimeoutExpired:
+            found = (f"loading better-sqlite3 did not finish in {_NATIVE_PROBE_TIMEOUT}s",
+                     "Re-run doctor; a slow network file system can cause this.")
+        except Exception as e:  # noqa: BLE001 — one bad entry must not stop doctor
+            # The message can quote the entry's env, so only the type is shown.
+            found = (f"could not be checked ({type(e).__name__})",
+                     "Check the entry's command and environment.")
+        if found is None:
+            continue
+        what, fix = found
+        if not what:
+            loaded.append(_printable(name))
+        else:
+            problems.append(f"{_printable(name)} ({path}): {what}")
+            fixes.append(fix)
+    if problems:
+        return CheckResult(
+            "WARN", label,
+            "better-sqlite3 does not load for a client started outside a shell: "
+            + " | ".join(problems), " ".join(dict.fromkeys(fixes)))
+    if loaded:
+        return CheckResult(
+            "PASS", label,
+            f"better-sqlite3 loads ({', '.join(loaded)})")
+    return CheckResult(
+        "SKIP", label,
+        "skipped (no user-level MCP entry runs a local server with a node found here)")
+
+
 _MCP_RULE_VERSION_RE = re.compile(r"CONNECTIONS_RULE_VERSION\s*=\s*(\d+)")
 
 
@@ -4949,6 +5083,7 @@ def run_doctor(vault_path: Optional[str], db_path: Optional[str],
         check_spoke_sparse_axes(vault_path),
         check_mcp_config(vault_path),
         check_mcp_cli_spawn(vault_path),
+        check_mcp_native_module(vault_path),
         check_mcp_schema_alignment(vault_path),
         check_mcp_connections_rule(vault_path),
         check_mcp_vocab_alignment(vault_path),
