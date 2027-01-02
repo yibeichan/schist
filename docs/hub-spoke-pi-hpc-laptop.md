@@ -608,11 +608,12 @@ trap 'exit 129' HUP   # ssh sends SIGHUP to the ProxyCommand on exit
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-# Up to 30 s for a daemon on another node to stop (its last connection
-# closing). Wait outside the launch lock, which that node needs to stop its
-# daemon, and wait again if another start took the state while this one
-# queued for the launch lock.
-DEADLINE=$((SECONDS + 30))
+# Up to 15 s for a daemon on another node to stop (its last connection
+# closing). Keep this well under 30 s, where the schist MCP server stops a
+# sync and the message below would be lost. Wait outside the launch lock,
+# which that node needs to stop its daemon, and wait again if another start
+# took the state while this one queued for the launch lock.
+DEADLINE=$((SECONDS + 15))
 while :; do
     while daemon_elsewhere && [ "$SECONDS" -lt "$DEADLINE" ]; do
         sleep 0.25
@@ -691,7 +692,9 @@ pkill -KILL -u "$(id -u)" -f "^$TAILSCALED "
 
 `chmod 755` both. `schist-tailscale-down` is for stopping a daemon you started by hand (below) or one left behind by a killed connection. The `--tun=userspace-networking` flag skips the kernel TUN device (no root) and `tailscale nc` pipes the SSH connection through the userspace stack — no listening SOCKS port that other users on a shared host could hijack. The wrapper needs `flock` and `pgrep`, which every Linux distribution ships.
 
-**Shared home directories.** On a cluster, `~/.tailscale-state` is usually on a network filesystem that every node sees, but `pgrep` and the daemon's socket only see the node they run on. The daemon therefore runs under `flock` on `daemon.lock` and holds it for as long as it runs, so only one node at a time can run a daemon on the state; two would share one node key. A connection from another node waits up to 30 s for that daemon's last connection to close, then fails with `tailscaled on <node> is using ...`. The lock needs no cleanup: it is released when the daemon exits or is killed, and, on NFSv4, when its node is lost, once the server expires that node's lease.
+**Shared home directories.** On a cluster, `~/.tailscale-state` is usually on a network filesystem that every node sees, but `pgrep` and the daemon's socket only see the node they run on. The daemon therefore runs under `flock` on `daemon.lock` and holds it for as long as it runs, so only one node at a time can run a daemon on the state; two would share one node key. A connection from another node waits up to 15 s for that daemon's last connection to close, then fails with `tailscaled on <node> is using ...`. The wait is short so that this message reaches you: the MCP server stops a sync after 30 s, and that time also covers starting `schist`, git, and SSH. The lock needs no cleanup: it is released when the daemon exits or is killed, and, on NFSv4, when its node is lost, once the server expires that node's lease.
+
+Any connection through the wrapper holds the lock, not only a sync. A test `ssh`, or an `ssh -N` tunnel that never exits, keeps every other node from the hub until it closes, so give tests and tunnels a time limit (`timeout 60 ssh schist-hub echo ok`). SSH keepalive options do not end such a connection, because it is healthy. `schist doctor` and the MCP `sync_status` tool give up on the hub after 10 s, before the wrapper does, and so do not name the node; `git ls-remote origin` in the vault does.
 
 This relies on file locks that every node sees. Linux NFSv4 clients provide them by default; check with `findmnt -no FSTYPE,OPTIONS -T ~`. Use the wrapper on one node only if the home is not NFS, if the options include `local_lock=flock`, `local_lock=all` or `nolock` (locks stay on one node), or if it is NFSv3, where a crashed node's lock is held until that node reboots. Anything `tailscaled` starts inherits the lock, so a helper process that outlives it keeps the state locked.
 
@@ -752,7 +755,7 @@ schist sync push              # should land a commit on the Pi
 - `tailscale ping <pi-name>` shows whether traffic is routed direct (UDP punch-through) or via DERP (Tailscale's relay). HPC clusters often block outbound UDP, so DERP is normal — adds ~30-100ms but otherwise transparent.
 - If `ssh schist-hub` hangs: `~/.local/bin/schist-tailscale-down`, then re-run. The wrapper restarts the daemon on next use.
 - The daemon normally runs only while a connection is open. A connection killed with SIGKILL can leave it running; `schist-tailscale-down` on that node stops it.
-- If connections fail after about 30 s with `tailscaled on <node> is using ...`, a daemon on that node holds the state directory with no connection closing. Run `~/.local/bin/schist-tailscale-down` on that node; if you have no session or job there any more, the lock is released when the daemon or the node goes.
+- If connections fail after about 17 s with `tailscaled on <node> is using ...`, a daemon on that node holds the state directory. Close any connection open through the wrapper there. If none is open, run `~/.local/bin/schist-tailscale-down` on that node; if you have no session or job there any more, the lock is released when the daemon or the node goes.
 - If every connection fails after about 15 s with `not Running or ... is not a known peer`, the wrapper never saw the hub as a peer. Check that `HostName` matches the hub's tailnet IP or name in `tailscale status`, and that the node's key has not expired (`tailscale status` then says logged out).
 - `~/.tailscale-state/tailscaled.log` has the daemon's output if anything fails to start.
 
