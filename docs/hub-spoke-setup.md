@@ -63,23 +63,42 @@ schist init --hub \
 ```
 
 This creates `/srv/git/vault.git` as a bare repo, installs `hooks/pre-receive`,
-and seeds an initial commit containing `vault.yaml`. Each participant gets a
-default scope of `research/<name>` and a write grant for that scope; all
-participants get `read: ["*"]`.
+and seeds an initial commit containing `vault.yaml`. Each participant gets
+`default_scope: global`, write grants for `research`, `concepts`, `decisions`,
+`notes`, `ops`, and `papers`, and `read: ["*"]`. Every participant can therefore
+write to all six directories, and the `source_agent` frontmatter field records
+which one wrote a note.
 
-The seed uses `research/<participant>` as each participant's default scope —
-that's a convention, not a hard requirement. If your vault is about anything
-else (legal docs, ops runbooks, a cookbook), clone the hub after init, edit
-`vault.yaml` to rename the scopes (e.g. `legal/alice`, `ops/hpc`), and push
-the change — just keep in mind that root-level edits need `write: ["*"]`, so
-make sure at least one participant has the wildcard before you move the
-other spokes to their new scopes.
+To change where a participant may write, run `schist hub grant` and
+`schist hub revoke` on the hub host (see [Administering ACLs](#administering-acls)).
+For example, to stop `pi` from writing `papers`:
 
-Edit `vault.yaml` afterward to customise participants, scopes, or rate limits.
-Clone the hub, edit, commit, push — **but note** that root-level files like
-`vault.yaml` require `write: ["*"]`, which no default participant has. Give
-one participant (e.g. `laptop`) the wildcard if you want to manage the vault
-from a spoke, or edit on the hub host directly.
+```bash
+schist hub revoke pi --write papers --hub-path /srv/git/vault.git
+```
+
+A new directory also needs the other changes listed under "Adding a content
+axis" in that section.
+
+`vault.yaml` also holds rate limits and other settings that these commands do
+not change. A push that changes it needs `write: ["*"]`, which no participant
+has on a new hub, so such a push is refused, on the hub host too. To edit the
+file, clone the hub on the hub host, commit, and fetch the commit into the bare
+repo, as the user that owns it:
+
+```bash
+git clone /srv/git/vault.git ~/vault-admin
+"${EDITOR:-vi}" ~/vault-admin/vault.yaml
+git -C ~/vault-admin commit -am "Update vault.yaml"
+git -C /srv/git/vault.git fetch ~/vault-admin main:main
+schist doctor --hub-path /srv/git/vault.git
+```
+
+The fetch runs no hooks, so nothing checks the commit before it takes effect:
+run `schist doctor` afterward and fix what it reports. If you want to manage
+`vault.yaml` from a spoke, add `"*"` to one participant's write list this way.
+That participant can then rewrite the ACL, so
+[pin identities to SSH keys](#pinning-identities-to-ssh-keys).
 
 Make the hub reachable by SSH. Pseudo-example:
 

@@ -41,7 +41,7 @@ schist doctor --vault /tmp/test-vault
 - Node.js ≥ 22
 - npm ≥ 11.11 for work in `mcp-server/` (Node 22 bundles npm 10; run `npm install -g npm@latest`). `mcp-server/package.json` enforces this through `devEngines`, because npm before 11.11 rewrites `package-lock.json` without the `libc` fields that select glibc or musl builds of native dev dependencies. Put an npm that meets that floor first on `PATH` (installed globally, or with `npm install --prefix <dir> npm@latest` and `<dir>/node_modules/.bin` first on `PATH`). Running the newer npm through `npx` instead fails with `EBADDEVENGINES`.
 - Git ≥ 2.30
-- SQLite ≥ 3.39 (with FTS5 support)
+- SQLite ≥ 3.24 with FTS5, in the library Python's `sqlite3` module loads (the MCP server brings its own); `schist serve` also needs the JSON functions
 
 ### Recommended
 
