@@ -1838,6 +1838,34 @@ def check_hub_wildcard_writers(hub_path: Optional[str]) -> CheckResult:
         f"(can write every directory and edit vault.yaml): {', '.join(holders)}")
 
 
+def check_hub_name_collisions(hub_path: Optional[str]) -> CheckResult:
+    """WARN on names at the hub's HEAD that a default macOS disk cannot hold
+    side by side (#1028). The pre-receive hook refuses a push that adds one
+    but lets the pairs already there stay, so nothing else reports them."""
+    label = "Hub name collisions"
+    if not hub_path:
+        return CheckResult("SKIP", label, "no --hub-path supplied")
+    hub = Path(hub_path)
+    if not (hub / "objects").is_dir():
+        return CheckResult("SKIP", label, f"not a git repository: {hub_path}")
+    from schist.pre_receive import ScanLimitExceeded, existing_collisions
+    try:
+        pairs = existing_collisions(str(hub))
+    except (ScanLimitExceeded, subprocess.SubprocessError, OSError) as e:
+        return CheckResult("SKIP", label, f"could not list the hub's HEAD ({type(e).__name__})")
+    if not pairs:
+        return CheckResult("PASS", label, "no names differ only in letter case or Unicode form")
+    shown = "; ".join(f"{_printable(a)} and {_printable(b)}" for a, b in pairs[:10])
+    more = f"; and {len(pairs) - 10} more" if len(pairs) > 10 else ""
+    return CheckResult(
+        "WARN", label,
+        f"{len(pairs)} pair(s) differ only in letter case or Unicode form, so a macOS "
+        f"spoke cannot check both out: {shown}{more}",
+        "From a clone on a case-sensitive disk, rename or remove one of each pair "
+        "(`git mv`), then commit and push. Where a directory to be renamed holds a "
+        "pair itself, rename one of that inner pair first.")
+
+
 def _hub_file_text(hub: Path, rel: str, *, required: bool = True) -> Optional[str]:
     """`HEAD:<rel>` from a bare hub as text.
 
@@ -4962,6 +4990,7 @@ def run_doctor(vault_path: Optional[str], db_path: Optional[str],
         checks.append(check_hub_acl_drift(hub_path))
         checks.append(check_hub_axis_grants(hub_path))
         checks.append(check_hub_wildcard_writers(hub_path))
+        checks.append(check_hub_name_collisions(hub_path))
         checks.append(check_hub_pre_receive_hook(hub_path))
         checks.append(check_hub_key_pinning(hub_path, authorized_keys))
         checks.append(check_hub_sshd_acceptenv(hub_path))
