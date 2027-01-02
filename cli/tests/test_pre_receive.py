@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import datetime
+import itertools
 import json
 import os
 import subprocess
@@ -2364,6 +2365,26 @@ class TestRejectionMessages:
         ])
         assert mixed.splitlines()[0] == "REJECTED: push contains out-of-scope writes"
 
+    @pytest.mark.parametrize("kinds", ["".join(c) for n in range(1, 6)
+                                       for c in itertools.combinations("UFCAO", n)])
+    def test_header_for_every_combination_of_reasons(self, kinds):
+        """U non-UTF-8, F frontmatter, C checkout, A agent file, O out of
+        scope. The agent-file header suggests a '*' writer, so it is not used
+        when a file is refused for every identity."""
+        from schist.pre_receive import AGENT_FILE_SCOPE, CHECKOUT_SCOPE, NON_UTF8_SCOPE
+
+        scopes = {"U": NON_UTF8_SCOPE, "F": FRONTMATTER_SCOPE, "C": CHECKOUT_SCOPE,
+                  "A": AGENT_FILE_SCOPE, "O": "security"}
+        msg = format_rejection([Violation("x", f"research/{k}.md", scopes[k], "refs/heads/main")
+                                for k in kinds])
+        if "O" in kinds:
+            expected = "out-of-scope writes"
+        elif kinds == "A":
+            expected = "agent-instruction files this identity may not change"
+        else:
+            expected = "files the hub refuses for every identity"
+        assert msg.splitlines()[0] == f"REJECTED: push contains {expected}"
+
 
 WILDCARD_ONLY = {
     "name": "v", "vault_version": 1, "scope_convention": "subdirectory",
@@ -3404,7 +3425,8 @@ class TestAgentFiles:
         _hub, _work, _git, _tip, put = agent_hub
         put("research/CLAUDE.md", push=False)
         r = put("research/js.md", text="---js\n{}\n---\n")
-        assert "REJECTED: push contains agent-instruction files" in r.stderr
+        assert "REJECTED: push contains files the hub refuses for every identity" in r.stderr
+        assert "only a '*' writer may add" in r.stderr
         assert "plain `---` line" in r.stderr and "Check vault.yaml" not in r.stderr
 
     def test_a_mixed_push_reports_both_reasons(self, agent_hub):
@@ -3778,10 +3800,27 @@ class TestUncheckoutable:
         assert "Other paths may have the same fault" in r.stderr
         assert "A '*' writer can push it" not in r.stderr
 
+    @pytest.mark.parametrize("kind", ["tree", "tag"])
+    def test_a_wrong_object_used_as_file_and_symlink_names_both_paths(self, raw_hub, kind):
+        _hub, git_in, push, tip = raw_hub
+        before = tip()
+        git_in("tag", "-a", "-m", "t", "v1", "main")
+
+        def both(tree, blob):
+            other = (tree([("100644", b"q", blob(b"q"))]) if kind == "tree"
+                     else git_in("rev-parse", "v1"))
+            return [("100644", b"f", other), ("120000", b"l", other)], True
+
+        r = push(_tree_with(git_in, both))
+        assert r.returncode != 0 and tip() == before
+        assert "- research/f (scope:" in r.stderr
+        assert "- research/l (scope:" in r.stderr
+
     def test_a_star_writer_is_not_offered_for_a_file_nobody_may_push(self, raw_hub):
         _hub, git_in, push, _tip = raw_hub
         r = push(_tree_with(git_in, _link(b"", b"CLAUDE.md")))
         assert r.returncode != 0
+        assert "REJECTED: push contains files the hub refuses for every identity" in r.stderr
         assert "git could not check this path out" in r.stderr
         assert "Only a '*' writer" in r.stderr or "only a '*' writer" in r.stderr
         assert "A '*' writer can push it" not in r.stderr

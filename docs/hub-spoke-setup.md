@@ -293,7 +293,8 @@ schist there; upgrading spokes does not change what the hub enforces.
 ### "REJECTED: push contains files the hub refuses for every identity"
 
 No vault.yaml change helps here: the hub refuses these files whoever pushes
-them. Each violation says why:
+them. Each violation says why. The list can also hold agent-instruction files
+(see above), which need a `*` writer or must be left out of the push.
 
 - `(note must open with a plain --- line)`: the note's first line names a
   frontmatter language (`---js`, `---yaml`). Make it a bare `---`, then

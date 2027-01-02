@@ -760,7 +760,9 @@ def find_uncheckoutable(oldrev: str, newrev: str) -> list[str]:
     Only the tip is checked, since that is what a spoke checks out, and only
     what differs from `oldrev`, so a push can still remove such a path, or
     change others, on a hub that already holds one. Where one object or name
-    is at fault in several places, one of them is returned.
+    is at fault in several places, one of them is returned, except that an
+    object of the wrong type used both as a file and as a symlink has one
+    path of each returned.
     """
     if newrev == ZERO_SHA:
         return []
@@ -829,7 +831,9 @@ def find_uncheckoutable(oldrev: str, newrev: str) -> list[str]:
             targets = []
             for object_id, kind, size in _kinds([*files, *links]):
                 if kind != "blob":
-                    bad[files.get(object_id) or links[object_id]] = None
+                    # Both, where a file and a symlink use the one object.
+                    bad.update((used[object_id], None) for used in (files, links)
+                               if object_id in used)
                 elif object_id in links:
                     if 0 < size <= MAX_LINK_BYTES:
                         targets.append(object_id)
@@ -946,9 +950,12 @@ def format_rejection(violations: list[Violation], branch: str = "refs/heads/main
     content_only = (NON_UTF8_SCOPE, FRONTMATTER_SCOPE, CHECKOUT_SCOPE)
     # Both spoke-side classifiers key on the `REJECTED:` prefix, not on the
     # words after it, so the header may say what was refused (#795).
-    if all(v.scope in content_only for v in violations):
+    # The agent-file header is only for pushes a '*' writer could make: beside
+    # agent files, one file refused for every identity takes the first header.
+    if (any(v.scope in content_only for v in violations)
+            and all(v.scope in (*content_only, AGENT_FILE_SCOPE) for v in violations)):
         header = "REJECTED: push contains files the hub refuses for every identity"
-    elif all(v.scope in (*content_only, AGENT_FILE_SCOPE) for v in violations):
+    elif all(v.scope == AGENT_FILE_SCOPE for v in violations):
         header = "REJECTED: push contains agent-instruction files this identity may not change"
     else:
         header = "REJECTED: push contains out-of-scope writes"
