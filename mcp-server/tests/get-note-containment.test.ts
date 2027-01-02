@@ -172,6 +172,29 @@ describe("get_note id-shape guard: parity with the write tools (#488)", () => {
   });
 });
 
+describe("get_note outside the configured directories (#562)", () => {
+  const ID = "shared/skills/handoff/SKILL.md";
+
+  it("names the allowed directories, whether or not the file exists", async () => {
+    const read = () => get_note(vault, { id: ID }, config);
+    const missing = await read();
+    expect(missing).toEqual({
+      error: "VALIDATION_ERROR",
+      message: `Note id must be under a configured directory. Allowed top-level: ${config.directories.join(", ")}`,
+    });
+
+    await fs.mkdir(path.join(vault, path.dirname(ID)), { recursive: true });
+    await fs.writeFile(path.join(vault, ID), "SKILL BODY\n", "utf-8");
+    expect(await read()).toEqual(missing);
+
+    // A link to itself fails any open or stat that follows it, so an
+    // unchanged answer shows the path is refused before it is looked at.
+    await fs.rm(path.join(vault, ID));
+    await fs.symlink(path.join(vault, ID), path.join(vault, ID));
+    expect(await read()).toEqual(missing);
+  });
+});
+
 describe("get_note error fidelity: non-ENOENT is not NOT_FOUND (#455)", () => {
   // A bare `catch { NOT_FOUND }` masked every read failure as a missing note.
   // Only ENOENT is "missing"; a symlink cycle (ELOOP) is a real fault and must
