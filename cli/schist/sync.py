@@ -1455,10 +1455,10 @@ def sync_push(args, vault_path: str, db_path: str) -> None:
                 print(
                     f"Error: the hub accepts agent-instruction files outside shared/skills/ only "
                     f"from a '*' writer: {shown}. Nothing was committed, and the files stay "
-                    f"staged. Rename a new file or move it out of the synced directories; undo a "
-                    f"change to an existing one with `git restore --staged --worktree -- <path>`. "
+                    f"staged. Rename a new file or move it out of the synced directories. To discard a "
+                    f"change to an existing one (copy it first), run `git restore --staged --worktree -- <path>`. "
                     f"If an unpushed commit already holds it, also run `git reset --soft "
-                    f"origin/<branch>`. Then rerun sync.",
+                    f"\"$(git merge-base HEAD origin/<branch>)\"`. Then rerun sync.",
                     file=sys.stderr,
                 )
                 sys.exit(1)
