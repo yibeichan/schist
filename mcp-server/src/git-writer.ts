@@ -479,9 +479,11 @@ function assertPathSafe(vaultRoot: string, relPath: string): void {
  */
 export function inReservedDir(realRoot: string, realTarget: string): boolean {
   return path.relative(realRoot, realTarget).split(path.sep)
-    // U+017F (long s) is the one non-ASCII letter Python's casefold maps into
-    // these names; toLowerCase leaves it.
-    .some((segment) => [".git", ".schist"].includes(segment.toLowerCase().replaceAll("\u017f", "s")));
+    // Python's casefold maps three non-ASCII letters into these names that
+    // toLowerCase leaves: U+017F (long s) to "s", and the ligatures U+FB05 and
+    // U+FB06 to "st".
+    .some((segment) => [".git", ".schist"].includes(
+      segment.toLowerCase().replaceAll("\u017f", "s").replace(/[\ufb05\ufb06]/g, "st")));
 }
 
 function refuseReservedDir(realRoot: string, realTarget: string): void {

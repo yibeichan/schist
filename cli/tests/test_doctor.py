@@ -6900,6 +6900,21 @@ class TestNoteReadabilityBranches:
         assert r.status == "WARN" and "notes/alias.md" in r.message
 
 
+@pytest.mark.parametrize("reserved", [".GIT", ".Schist"])
+def test_note_readability_does_not_walk_reserved_dirs_in_any_case(tmp_path, reserved):
+    from schist.doctor import check_note_readability
+
+    hidden = tmp_path / "research" / reserved
+    hidden.mkdir(parents=True)
+    (hidden / "bad.md").write_bytes(b"\xff")
+    hidden.chmod(0)
+    try:
+        result = check_note_readability(str(tmp_path))
+    finally:
+        hidden.chmod(0o755)
+    assert result.status == "PASS", result.message
+
+
 def test_note_readability_finds_non_indexed_invalid_utf8_on_disk(tmp_path):
     from schist.doctor import check_note_readability
 

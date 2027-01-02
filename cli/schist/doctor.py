@@ -439,7 +439,7 @@ def check_schist_yaml(vault_path: Optional[str]) -> CheckResult:
 def check_note_readability(vault_path: Optional[str]) -> CheckResult:
     """Read the indexed content on disk, including files ingest already skipped."""
     from .ingest import (
-        SKIP_DIRS, _configured_content_roots, is_indexed_path, link_reaches_skipped_dir,
+        _configured_content_roots, in_skipped_dir, is_indexed_path, link_reaches_skipped_dir,
     )
 
     label = "Note readability"
@@ -454,7 +454,7 @@ def check_note_readability(vault_path: Optional[str]) -> CheckResult:
 
         for directory, dirs, names in os.walk(vault, onerror=record_error):
             base = Path(directory)
-            dirs[:] = [d for d in dirs if d not in SKIP_DIRS and
+            dirs[:] = [d for d in dirs if not in_skipped_dir(Path(d)) and
                        (base != vault or d.casefold() in roots)]
             for name in sorted(names):
                 file = base / name

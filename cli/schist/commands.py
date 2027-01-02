@@ -334,7 +334,8 @@ def _unknown_concept_slugs(vault_path: str, db_path: str, slugs: list) -> list:
             if entry.name.casefold() != 'concepts' or not entry.is_dir():
                 continue
             for f in Path(entry.path).rglob('*.md'):
-                if f.name.casefold() != 'readme.md':
+                if (f.name.casefold() != 'readme.md'
+                        and not in_skipped_dir(f.relative_to(vault_path))):
                     stems.add(_normalize_concept_slug(f.stem))
         unknown = [slug for slug in unknown if slug not in stems]
     except OSError:

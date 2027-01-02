@@ -1087,7 +1087,7 @@ def is_indexed_path(rel: Path, content_roots: set[str]) -> bool:
             return False
     elif rel.parts[0].casefold() not in content_roots:
         return False
-    return not any(part in SKIP_DIRS for part in rel.parts)
+    return not in_skipped_dir(rel)
 
 
 def ingested_head_path(db_path: str) -> Path:
