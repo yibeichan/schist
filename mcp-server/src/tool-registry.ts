@@ -179,7 +179,7 @@ export function makeWriteTools(config: VaultConfig) {
     },
     {
       name: "create_note",
-      description: "Create a new note in the knowledge graph. Auto-commits to git.",
+      description: "Create a new note in the knowledge graph. Auto-commits to git. warnings lists links that will not connect the note, such as a target that matches no note or concept; the note is written either way.",
       inputSchema: {
         type: "object" as const,
         properties: {
@@ -246,7 +246,7 @@ export function makeWriteTools(config: VaultConfig) {
     },
     {
       name: "update_note",
-      description: "Update an existing note: replace its body and/or patch frontmatter fields. Concept nodes only allow title/tags changes, body prose without outgoing Connections, or deletion of legacy document-only fields. Auto-commits to git. At least one of body/frontmatter_patch is required; a no-op update is deduplicated. Does not rename the file when the title changes.",
+      description: "Update an existing note: replace its body and/or patch frontmatter fields. Concept nodes only allow title/tags changes, body prose without outgoing Connections, or deletion of legacy document-only fields. Auto-commits to git. warnings lists links that will not connect the note, as in create_note. At least one of body/frontmatter_patch is required; a no-op update is deduplicated. Does not rename the file when the title changes.",
       inputSchema: {
         type: "object" as const,
         properties: {
@@ -263,13 +263,13 @@ export function makeWriteTools(config: VaultConfig) {
     },
     {
       name: "delete_note",
-      description: "Delete a note via git rm. Auto-commits. Refuses with INBOUND_EDGES if other notes link to it (best-effort: inbound detection reads the graph index, which may lag connections added in the last moment before ingest finishes); pass cascade=true to delete anyway and strip the now-dangling connection lines from those notes in the same commit. Recoverable from git history.",
+      description: "Delete a note via git rm. Auto-commits. Refuses with INBOUND_EDGES if other notes link to it (best-effort: inbound detection reads the graph index, which may lag connections added in the last moment before ingest finishes); pass cascade=true to delete anyway and remove the '## Connections' lines and concepts: entries that point to it in the same commit. A body [[wikilink]] also counts as a link, but cascade leaves its text in the other note. Recoverable from git history.",
       inputSchema: {
         type: "object" as const,
         properties: {
           owner: { type: "string", description: "Agent identity. Required; validated against SCHIST_ALLOWED_AGENTS or SCHIST_AGENT_ID. Stamped on the git commit message." },
           id: { type: "string", description: "Vault-relative note path, e.g. 'notes/2026-06-18-foo.md'." },
-          cascade: { type: "boolean", description: "When true, delete even if inbound edges exist and auto-strip the dangling '## Connections' lines from the linking notes. Default false (refuse)." },
+          cascade: { type: "boolean", description: "When true, delete even if inbound edges exist and remove the '## Connections' lines and concepts: entries that point to the note. Body [[wikilink]] text is left as written. Default false (refuse)." },
         },
         required: ["owner", "id"],
       },

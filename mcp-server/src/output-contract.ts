@@ -95,6 +95,7 @@ export const OUTPUT_SCHEMAS: Record<string, OutputSchema> = {
   create_note: object({
     id: string, path: string, commitSha: string,
     commitWarning: string, syncWarning: string, connectionsWarning: string,
+    warnings: strings,
   }, ["id", "path", "commitSha"]),
   create_concept: object({
     id: string, path: string, commitSha: string,
@@ -103,6 +104,7 @@ export const OUTPUT_SCHEMAS: Record<string, OutputSchema> = {
   update_note: object({
     id: string, updated: boolean, commitSha: string,
     commitWarning: string, syncWarning: string, connectionsWarning: string,
+    warnings: strings,
   }, ["id", "updated", "commitSha"]),
   delete_note: object({
     id: string, deleted: boolean, commitSha: string, repaired: strings,

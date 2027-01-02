@@ -364,3 +364,21 @@ describe("compose_brief cluster fixes (#236/#237/#238/#259)", () => {
     expect(ids).not.toContain("research/topic.md");
   });
 });
+
+describe("compose_brief concept neighbors", () => {
+  it.each([
+    ["a slug edge leads to the concept note", "research/topic.md", "concepts/by-slug.md"],
+    ["a concept note is found from its slug edges", "concepts/by-slug.md", "research/topic.md"],
+  ])("%s", async (_name, pinned, neighbor) => {
+    const db = new Database(path.join(vaultRoot, ".schist", "schist.db"));
+    db.prepare("INSERT INTO docs (id, title, body) VALUES (?, ?, ?)")
+      .run("concepts/by-slug.md", "By Slug", "zzz");
+    db.prepare("INSERT INTO edges (source, target, type) VALUES (?, ?, ?)")
+      .run("research/topic.md", "by-slug", "references");
+    db.close();
+
+    const brief = await compose_brief(vaultRoot, { topic: "nomatch", related_notes: [pinned] });
+    if ("error" in brief) throw new Error(brief.message);
+    expect(brief.related_notes.map((note) => note.id)).toContain(neighbor);
+  });
+});

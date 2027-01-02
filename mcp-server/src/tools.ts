@@ -14,6 +14,7 @@ import { writeNote, rewriteNote, updateNote, deleteNote, writeMutex, vaultLockWa
 import { withVaultLock, VaultLockTimeout, VaultLockFailed } from "./vault-lock.js";
 import { PY_WHITESPACE, buildNote, buildConnectionLine, insertConnectionLine, parseNote, parseNoteForRewrite, frontmatterLength, hasNonYamlOpener, SLUG_WS_CHARS, containsLineBoundary, isRoundTrippableTarget, hasConnectionsHeading, trimConnectionWs, splitConnectionLines, normalizeNewlines, scanConnections, scanNoteConnections, connectionsProblemOf, verifyNoteConnections, isBlank, decodeNoteBytes, NoteDecodeError, ConnectionWriteError, FrontmatterSplitError, isIndexableConnectionType } from "./markdown-parser.js";
 import type { Connection } from "./types.js";
+import { writeWarnings } from "./write-warnings.js";
 import { validateOwner, resolveActiveOwner } from "./agent-identity.js";
 import { isConceptDirName, noteIdShapeError } from "./note-id.js";
 import type { VaultConfig, ToolError, SearchMemoryResponse, SearchNotesResponse, QueryGraphResponse, ListConceptsResponse, GetContextResponse, SyncRetryResponse, SyncStatusResponse, PushFailureClass, ComposeBriefResponse, Note, SearchResult } from "./types.js";
@@ -3081,6 +3082,10 @@ export async function create_note(
     // should see, so we don't try to distinguish.
     const syncWarning = await readSyncWarning(vaultRoot);
     const createdWarning = connectionsWarning(connectionsProblemOf(scanNoteConnections(noteContent).scan));
+    const warnings = await writeWarnings({
+      vaultRoot, directories: config.directories, owner, id: relPath, content: noteContent,
+      normalizeSlug: normalizeConceptSlug,
+    });
     return {
       id: relPath,
       path: relPath,
@@ -3088,6 +3093,7 @@ export async function create_note(
       ...(result.commitWarning ? { commitWarning: result.commitWarning } : {}),
       ...(syncWarning !== undefined ? { syncWarning } : {}),
       ...(createdWarning !== undefined ? { connectionsWarning: createdWarning } : {}),
+      ...(warnings.length > 0 ? { warnings } : {}),
     };
   } catch (e: unknown) {
     return normalizeError(e, "GIT_ERROR");
@@ -3812,8 +3818,9 @@ export async function delete_note(
         error: "INBOUND_EDGES",
         message:
           `Cannot delete '${args.id}': ${inbound.length} note(s) link to it. ` +
-          `Remove those connections first, or pass cascade=true to delete and ` +
-          `auto-strip the dangling references.`,
+          `Remove those links first, or pass cascade=true to delete anyway. Cascade removes ` +
+          `the '## Connections' lines and concepts: entries that point to it; [[wikilink]] text ` +
+          `stays in the other notes.`,
         inbound_edges: inbound,
       } satisfies ToolError & { inbound_edges: Array<{ source: string; type: string }> };
     }
@@ -4227,10 +4234,15 @@ export async function update_note(
     const syncWarning = await readSyncWarning(vaultRoot);
     const writtenWarning =
       written === undefined ? undefined : connectionsWarning(connectionsProblemOf(scanNoteConnections(written).scan));
+    const warnings = written === undefined ? [] : await writeWarnings({
+      vaultRoot, directories: config.directories, owner, id: args.id, content: written,
+      normalizeSlug: normalizeConceptSlug,
+    });
     return {
       id: args.id,
       updated: result.committed,
       ...(writtenWarning !== undefined ? { connectionsWarning: writtenWarning } : {}),
+      ...(warnings.length > 0 ? { warnings } : {}),
       commitSha: result.commitSha,
       ...(result.commitWarning ? { commitWarning: result.commitWarning } : {}),
       ...(syncWarning !== undefined ? { syncWarning } : {}),
@@ -4426,18 +4438,28 @@ export async function compose_brief(
     const MAX_GRAPH_SEEDS = 200;
     const seedIds = [...byId.keys()].slice(0, MAX_GRAPH_SEEDS);
     if (seedIds.length > 0) {
-      const placeholders = seedIds.map(() => "?").join(", ");
+      // An edge names a concept by its slug or by its file, concepts/<slug>.md:
+      // seed with both names, and join a slug at the other end to its file.
+      const names = seedIds.flatMap((id) => {
+        const slug = id.match(/^concepts\/(.+)\.md$/)?.[1];
+        return slug === undefined ? [id] : [id, slug];
+      });
+      const values = names.map(() => "(?)").join(", ");
       const graph = await sqliteReader.queryGraph(
         vaultRoot,
         `
-          SELECT e.source, e.target, e.type, d.id, d.title, d.tags, d.body
-          FROM edges e
-          JOIN docs d
-            ON d.id = CASE WHEN e.source IN (${placeholders}) THEN e.target ELSE e.source END
-          WHERE e.source IN (${placeholders}) OR e.target IN (${placeholders})
+          WITH seeds(name) AS (VALUES ${values}),
+          linked AS (
+            SELECT type, CASE WHEN source IN (SELECT name FROM seeds) THEN target ELSE source END AS other
+            FROM edges
+            WHERE source IN (SELECT name FROM seeds) OR target IN (SELECT name FROM seeds)
+          )
+          SELECT linked.type, d.id, d.title, d.tags, d.body
+          FROM linked
+          JOIN docs d ON d.id = linked.other OR d.id = 'concepts/' || linked.other || '.md'
           ORDER BY d.date DESC, d.id ASC
         `,
-        [...seedIds, ...seedIds, ...seedIds],
+        names,
         { limit: 10 },
       );
       const idx = Object.fromEntries(graph.columns.map((col, i) => [col, i]));

@@ -59,9 +59,11 @@ parseable, with the hub pre-receive hook as the authoritative enforcement point
 for git pushes. Reads are unrestricted: `vault.yaml` read grants are not
 enforced by local MCP read tools.
 
-With `cascade: true`, `delete_note` checks the index for inbound links and
-repairs the linking files in the deletion commit. It removes exact-path
-references and preserves bare concept slugs when another file could claim
+With `cascade: true`, `delete_note` checks the index for inbound links and, in
+the deletion commit, removes the `## Connections` lines and frontmatter
+`concepts:` entries that point to the note. A body `[[wikilink]]` counts as an
+inbound link, but its text stays in the other note as written. Cascade removes
+exact-path references and preserves bare concept slugs when another file could claim
 them. If a known linking file cannot be read, the delete reports the path and
 stops. A missing index produces an `indexWarning` and the deletion proceeds
 without repairs. `schist doctor` checks the configured content on disk for
@@ -94,6 +96,35 @@ For a note without a title or date, `get_note` returns an empty string for
 that field. An absent status is returned as `null`. When a note has a
 connection warning, the read result uses `connections_warning`.
 The corresponding field in `create_note` and `update_note` is `connectionsWarning`.
+
+`create_note` and `update_note` also return `warnings`, a list of short
+sentences about links that will not connect the note just written. The note is
+written either way, and the field is absent when there is nothing to report:
+
+- the note has no `concepts`, no `## Connections` entries, and no body
+  wikilink that resolves to another note or concept (concept notes are not
+  asked for any of these);
+- a body wikilink or a `## Connections` target matches no note or concept, or a
+  wikilink could name either of two (a wikilink follows the
+  [wikilink rules](../schema/SCHEMA.md#wikilinks); a connection target must be
+  the exact note id, concept slug, or `concepts/<slug>.md`). For a connection
+  target, the warning also gives the name to write when the target in all
+  lowercase, or the target with `.md` added, exists; an existing name that has
+  capital letters is not suggested;
+- a `concepts` slug has no concept file.
+
+At most 10 are listed, followed by a line saying there are more. The warnings
+describe the whole note as written, including what an update did not change.
+
+Read tools do not enforce `vault.yaml` read grants. These warnings do apply
+them: a note outside your read grants is reported like one that does not exist,
+and with a limited grant a concept counts only when you can read its
+`concepts/<slug>.md` file.
+
+Link checks use the index on disk and are skipped when there is none or it
+cannot be read. A file the index does not hold yet is looked for on disk, up to
+a fixed number of lookups per write, and at most 1000 link targets are checked;
+what is left over is not reported.
 
 ### Consuming a cursor
 

@@ -983,6 +983,147 @@ def parse_connections(body: str) -> list[dict]:
     return [edge for _i, edge in parse_connection_lines(body)]
 
 
+# Body wikilinks (schema/SCHEMA.md, "Wikilinks"; schema/wikilink-parity.json
+# holds the shared cases). Every pattern and loop below is linear in the input.
+_WIKILINK_RE = re.compile(r'\[\[([^\[\]|\n]+)(\|[^\[\]\n]*)?\]\]')
+_LIST_ITEM = r'(?:[-+*]|[0-9]{1,9}[.)])'
+_CODE_FENCE_RE = re.compile(rf'(?:[ \t>]|{_LIST_ITEM}[ \t])*(```+|~~~+)')
+_OWN_BLOCK_RE = re.compile(r'[ \t>]*(?:#{1,6}(?:[ \t]|$)|\|)')
+_LIST_ITEM_RE = re.compile(rf'[ \t>]*{_LIST_ITEM}(?:[ \t]|$)')
+_BACKTICKS_RE = re.compile(r'`+')
+
+
+def _escaped(text: str, i: int) -> bool:
+    """True when an odd number of backslashes precedes text[i]."""
+    j = i
+    while j > 0 and text[j - 1] == '\\':
+        j -= 1
+    return (i - j) % 2 == 1
+
+
+def _blank_code_spans(text: str) -> str:
+    """Replace each inline code span with a NUL. A backtick run closes at the
+    next run of the same length; a run with no partner is literal text."""
+    runs = [m.span() for m in _BACKTICKS_RE.finditer(text)]
+    same_length: dict[int, list[int]] = {}
+    for index, (start, end) in enumerate(runs):
+        same_length.setdefault(end - start, []).append(index)
+    seen = dict.fromkeys(same_length, 0)
+    out = []
+    pos = i = 0
+    while i < len(runs):
+        start, end = runs[i]
+        if _escaped(text, start):
+            start += 1  # a backslash makes the first backtick literal
+        candidates = same_length.get(end - start, [])
+        k = seen.get(end - start, 0)
+        while k < len(candidates) and candidates[k] <= i:
+            k += 1
+        # Kept even without a partner, so no run is passed over twice.
+        seen[end - start] = k
+        if k == len(candidates):
+            i += 1
+        else:
+            i = candidates[k]
+            out.append(text[pos:start] + '\0')
+            pos = runs[i][1]
+            i += 1
+    out.append(text[pos:])
+    return ''.join(out)
+
+
+def _text_blocks(body: str):
+    """The body without fenced code, in the blocks an inline code span cannot
+    cross: paragraphs, list items, headings, and table rows. Where Markdown
+    readers differ on a fence, it counts as one."""
+    block: list[str] = []
+    fence = ''
+    for line in body.split('\n'):
+        if fence:
+            rest = line.lstrip(' \t>').rstrip(' \t')
+            if rest.startswith(fence) and not rest.strip(fence[0]):
+                fence = ''
+            continue
+        opener = _CODE_FENCE_RE.match(line)
+        if opener and not (opener[1][0] == '`' and '`' in line[opener.end():]):
+            fence = opener[1]
+        blank = not line.strip(' \t>')
+        own = _OWN_BLOCK_RE.match(line)
+        if block and (fence or blank or own or _LIST_ITEM_RE.match(line)):
+            yield '\n'.join(block)
+            block = []
+        if fence or blank:
+            continue
+        if own:
+            yield line
+        else:
+            block.append(line)
+    if block:
+        yield '\n'.join(block)
+
+
+def wikilink_targets(body: str) -> list[str]:
+    """The targets of `[[target]]` and `[[target|label]]` outside code, in
+    order, for a body as connection_body returns it."""
+    targets = []
+    for block in _text_blocks(body):
+        text = _blank_code_spans(block)
+        for m in _WIKILINK_RE.finditer(text):
+            if _escaped(text, m.start()):
+                continue
+            target = m[1]
+            if m[2] and target.endswith('\\'):
+                target = target[:-1]  # `[[a\|b]]`, as written in a table cell
+            target = target.strip(_SLUG_WS_CHARS)
+            if target:
+                targets.append(target)
+    return targets
+
+
+def resolve_wikilink(target: str, doc_ids: set[str], concept_slugs: set[str]) -> str | None:
+    """The document id or concept slug `target` names, or None: an exact id or
+    slug, else either the slug in another case or the id written without `.md`
+    (None when both match); then the same without a `#heading`."""
+    candidates = [target]
+    name, _, heading = target.partition('#')
+    if heading:
+        candidates.append(name.strip(_SLUG_WS_CHARS))
+    for candidate in candidates:
+        if candidate in doc_ids or candidate in concept_slugs:
+            return candidate
+        named = [candidate.lower()] if candidate.lower() in concept_slugs else []
+        # `#part` alone points into the note it is in, not at a file '#part.md'.
+        if not candidate.startswith('#') and f'{candidate}.md' in doc_ids:
+            named.append(f'{candidate}.md')
+        if named:
+            return named[0] if len(named) == 1 else None
+    return None
+
+
+def wikilink_edge_targets(
+    source: str, targets: list[str], doc_ids: set[str], concept_slugs: set[str],
+    linked: list[str],
+) -> list[str]:
+    """The targets to add `references` edges to from `source`, given those it
+    already references (`linked`). A concept's slug and concepts/<slug>.md are
+    one node, so neither repeats the other and a note does not link itself."""
+    def node(name: str) -> str:
+        if name.startswith('concepts/') and name.endswith('.md'):
+            slug = name[len('concepts/'):-len('.md')]
+            if slug in concept_slugs:
+                return slug
+        return name
+
+    seen = {node(name) for name in (source, *linked)}
+    out = []
+    for target in targets:
+        resolved = resolve_wikilink(target, doc_ids, concept_slugs)
+        if resolved is not None and node(resolved) not in seen:
+            seen.add(node(resolved))
+            out.append(resolved)
+    return out
+
+
 def title_from_filename(filename: str) -> str:
     """Derive title from filename: 2026-03-26-foo-bar.md -> foo bar."""
     stem = Path(filename).stem
@@ -1326,6 +1467,9 @@ def _ingest_into(conn: sqlite3.Connection, vault: Path, schema_path: Path) -> in
     # path.
     vault_real = vault.resolve()
     content_roots = _configured_content_roots(vault)
+    # (doc id, its concept slug or '', body wikilink targets). Resolved after
+    # the loop, when every document and concept is known.
+    wikilinks: list[tuple[str, str, list[str]]] = []
 
     for md_file in sorted(vault.rglob('*.md')):
         rel = md_file.relative_to(vault)
@@ -1594,7 +1738,11 @@ def _ingest_into(conn: sqlite3.Connection, vault: Path, schema_path: Path) -> in
                 )
                 file_edges += result.rowcount
 
+            targets = wikilink_targets(body)
+
             conn.execute('RELEASE SAVEPOINT file_sp')
+            if targets:
+                wikilinks.append((doc_id, slug, targets))
             doc_count += 1
             edge_count += file_edges
         except Exception as e:
@@ -1640,6 +1788,20 @@ def _ingest_into(conn: sqlite3.Connection, vault: Path, schema_path: Path) -> in
                 print(f'  WARN: skipping {rel} — {type(e).__name__}: {e}', file=sys.stderr)
             skipped_count += 1
             continue
+
+    doc_ids = {row[0] for row in conn.execute('SELECT id FROM docs')}
+    concept_slugs = {row[0] for row in conn.execute('SELECT slug FROM concepts')}
+    for doc_id, slug, targets in wikilinks:
+        linked = [row[0] for row in conn.execute(
+            "SELECT target FROM edges WHERE source = ? AND type = 'references'", (doc_id,)
+        )]
+        if slug:
+            linked.append(slug)
+        for target in wikilink_edge_targets(doc_id, targets, doc_ids, concept_slugs, linked):
+            edge_count += conn.execute(
+                "INSERT INTO edges (source, target, type) VALUES (?, ?, 'references')",
+                (doc_id, target),
+            ).rowcount
 
     conn.execute(
         """

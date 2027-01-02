@@ -880,6 +880,46 @@ export function tryKnownConceptSlugs(vaultRoot: string, slugs: string[]): Set<st
   }
 }
 
+/** Primary-key lookups in the index. */
+export interface IndexLookup {
+  hasDoc(id: string): boolean;
+  /** Null when there is no such concept. `described` is false for a slug that
+   * only a note's `concepts:` named. */
+  concept(slug: string): { described: boolean } | null;
+  /** Run \`read\` in one read transaction, so it locks the database once. */
+  snapshot(read: () => void): void;
+}
+
+/**
+ * Run `use` on the index as it is on disk, or return null without calling it
+ * when there is none. Like tryKnownConceptSlugs this never triggers a rebuild,
+ * and it waits only briefly on a locked database, since a rebuild takes longer
+ * on a larger vault. A failure throws.
+ */
+export async function withIndexLookup<T>(
+  vaultRoot: string,
+  use: (index: IndexLookup) => Promise<T>,
+): Promise<T | null> {
+  const dbPath = path.join(vaultRoot, ".schist", "schist.db");
+  if (!fs.existsSync(dbPath)) return null;
+  const db = new Database(dbPath, { readonly: true, fileMustExist: true });
+  try {
+    db.pragma("busy_timeout = 100");
+    const doc = db.prepare("SELECT 1 FROM docs WHERE id = ?");
+    const concept = db.prepare("SELECT description IS NOT NULL AS described FROM concepts WHERE slug = ?");
+    return await use({
+      snapshot: (read) => db.transaction(read)(),
+      hasDoc: (id) => doc.get(id) !== undefined,
+      concept: (slug) => {
+        const row = concept.get(slug) as { described: number } | undefined;
+        return row ? { described: row.described === 1 } : null;
+      },
+    });
+  } finally {
+    db.close();
+  }
+}
+
 export function tryConceptNoteAliasInfo(
   vaultRoot: string,
   id: string

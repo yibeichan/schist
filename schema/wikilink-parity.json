@@ -1,0 +1,637 @@
+{
+  "targets": [
+    {
+      "name": "plain and labeled",
+      "body": "see [[notes/a.md]] and [[foo|the label]]",
+      "targets": [
+        "notes/a.md",
+        "foo"
+      ]
+    },
+    {
+      "name": "target is trimmed",
+      "body": "[[ \tfoo \u00a0]]",
+      "targets": [
+        "foo"
+      ]
+    },
+    {
+      "name": "embed counts",
+      "body": "![[foo]]",
+      "targets": [
+        "foo"
+      ]
+    },
+    {
+      "name": "table cell escape",
+      "body": "| [[foo\\|bar]] | x |",
+      "targets": [
+        "foo"
+      ]
+    },
+    {
+      "name": "escaped bracket",
+      "body": "\\[[foo]] but \\\\[[bar]]",
+      "targets": [
+        "bar"
+      ]
+    },
+    {
+      "name": "posix class in prose is a target that resolves to nothing",
+      "body": "[[:space:]]",
+      "targets": [
+        ":space:"
+      ]
+    },
+    {
+      "name": "nested array is a target that resolves to nothing",
+      "body": "[[0, 1]]",
+      "targets": [
+        "0, 1"
+      ]
+    },
+    {
+      "name": "array of arrays",
+      "body": "[[0, 1], [1, 0]]",
+      "targets": []
+    },
+    {
+      "name": "empty, blank, and broken",
+      "body": "[[]] [[  ]] [[a\nb]] [[a[b]] [foo] [[c]d]]",
+      "targets": []
+    },
+    {
+      "name": "backtick fence",
+      "body": "```\n[[a]]\n```\n[[b]]",
+      "targets": [
+        "b"
+      ]
+    },
+    {
+      "name": "tilde fence with info",
+      "body": "~~~python\n[[a]]\n~~~\n[[b]]",
+      "targets": [
+        "b"
+      ]
+    },
+    {
+      "name": "fence closes only on its own character and length",
+      "body": "````\n```\n[[a]]\n~~~~\n````\n[[b]]",
+      "targets": [
+        "b"
+      ]
+    },
+    {
+      "name": "unclosed fence runs to the end",
+      "body": "[[a]]\n```\n[[b]]\n\n[[c]]",
+      "targets": [
+        "a"
+      ]
+    },
+    {
+      "name": "unclosed tilde fence",
+      "body": "~~~\n[[a]]",
+      "targets": []
+    },
+    {
+      "name": "fence in a list item and a quote",
+      "body": "- ```\n  [[a]]\n  ```\n> ~~~\n> [[b]]\n> ~~~\n[[c]]",
+      "targets": [
+        "c"
+      ]
+    },
+    {
+      "name": "indented fence",
+      "body": "      ```\n      [[a]]\n      ```\n[[b]]",
+      "targets": [
+        "b"
+      ]
+    },
+    {
+      "name": "backtick line with another backtick is a code span",
+      "body": "``` [[a]] ``` [[b]]",
+      "targets": [
+        "b"
+      ]
+    },
+    {
+      "name": "indented text is read",
+      "body": "    [[a]]",
+      "targets": [
+        "a"
+      ]
+    },
+    {
+      "name": "inline code",
+      "body": "`[[a]]` [[b]] ``[[c]] ` [[d]]`` [[e]]",
+      "targets": [
+        "b",
+        "e"
+      ]
+    },
+    {
+      "name": "inline code across lines",
+      "body": "text `x\n[[a]]\ny` [[b]]",
+      "targets": [
+        "b"
+      ]
+    },
+    {
+      "name": "span does not cross a blank line",
+      "body": "a ` b\n\n[[a]] ` c",
+      "targets": [
+        "a"
+      ]
+    },
+    {
+      "name": "span does not cross list items",
+      "body": "- a ` b\n- `[[x]]`",
+      "targets": []
+    },
+    {
+      "name": "span does not cross a heading",
+      "body": "# a `\n[[a]] `",
+      "targets": [
+        "a"
+      ]
+    },
+    {
+      "name": "span does not cross table rows",
+      "body": "| ` |\n| [[a]] ` |",
+      "targets": [
+        "a"
+      ]
+    },
+    {
+      "name": "unpaired backtick is text",
+      "body": "a ` b [[a]]",
+      "targets": [
+        "a"
+      ]
+    },
+    {
+      "name": "escaped backtick does not open",
+      "body": "\\` [[a]] `",
+      "targets": [
+        "a"
+      ]
+    },
+    {
+      "name": "code in a label",
+      "body": "[[a|`x`]]",
+      "targets": [
+        "a"
+      ]
+    },
+    {
+      "name": "text after a closing run does not close the fence",
+      "body": "```\n[[a]]\n``` text\n[[b]]",
+      "targets": []
+    },
+    {
+      "name": "a longer run closes a fence",
+      "body": "```\n[[a]]\n````\n[[b]]",
+      "targets": [
+        "b"
+      ]
+    },
+    {
+      "name": "a backtick on a tilde fence line",
+      "body": "~~~ `x`\n[[a]]\n~~~\n[[b]]",
+      "targets": [
+        "b"
+      ]
+    },
+    {
+      "name": "fence after an ordered list marker",
+      "body": "1. ```\n   [[a]]\n   ```\n2) ~~~\n[[b]]\n~~~\n[[c]]",
+      "targets": [
+        "c"
+      ]
+    },
+    {
+      "name": "two backticks or tildes are not a fence",
+      "body": "``\n[[a]]\n~~\n[[b]]",
+      "targets": [
+        "a",
+        "b"
+      ]
+    },
+    {
+      "name": "# without a space is not a heading",
+      "body": "a `\n#x\n[[a]] `",
+      "targets": []
+    },
+    {
+      "name": "seven # are not a heading",
+      "body": "a `\n####### x\n[[a]] `",
+      "targets": []
+    },
+    {
+      "name": "a line of spaces and tabs ends a block",
+      "body": "a ` b\n  \t\n[[a]] ` c",
+      "targets": [
+        "a"
+      ]
+    },
+    {
+      "name": "an empty quote line ends a block",
+      "body": "> a ` b\n>\n> [[a]] ` c",
+      "targets": [
+        "a"
+      ]
+    },
+    {
+      "name": "deeply indented lines are read",
+      "body": "text\n\n        [[a]]\n\n\t[[b]]\n    - [[c]]",
+      "targets": [
+        "a",
+        "b",
+        "c"
+      ]
+    },
+    {
+      "name": "HTML comments are not code",
+      "body": "<!-- [[a]] -->\n<!--\n[[b]]\n-->",
+      "targets": [
+        "a",
+        "b"
+      ]
+    },
+    {
+      "name": "a fence line in an HTML comment opens a fence",
+      "body": "[[a]]\n<!--\n```\n-->\n[[b]]",
+      "targets": [
+        "a"
+      ]
+    },
+    {
+      "name": "byte order mark is trimmed",
+      "body": "[[\ufefffoo\ufeff]]",
+      "targets": [
+        "foo"
+      ]
+    },
+    {
+      "name": "a code span inside a target leaves a NUL",
+      "body": "[[a`x`b]]",
+      "targets": [
+        "a\u0000b"
+      ]
+    },
+    {
+      "name": "a backslash is dropped only before a label",
+      "body": "[[a\\]] [[b\\\\|x]]",
+      "targets": [
+        "a\\",
+        "b\\"
+      ]
+    },
+    {
+      "name": "label may hold a pipe",
+      "body": "[[a|b|c]]",
+      "targets": [
+        "a"
+      ]
+    }
+  ],
+  "resolution": {
+    "docs": [
+      "notes/src.md",
+      "concepts/sub/b.md",
+      "notes/a.md",
+      "concepts/foo.md",
+      "research/deep/b.md",
+      "foo.md",
+      "Bar-baz.md",
+      "notes/a.md.md",
+      "#part.md"
+    ],
+    "concepts": [
+      "foo",
+      "bar-baz",
+      "c",
+      "c#",
+      "strasse",
+      "\u00fcber",
+      "#tag",
+      "foo#bar",
+      "b"
+    ],
+    "cases": [
+      {
+        "name": "document id and concept slug",
+        "source": "notes/src.md",
+        "linked": [],
+        "body": "[[notes/a.md]] [[foo]] [[research/deep/b.md]]",
+        "edges": [
+          "notes/a.md",
+          "foo",
+          "research/deep/b.md"
+        ]
+      },
+      {
+        "name": "no title or stem match",
+        "source": "notes/src.md",
+        "linked": [],
+        "body": "[[a]] [[a.md]] [[A Title]]",
+        "edges": []
+      },
+      {
+        "name": "document ids are case sensitive",
+        "source": "notes/src.md",
+        "linked": [],
+        "body": "[[Notes/A.md]]",
+        "edges": []
+      },
+      {
+        "name": "concept slug in another case",
+        "source": "notes/src.md",
+        "linked": [],
+        "body": "[[Bar-Baz]] [[FOO]]",
+        "edges": [
+          "bar-baz",
+          "foo"
+        ]
+      },
+      {
+        "name": "spaces are not turned into dashes",
+        "source": "notes/src.md",
+        "linked": [],
+        "body": "[[bar baz]]",
+        "edges": []
+      },
+      {
+        "name": "heading",
+        "source": "notes/src.md",
+        "linked": [],
+        "body": "[[notes/a.md#Some Part]] [[Foo #x]]",
+        "edges": [
+          "notes/a.md",
+          "foo"
+        ]
+      },
+      {
+        "name": "a slug that holds # wins over the heading rule",
+        "source": "notes/src.md",
+        "linked": [],
+        "body": "[[c#]] [[C#]]",
+        "edges": [
+          "c#"
+        ]
+      },
+      {
+        "name": "lowercase, not case folding",
+        "source": "notes/src.md",
+        "linked": [],
+        "body": "[[Stra\u00dfe]]",
+        "edges": []
+      },
+      {
+        "name": "lowercase beyond ASCII",
+        "source": "notes/src.md",
+        "linked": [],
+        "body": "[[\u00dcber]]",
+        "edges": [
+          "\u00fcber"
+        ]
+      },
+      {
+        "name": "a slug that starts with # in another case",
+        "source": "notes/src.md",
+        "linked": [],
+        "body": "[[#Tag]]",
+        "edges": [
+          "#tag"
+        ]
+      },
+      {
+        "name": "a heading starts at the first #",
+        "source": "notes/src.md",
+        "linked": [],
+        "body": "[[foo#a#b]]",
+        "edges": [
+          "foo"
+        ]
+      },
+      {
+        "name": "an empty heading is not removed",
+        "source": "notes/src.md",
+        "linked": [],
+        "body": "[[foo#]]",
+        "edges": []
+      },
+      {
+        "name": "the name before a heading is trimmed",
+        "source": "notes/src.md",
+        "linked": [],
+        "body": "[[foo\ufeff#x]]",
+        "edges": [
+          "foo"
+        ]
+      },
+      {
+        "name": "a whole match wins over the heading rule",
+        "source": "notes/src.md",
+        "linked": [],
+        "body": "[[foo#bar]]",
+        "edges": [
+          "foo#bar"
+        ]
+      },
+      {
+        "name": "only concepts/<slug>.md is the same target as a slug",
+        "source": "notes/src.md",
+        "linked": [],
+        "body": "[[b]] [[research/deep/b.md]]",
+        "edges": [
+          "b",
+          "research/deep/b.md"
+        ]
+      },
+      {
+        "name": "a nested concept file is not the same target as the slug",
+        "source": "notes/src.md",
+        "linked": [],
+        "body": "[[b]] [[concepts/sub/b.md]]",
+        "edges": [
+          "b",
+          "concepts/sub/b.md"
+        ]
+      },
+      {
+        "name": "heading only",
+        "source": "notes/src.md",
+        "linked": [],
+        "body": "[[#part]]",
+        "edges": []
+      },
+      {
+        "name": "unresolved",
+        "source": "notes/src.md",
+        "linked": [],
+        "body": "[[nope]] [[:space:]] [[0, 1]]",
+        "edges": []
+      },
+      {
+        "name": "repeated link",
+        "source": "notes/src.md",
+        "linked": [],
+        "body": "[[foo]] [[foo|again]] [[FOO]]",
+        "edges": [
+          "foo"
+        ]
+      },
+      {
+        "name": "both forms of one concept",
+        "source": "notes/src.md",
+        "linked": [],
+        "body": "[[concepts/foo.md]] [[foo]]",
+        "edges": [
+          "concepts/foo.md"
+        ]
+      },
+      {
+        "name": "already referenced by slug",
+        "source": "notes/src.md",
+        "linked": [
+          "foo"
+        ],
+        "body": "[[concepts/foo.md]]",
+        "edges": []
+      },
+      {
+        "name": "already referenced by path",
+        "source": "notes/src.md",
+        "linked": [
+          "concepts/foo.md"
+        ],
+        "body": "[[foo]]",
+        "edges": []
+      },
+      {
+        "name": "self link",
+        "source": "notes/src.md",
+        "linked": [],
+        "body": "[[notes/src.md]] [[notes/src.md#top]]",
+        "edges": []
+      },
+      {
+        "name": "concept file linking itself",
+        "source": "concepts/foo.md",
+        "linked": [],
+        "body": "[[foo]] [[concepts/foo.md]]",
+        "edges": []
+      },
+      {
+        "name": "document id without .md",
+        "source": "notes/src.md",
+        "linked": [],
+        "body": "[[notes/a]] [[research/deep/b|label]]",
+        "edges": [
+          "notes/a.md",
+          "research/deep/b.md"
+        ]
+      },
+      {
+        "name": "id without .md is case sensitive",
+        "source": "notes/src.md",
+        "linked": [],
+        "body": "[[Notes/a]] [[notes/A]]",
+        "edges": []
+      },
+      {
+        "name": "id without .md with a heading",
+        "source": "notes/src.md",
+        "linked": [],
+        "body": "[[research/deep/b#Part]] [[notes/a #x|label]]",
+        "edges": [
+          "research/deep/b.md",
+          "notes/a.md"
+        ]
+      },
+      {
+        "name": "an exact slug wins over an id without .md",
+        "source": "notes/src.md",
+        "linked": [],
+        "body": "[[foo]]",
+        "edges": [
+          "foo"
+        ]
+      },
+      {
+        "name": "an exact id wins over an id without .md",
+        "source": "notes/src.md",
+        "linked": [],
+        "body": "[[notes/a.md]]",
+        "edges": [
+          "notes/a.md"
+        ]
+      },
+      {
+        "name": "slug in another case and an id without .md are ambiguous",
+        "source": "notes/src.md",
+        "linked": [],
+        "body": "[[Bar-baz]]",
+        "edges": []
+      },
+      {
+        "name": "ambiguous with a heading too",
+        "source": "notes/src.md",
+        "linked": [],
+        "body": "[[Bar-baz#part]]",
+        "edges": []
+      },
+      {
+        "name": "a leading # is a heading, not a file name",
+        "source": "notes/src.md",
+        "linked": [],
+        "body": "[[#part]]",
+        "edges": []
+      },
+      {
+        "name": "one edge for an id with and without .md",
+        "source": "notes/src.md",
+        "linked": [],
+        "body": "[[notes/a]] [[notes/a.md]]",
+        "edges": [
+          "notes/a.md"
+        ]
+      },
+      {
+        "name": "one edge for a concept file in every form",
+        "source": "notes/src.md",
+        "linked": [],
+        "body": "[[concepts/foo]] [[foo]] [[concepts/foo.md]]",
+        "edges": [
+          "concepts/foo.md"
+        ]
+      },
+      {
+        "name": "concept file without .md, already referenced by slug",
+        "source": "notes/src.md",
+        "linked": [
+          "foo"
+        ],
+        "body": "[[concepts/foo]]",
+        "edges": []
+      },
+      {
+        "name": "id without .md, already referenced",
+        "source": "notes/src.md",
+        "linked": [
+          "notes/a.md"
+        ],
+        "body": "[[notes/a]]",
+        "edges": []
+      },
+      {
+        "name": "self link without .md",
+        "source": "notes/src.md",
+        "linked": [],
+        "body": "[[notes/src]] [[notes/src#top]]",
+        "edges": []
+      }
+    ]
+  }
+}

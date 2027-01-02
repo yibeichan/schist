@@ -267,6 +267,11 @@ def cited_titles(db: sqlite3.Connection, answer: str) -> dict:
 
 
 def related(db: sqlite3.Connection, node_id: str) -> dict:
+    # An edge names a concept by its slug or by its file, concepts/<slug>.md.
+    if node_id.startswith('concepts/') and node_id.endswith('.md'):
+        names = (node_id, node_id[len('concepts/'):-len('.md')])
+    else:
+        names = (node_id, f'concepts/{node_id}.md')
     rows = db.execute(
         """SELECT e.source, e.target, e.type, e.context,
                   COALESCE(ds.title, cs.title) AS source_title,
@@ -274,11 +279,11 @@ def related(db: sqlite3.Connection, node_id: str) -> dict:
            FROM edges e
            LEFT JOIN docs ds ON ds.id = e.source LEFT JOIN concepts cs ON cs.slug = e.source
            LEFT JOIN docs dt ON dt.id = e.target LEFT JOIN concepts ct ON ct.slug = e.target
-           WHERE e.source = ? OR e.target = ? LIMIT 60""",
-        (node_id, node_id)).fetchall()
+           WHERE e.source IN (?, ?) OR e.target IN (?, ?) LIMIT 60""",
+        (*names, *names)).fetchall()
     out = []
     for r in rows:
-        outgoing = r['source'] == node_id
+        outgoing = r['source'] in names
         out.append({
             'direction': 'out' if outgoing else 'in',
             'type': r['type'],
