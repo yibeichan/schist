@@ -6,8 +6,11 @@
 
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import os
+import shutil
 import subprocess
 import sys
 import types
@@ -2500,6 +2503,31 @@ def _live_push_failure(
     return result.stdout + result.stderr
 
 
+def test_live_push_without_ssh_is_a_network_failure(tmp_path, monkeypatch) -> None:
+    """Real git output when `ssh` is not on PATH: the hub is never reached."""
+    from schist.sync import classify_push_failure
+
+    repo = tmp_path / "repo"
+    _git("init", "-q", "-b", "main", str(repo), cwd=tmp_path)
+    _git("-c", "user.email=t@example.invalid", "-c", "user.name=t",
+         "commit", "-qm", "x", "--allow-empty", cwd=repo)
+    _git("remote", "add", "origin", "ssh://git@hub.invalid/vault.git", cwd=repo)
+    only_git = tmp_path / "bin"
+    only_git.mkdir()
+    git = shutil.which("git")
+    (only_git / "git").symlink_to(git)
+    monkeypatch.delenv("GIT_SSH", raising=False)
+    monkeypatch.delenv("GIT_SSH_COMMAND", raising=False)
+    env = {**os.environ, "PATH": str(only_git), "LC_ALL": "C",
+           "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
+
+    r = subprocess.run([git, "push", "origin", "main"], cwd=repo, env=env,
+                       capture_output=True, text=True, timeout=30)
+
+    assert r.returncode != 0 and "fatal: unable to fork" in r.stderr, r.stderr
+    assert classify_push_failure(r.stdout + r.stderr) == "network"
+
+
 def _acl_hook(offending_path: str = "g.md") -> str:
     """A pre-receive that refuses the push the way the real hub does.
 
@@ -2821,7 +2849,8 @@ CLI_BRANCH_FOR_MCP_CLASS = {
 
 
 @pytest.mark.parametrize("case", [c for c in _transport_parity_cases()
-                                  if c.get("cli_branch") in {"hub-transient", "hub-inspection"} and "cli_input" in c],
+                                  if c.get("cli_branch") in {"hub-transient", "hub-inspection", "hub-ref-update"}
+                                  and "cli_input" in c],
                          ids=lambda c: c["name"])
 def test_sync_push_prints_what_the_mcp_server_classifies(case, tmp_path, capsys) -> None:
     """The MCP server classifies sync_push's stderr, so the corpus `input` for
@@ -2841,7 +2870,8 @@ def test_sync_push_prints_what_the_mcp_server_classifies(case, tmp_path, capsys)
 # The CLI branches that differ from CLI_BRANCH_FOR_MCP_CLASS for an asserted
 # MCP class: the hub's own ERROR lines are transport to MCP, and the CLI says
 # so in its own words.
-CLI_BRANCH_OVERRIDES = {("transport", "hub-transient"), ("other", "hub-inspection")}
+CLI_BRANCH_OVERRIDES = {("transport", "hub-transient"), ("other", "hub-inspection"),
+                        ("rate-limited", "acl"), ("other", "hub-ref-update")}
 
 
 def test_cli_wrapped_cases_are_what_the_cli_prints() -> None:
@@ -2853,6 +2883,31 @@ def test_cli_wrapped_cases_are_what_the_cli_prints() -> None:
     assert len(wrapped) >= 3
     for case in wrapped:
         assert case["input"] == f"{HUB_TRANSIENT_HEADER}\n{case['cli_input']}", case["name"]
+
+
+def test_hub_refusal_cases_open_with_the_line_the_hub_writes() -> None:
+    """A reworded refusal header must reach the corpus, or both classifiers
+    stay pinned to a message the hub no longer sends."""
+    from schist import pre_receive, rate_limit
+
+    def files(scope: str) -> str:
+        return pre_receive.format_rejection([pre_receive.Violation(
+            "cluster-mario", "research/x", scope, "refs/heads/main")])
+
+    err = io.StringIO()
+    with contextlib.redirect_stderr(err), patch("schist.pre_receive.log_ref_rejection"):
+        pre_receive._report_ref_reasons("cluster-mario", ["reason"], None)
+    messages = {
+        "hub-refusal-out-of-scope-write": files("decisions"),
+        "hub-refusal-agent-instruction-file": files(pre_receive.AGENT_FILE_SCOPE),
+        "hub-refusal-uncheckoutable-path": files(pre_receive.CHECKOUT_SCOPE),
+        "hub-refusal-other-ref": err.getvalue(),
+        "hub-refusal-rate-limit": rate_limit._format_rejection(
+            "cluster-mario", "git_syncs_per_hour", 2, 3, 60, 1_700_000_000),
+    }
+    cases = {c["name"]: c for c in _transport_parity_cases()}
+    for name, message in messages.items():
+        assert cases[name]["input"].splitlines()[0] == f"remote: {message.splitlines()[0]}", name
 
 
 def _expected_cli_branch(case: dict) -> str:

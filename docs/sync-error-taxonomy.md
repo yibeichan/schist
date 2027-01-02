@@ -28,6 +28,17 @@ The hub's refusal of a history rewrite by an identity without `*` write is
 `acl-rejected`, not `non-fast-forward`: the automatic pull-rebase-push must not
 start for it.
 
+When the hook accepts a push and the hub's git then cannot move the ref, the
+class depends on git's `remote: error:` line. `cannot lock ref '<ref>': is at
+<id> but expected <id>` means another push landed first: `non-fast-forward`.
+Every other cause (a leftover `.lock` file, permissions, a full disk, a
+directory/file name conflict, a deleted ref) is `other`, and the CLI says to
+check the hub repository; no pull-rebase-push starts. The `! [remote
+rejected]` reason is not used for the race, because its wording differs between
+git versions and newer git says `reference already exists` for a lock file. A
+ref name holds no space or colon and a refused path is never printed after
+`error:`, so the pusher cannot write the race line.
+
 Two axes matter and they are NOT the same axis:
 
 - **Self-clearing** (`SELF_CLEARING_FAILURE_CLASSES`, `tools.ts`) — does the
@@ -83,6 +94,10 @@ line prints last. Three exceptions, all hub/producer output that prints
   (`transportEvidenceLine`) — without it a long connect-time failure can
   show `[transport]` with a detail that proves nothing about why (#634).
 
+- The hub's `remote: error: cannot lock ref` or `cannot update ref` line
+  (`HUB_REF_ERROR_LINE_RE`), which git's advice about a leftover lock file
+  would otherwise push out of the tail.
+
 Each is preserved to **exactly one line**, never every matching
 producer line — unbounded preservation is what would reopen the sentinel to
 vault-filename steering (see next section). If you add another "evidence
@@ -103,9 +118,11 @@ In order, first match wins:
 5. `RATE_LIMIT_REJECTION_RE` (anchored on the hub's `REJECTED: rate limit
    exceeded (...)` line) → `rate-limited`
 6. `non-fast-forward` / `fetch first` / `updates were rejected` (git's own
-   hint block, only emitted for a stale ref) → `non-fast-forward`
+   hint block, only emitted for a stale ref), or the hub's ref having moved
+   during the push → `non-fast-forward`
 7. `isAclRejection` (`HUB_REFUSAL_RE` / `SHELL_REFUSAL_RE` / generic
-   `"pre-receive hook declined"`) → `acl-rejected`
+   `"pre-receive hook declined"`) → `acl-rejected`, then any other failure of
+   the hub to update a ref → `other`
 8. `isTransportFailure` → `transport`
 9. `STALE_STATE_PATTERNS` → `stale-git-state`
 10. else → `other`

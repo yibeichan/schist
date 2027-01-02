@@ -1056,6 +1056,7 @@ export const TRANSPORT_PATTERNS = [
   "the remote end hung up",
   "early eof",
   "kex_exchange_identification",
+  "unable to fork", // git could not start ssh (not installed or not on PATH)
 ];
 
 // WHERE those match is half the rule. Every entry above is ordinary enough to
@@ -1151,6 +1152,12 @@ const HUB_REFUSAL_RE = /^remote:\s*rejected:/m;
 const SHELL_REFUSAL_RE =
   /^schist-shell: (?!failed to exec )/m;
 
+// `schist sync push` makes the hub's agent-instruction file check itself and
+// stops before it contacts the hub, so no `REJECTED:` line is printed. The
+// same files are refused again on every retry.
+const CLI_AGENT_FILE_REFUSAL_RE =
+  /^error: the hub accepts agent-instruction files\b/m;
+
 // The hub's rate-limit refusal, anchored on the literal line rate_limit.py's
 // _format_rejection builds: "REJECTED: rate limit exceeded (<limit>: n/m)".
 // Requiring the limit's NAME is what keeps arbitrary text — vault note paths,
@@ -1222,9 +1229,30 @@ const STALE_STATE_PATTERNS = [
 // parenthetical tokens are dropped as free-floating alternatives — they
 // only ever appear ON the `! [rejected]` line, which is already matched.
 const NON_FAST_FORWARD_RE = /^\s*!\s*\[rejected\]|^\s*hint:.*updates were rejected/m;
-// sync.py writes this as the FIRST stderr line only after its own Git
-// classifier has decided the push diverged. Other CLI failure branches have
-// different first lines, so hub output or a vault filename cannot forge it.
+// The hub's git failing to move a ref after the hook accepted the push.
+// "is at <id> but expected <id>" means another push landed first, which a
+// pull and rebase fixes; any other cause needs a look at the hub, not a
+// rebase. Matched on lowercased text. Mirrors `_lost_ref_race` and
+// `_HUB_REF_FAILURE_RE` in cli/schist/sync.py, which explain the anchoring.
+const REF_MOVED_RE =
+  /^\s*remote:[ \t]*error: cannot lock ref 'refs\/[^ :\n]+': is at [0-9a-f]+ but expected [0-9a-f]+[ \t]*$/m;
+const HUB_REF_FAILURE_RE =
+  /^\s*remote:[ \t]*error: cannot (?:lock|update) ref '|^\s*!\s*\[remote rejected\][^\n]* \((?:failed to update refs?|refname conflict|reference already exists|reference does not exist|incorrect old value provided)\)[ \t]*$/m;
+
+// The line saying why the hub could not update the ref. git's advice about a
+// leftover lock is long enough to push it out of a sentinel's tail.
+const HUB_REF_ERROR_LINE_RE = /^remote:[ \t]*error: cannot (?:lock|update) ref '[^\n]*/im;
+
+/** Did the hub's ref move while the push ran? */
+function isLostRefRace(text: string): boolean {
+  if (HUB_REFUSAL_RE.test(text) || text.includes("pre-receive hook declined")) return false;
+  return REF_MOVED_RE.test(text);
+}
+
+// sync.py writes this line only after its own Git classifier has decided the
+// push diverged; warnings about skipped files may come before it. It is matched
+// as a whole line: git marks the hub's text with `remote: `, and the CLI
+// escapes line breaks in the paths it warns about, so neither can write it.
 const CLI_DIVERGENCE_HEADER = "push rejected — the hub has commits this clone does not.";
 
 /**
@@ -1264,16 +1292,20 @@ export function classifyPushFailure(outcome: SyncCommandOutcome): PushFailureCla
   // ("WARNING: RATE_LIMIT_BYPASSED — rate limit DB unavailable", allowing the
   // push), so an unrelated later failure read as rate-limited.
   if (RATE_LIMIT_REJECTION_RE.test(hubReasons)) return "rate-limited";
-  // Non-fast-forward before ACL: the CLI's own header is first in stderr only
-  // after its classifier selected divergence. Git's `! [rejected]` and hint
+  // Non-fast-forward before ACL: the CLI prints its own header only after its
+  // classifier selected divergence. Git's `! [rejected]` and hint
   // lines remain as fallback for raw Git output. Both are anchored so a hub
   // refusal echoing a filename cannot steal the divergence verdict (#596).
-  if (text === CLI_DIVERGENCE_HEADER ||
-      text.startsWith(CLI_DIVERGENCE_HEADER + "\n") ||
-      NON_FAST_FORWARD_RE.test(text)) {
+  if (text.split("\n").includes(CLI_DIVERGENCE_HEADER) ||
+      NON_FAST_FORWARD_RE.test(text) ||
+      isLostRefRace(text)) {
     return "non-fast-forward";
   }
   if (isAclRejection(outcome)) return "acl-rejected";
+  // Before transport and stale-git-state: git's text for a leftover lock on
+  // the hub says "another git process seems to be running", which is not
+  // about this clone.
+  if (HUB_REF_FAILURE_RE.test(text)) return "other";
   if (isTransportFailure(text)) return "transport";
   if (STALE_STATE_PATTERNS.some((pattern) => text.includes(pattern))) return "stale-git-state";
   return "other";
@@ -1323,6 +1355,7 @@ function tailOutput(s: string, cap = 500): string {
   const mustSurvive = [
     hubReasons.match(RATE_LIMIT_REJECTION_RE)?.[0],
     hubReasons.match(RETRY_WINDOW_RE)?.[0],
+    hubReasons.match(HUB_REF_ERROR_LINE_RE)?.[0].trimEnd(),
     transportEvidenceLine(trimmed),
   ]
     .filter((line): line is string => line !== undefined && !tail.includes(line));
@@ -1849,6 +1882,7 @@ function isAclRejection(outcome: SyncCommandOutcome): boolean {
   return (
     HUB_REFUSAL_RE.test(text) ||
     SHELL_REFUSAL_RE.test(text) ||
+    CLI_AGENT_FILE_REFUSAL_RE.test(text) ||
     text.includes("pre-receive hook declined")
   );
 }

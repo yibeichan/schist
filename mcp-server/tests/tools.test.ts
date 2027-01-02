@@ -4093,6 +4093,136 @@ describe("offline spoke self-heals against the real schist CLI (#531)", () => {
   }, 90000);
 });
 
+describe("a push the hub's git could not apply, against the real schist CLI", () => {
+  afterEach(() => {
+    resetSpokePushTrackerForTesting();
+  });
+
+  async function spokeWithHub(): Promise<{ root: string; hub: string; vault: string; branch: string }> {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), "schist-ref-"));
+    createdDirs.add(root);
+    const hub = path.join(root, "hub.git");
+    await execFile("git", ["init", "--bare", hub]);
+    const vault = await makeTempSpokeVault();
+    await execFile("git", ["remote", "add", "origin", hub], { cwd: vault });
+    // Writes go to the vault's write_branch, so start on it.
+    const branch = "drafts";
+    await execFile("git", ["checkout", "-q", "-B", branch], { cwd: vault });
+    await execFile("git", ["push", "-u", "origin", branch], { cwd: vault });
+    await execFile("git", ["symbolic-ref", "HEAD", `refs/heads/${branch}`], { cwd: hub });
+    await fs.writeFile(
+      path.join(vault, ".schist", "spoke.yaml"),
+      `hub: ${hub}\nidentity: test\nscope: notes\n`,
+    );
+    return { root, hub, vault, branch };
+  }
+
+  async function until(done: () => Promise<boolean>): Promise<void> {
+    for (let i = 0; i < 300 && !(await done()); i++) {
+      await new Promise((r) => setTimeout(r, 100));
+    }
+  }
+
+  test("losing a race is recovered by one pull-rebase-push", async () => {
+    const { root, hub, vault, branch } = await spokeWithHub();
+    const other = path.join(root, "other");
+    await execFile("git", ["clone", "-q", hub, other]);
+    // Runs after git has read the hub's refs and before it sends: the other
+    // clone's push lands in between. Once only.
+    const ran = path.join(root, "raced");
+    const hook = path.join(vault, ".git", "hooks", "pre-push");
+    await fs.writeFile(hook, [
+      "#!/bin/sh",
+      `[ -e '${ran}' ] && exit 0`,
+      `: > '${ran}'`,
+      "unset GIT_DIR",
+      `cd '${other}' || exit 1`,
+      "git -c user.name=o -c user.email=o@example.com commit -qm 'from the other spoke' --allow-empty",
+      `git push -q origin HEAD:${branch}`,
+      "",
+    ].join("\n"), { mode: 0o755 });
+
+    const config = await loadVaultConfig(vault);
+    await create_note(vault, { owner: TEST_AGENT, title: "Raced note", body: "x" }, config);
+
+    let hubLog = "";
+    await until(async () => {
+      hubLog = (await execFile("git", ["log", "--oneline", branch], { cwd: hub })).stdout;
+      return hubLog.includes("Raced note");
+    });
+    expect(hubLog).toContain("from the other spoke");
+    expect(hubLog).toContain("Raced note");
+    await expect(fs.access(path.join(vault, ".schist", "last-sync-error"))).rejects.toThrow();
+  }, 90000);
+
+  test("sync_retry reports a lost race below a skipped-file warning", async () => {
+    const { root, hub, vault, branch } = await spokeWithHub();
+    const other = path.join(root, "other");
+    await execFile("git", ["clone", "-q", hub, other]);
+    await fs.writeFile(path.join(vault, ".git", "hooks", "pre-push"), [
+      "#!/bin/sh",
+      "unset GIT_DIR",
+      `cd '${other}' || exit 1`,
+      "git -c user.name=o -c user.email=o@example.com commit -qm other --allow-empty",
+      `git push -q origin HEAD:${branch}`,
+      "",
+    ].join("\n"), { mode: 0o755 });
+    await fs.appendFile(path.join(vault, ".git", "info", "exclude"), ".DS_Store\n");
+    await fs.mkdir(path.join(vault, "notes"), { recursive: true });
+    await fs.writeFile(path.join(vault, "notes", "mine.md"), "x\n");
+    await fs.writeFile(path.join(vault, "notes", ".DS_Store"), "x");
+
+    const result = await sync_retry(vault, { owner: TEST_AGENT, mode: "push-only" });
+
+    expect(JSON.stringify(result)).toContain("Warning: skipped .gitignore-excluded junk");
+    expect(result).toMatchObject({ ok: false, failure_class: "non-fast-forward" });
+  }, 90000);
+
+  test("a leftover lock on the hub is not rebased or blamed on this clone", async () => {
+    const { hub, vault, branch } = await spokeWithHub();
+    await fs.writeFile(path.join(hub, "refs", "heads", `${branch}.lock`), "");
+
+    const config = await loadVaultConfig(vault);
+    await create_note(vault, { owner: TEST_AGENT, title: "Locked out", body: "x" }, config);
+
+    let sentinel = "";
+    await until(async () => {
+      sentinel = await fs.readFile(path.join(vault, ".schist", "last-sync-error"), "utf-8")
+        .catch(() => "");
+      return sentinel !== "";
+    });
+    expect(sentinel).toContain("push failed [other]");
+    expect(sentinel).toContain("cannot lock ref");
+  }, 90000);
+});
+
+describe("sync_retry after the CLI refuses an agent-instruction file", () => {
+  // `schist sync push` refuses the file itself, before contacting the hub,
+  // so there is no `REJECTED:` line to classify.
+  test("reports the refusal as permanent", async () => {
+    const vault = await makeTempSpokeVault();
+    await fs.writeFile(path.join(vault, "vault.yaml"), [
+      "name: t",
+      "vault_version: 1",
+      "scope_convention: subdirectory",
+      "participants:",
+      "  - {name: test, type: agent}",
+      "access:",
+      '  test: {read: ["*"], write: [notes]}',
+      "",
+    ].join("\n"));
+    await execFile("git", ["add", "vault.yaml"], { cwd: vault });
+    await execFile("git", ["commit", "-m", "acl"], { cwd: vault });
+    await fs.mkdir(path.join(vault, "notes"), { recursive: true });
+    await fs.writeFile(path.join(vault, "notes", "CLAUDE.md"), "x\n");
+
+    const result = await sync_retry(vault, { owner: TEST_AGENT, mode: "push-only" });
+
+    expect(result).toMatchObject({ ok: false, failure_class: "acl-rejected", retriable: false });
+    expect(JSON.stringify(result)).toContain("agent-instruction files");
+  }, 60000);
+});
+
 describe("write-tool sync dirty blocking (#75)", () => {
   test("create_note returns SYNC_DIRTY when sentinel exists", async () => {
     const vault = await makeTempSpokeVault();

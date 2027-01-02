@@ -9,6 +9,7 @@ from __future__ import annotations
 import datetime
 import json
 import os
+import shlex
 import subprocess
 import sys
 from pathlib import Path
@@ -3312,6 +3313,44 @@ class TestScopedHistory:
         monkeypatch.setenv("GIT_DIR", str(tmp_path))
         with patch("schist.pre_receive.history_rejection", side_effect=AssertionError):
             assert self._main(acl, tmp_path, "0" * 40) == 0
+
+
+class TestRefUpdateFailures:
+    """The hook accepted the push, and then the hub's git could not move the
+    ref. Real pushes, because the wording is git's."""
+
+    @staticmethod
+    def _push_behind_another(tmp_path, monkeypatch):
+        """Push while a second clone's push lands first, after git has already
+        read the hub's refs."""
+        hub, git, commit, _tip = _history_hub(tmp_path, monkeypatch)
+        other = tmp_path / "other"
+        subprocess.run(["git", "clone", "-q", str(hub), str(other)], check=True)
+        hook = tmp_path / "work" / ".git" / "hooks" / "pre-push"
+        hook.write_text(
+            "#!/bin/sh\nunset GIT_DIR\n"
+            f"cd {shlex.quote(str(other))} || exit 1\n"
+            "git -c user.name=o -c user.email=o@example.com commit -qm other --allow-empty\n"
+            "SCHIST_IDENTITY=alpha git push -q origin main\n", encoding="utf-8")
+        hook.chmod(0o755)
+        commit("mine.md")
+        return git("push", "origin", "main", identity="alpha")
+
+    def test_losing_a_race_is_non_fast_forward(self, tmp_path, monkeypatch):
+        from schist.sync import classify_push_failure
+        r = self._push_behind_another(tmp_path, monkeypatch)
+        assert r.returncode != 0
+        assert "cannot lock ref" in r.stderr and "but expected" in r.stderr, r.stderr
+        assert classify_push_failure(r.stdout + r.stderr) == "non-fast-forward"
+
+    def test_a_leftover_lock_is_a_hub_fault(self, tmp_path, monkeypatch):
+        from schist.sync import classify_push_failure
+        hub, git, commit, _tip = _history_hub(tmp_path, monkeypatch)
+        (hub / "refs" / "heads" / "main.lock").touch()
+        commit("mine.md")
+        r = git("push", "origin", "main", identity="alpha")
+        assert r.returncode != 0 and "cannot lock ref" in r.stderr, r.stderr
+        assert classify_push_failure(r.stdout + r.stderr) == "hub-ref-update"
 
 
 # ── Agent-instruction files need `*` write outside shared/skills ─────────────
