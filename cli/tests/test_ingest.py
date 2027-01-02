@@ -2710,10 +2710,11 @@ def test_note_body_offset_agrees_with_python_frontmatter(case: dict) -> None:
     import frontmatter
     from frontmatter.util import u
 
-    from schist.ingest import normalize_newlines, note_body_offset
+    from schist.ingest import normalize_newlines, note_body_offset, strip_leading_bom
 
     text = case["text"]
-    stripped = u(normalize_newlines(text)).strip()
+    # Ingest removes a leading BOM before python-frontmatter sees the text.
+    stripped = u(strip_leading_bom(normalize_newlines(text))).strip()
     handler = frontmatter.detect_format(stripped, frontmatter.handlers)
     if handler is None and text.lstrip().startswith("+++"):
         pytest.skip("python-frontmatter has no TOML handler here")
@@ -2725,7 +2726,8 @@ def test_note_body_offset_agrees_with_python_frontmatter(case: dict) -> None:
             lib_body = content.strip()
         except ValueError:
             lib_body = stripped
-    assert normalize_newlines(text[note_body_offset(text):]).strip() == lib_body
+    body = normalize_newlines(text[note_body_offset(text):])
+    assert strip_leading_bom(body).strip() == lib_body
 
 
 # Adversarial note bodies of about 1 MB, most of them one line: the

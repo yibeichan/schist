@@ -33,10 +33,34 @@
       "connection_body": "Body"
     },
     {
-      "name": "BOM before the opening line means no frontmatter",
+      "name": "BOM before the opening line is ignored",
       "text": "\ufeff---\ntitle: t\n---\nBody\n",
-      "body": "\ufeff---\ntitle: t\n---\nBody\n",
-      "connection_body": "\ufeff---\ntitle: t\n---\nBody"
+      "body": "Body\n",
+      "connection_body": "Body"
+    },
+    {
+      "name": "BOM, blank line, and indentation before the opening line",
+      "text": "\ufeff\n  ---\ntitle: t\n---\nBody\n",
+      "body": "Body\n",
+      "connection_body": "Body"
+    },
+    {
+      "name": "BOM before a TOML block, CRLF",
+      "text": "\ufeff+++\r\ntitle = 't'\r\n+++\r\nBody\r\n",
+      "body": "Body\r\n",
+      "connection_body": "Body"
+    },
+    {
+      "name": "BOM before a JSON block",
+      "text": "\ufeff{\n\"title\": \"t\"\n}\nBody\n",
+      "body": "Body\n",
+      "connection_body": "Body"
+    },
+    {
+      "name": "BOM without frontmatter stays in the body",
+      "text": "\ufeffBody\n",
+      "body": "\ufeffBody\n",
+      "connection_body": "\ufeffBody"
     },
     {
       "name": "CRLF line endings",

@@ -230,3 +230,61 @@ def test_whitespace_led_toml_block_is_skipped_when_no_handler_covers_it(tmp_path
     finally:
         conn.close()
     assert "skipping" in capsys.readouterr().err
+
+
+# ── #998: a BOM or an unclosed block must not widen a note's scope ──────────
+
+BLOCKS = {
+    "yaml": "---\nscope: private-lab\n---\nbody\n",
+    "toml": '+++\nscope = "private-lab"\n+++\nbody\n',
+    "json": '{\n"scope": "private-lab"\n}\nbody\n',
+}
+
+
+def _ingest_scopes(tmp_path: Path, text: str) -> dict[str, str]:
+    conn = _ingest(tmp_path, {"notes/x.md": text})
+    try:
+        return dict(conn.execute("SELECT id, scope FROM docs"))
+    finally:
+        conn.close()
+
+
+@pytest.mark.parametrize("lead", ["\ufeff", "\ufeff\n\n", "\ufeff  ", "\n\ufeff", "\ufeff\ufeff"])
+@pytest.mark.parametrize("kind", BLOCKS)
+def test_byte_order_mark_does_not_hide_the_block(tmp_path, kind, lead):
+    scopes = _ingest_scopes(tmp_path, lead + BLOCKS[kind])
+
+    assert scopes == {"notes/x.md": "private-lab"}
+
+
+@pytest.mark.parametrize("text", [
+    "---\nscope: private-lab\nbody\n",
+    "---\ntitle: t\n  'scope' : private-lab\n",
+    "---\nscope: private-lab\n--- x\nbody\n",
+    "---\n{title: t, scope: private-lab}\n",
+    '+++\nscope = "private-lab"\nbody\n',
+    '+++\n"scope"="private-lab"\n',
+    '{\n  "scope": "private-lab"\nbody\n',
+    "\ufeff\n---\r\nscope: private-lab\r\nbody\r\n",
+])
+def test_unclosed_block_that_sets_scope_is_skipped(tmp_path, capsys, text):
+    scopes = _ingest_scopes(tmp_path, text)
+
+    assert scopes == {}
+    assert "never closes" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("text", [
+    "---\n",
+    "+++\n",
+    "---\n\nText after a thematic break.\nNote: the scope of this is small.\n",
+    "---\ntitle: t\nbody\n",
+    "{\nnot frontmatter\n",
+    "{braces} at the start\nscope: x\n",
+    "Text first.\n\n---\nscope: x\n",
+    "---\n---\n---\nscope: x\n",
+])
+def test_ordinary_markdown_is_still_indexed(tmp_path, text):
+    scopes = _ingest_scopes(tmp_path, text)
+
+    assert scopes == {"notes/x.md": "notes"}

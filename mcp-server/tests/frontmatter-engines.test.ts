@@ -130,6 +130,8 @@ describe("frontmatter split agreement", () => {
     ["closed at the end of the file", "---\ntitle: t\n---"],
     ["CRLF", "---\r\ntitle: t\r\n---\r\nbody\r\n"],
     ["flow hashtags", "---\ntags: [#a, #b]\n---\nbody\n"],
+    ["BOM", "\uFEFF---\ntitle: T\n---\nbody\n"],
+    ["BOM, CRLF, and flow hashtags", "\uFEFF---\r\ntags: [#a]\r\n---\r\nbody\r\n"],
   ])("%s: same block", (_name, note) => {
     expect(frontmatterSplitMismatch(note)).toBeNull();
     expect(() => parseNoteForRewrite(note, "update_note")).not.toThrow();
@@ -141,7 +143,8 @@ describe("frontmatter split agreement", () => {
     ["leading spaces", "  \n---\ntitle: T\n---\nbody\n", /reads as body text/],
     ["JSON block", '{\n"concepts": ["x"]\n}\nbody\n', /reads as body text/],
     ["TOML block", '+++\nconcepts = ["x"]\n+++\nbody\n', /reads as body text/],
-    ["BOM", "\uFEFF---\ntitle: T\n---\nbody\n", /the index does not/],
+    ["BOM and a blank line", "\uFEFF\n---\ntitle: T\n---\nbody\n", /reads as body text/],
+    ["BOM without a block", "\uFEFFjust text\n", /the index does not/],
     ["language opener", "---yaml\ntitle: T\n---\nbody\n", /the index does not/],
     ["never closed", "---\ntitle: T\n", /the index does not/],
     ["closes on a five-dash line", "---\ntitle: T\n-----\nconcepts: [c]\n---\nbody\n", /different lines/],

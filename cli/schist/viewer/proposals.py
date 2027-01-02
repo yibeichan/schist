@@ -47,7 +47,11 @@ from pathlib import Path
 import frontmatter
 
 from .. import commands, markdown_io, writable
-from ..ingest import _normalize_tag, patch_frontmatter_flow_hashtags
+from ..ingest import (
+    _normalize_tag,
+    loads_frontmatter,
+    patch_frontmatter_flow_hashtags,
+)
 
 MAX_TITLE = 200
 MAX_BODY = 50_000
@@ -597,7 +601,7 @@ class ProposalStore:
         except (OSError, UnicodeError) as e:
             raise ProposalError(f'cannot read the source note to check it: {e}') from None
         try:
-            tags = frontmatter.loads(patch_frontmatter_flow_hashtags(text)).metadata.get('tags')
+            tags = loads_frontmatter(patch_frontmatter_flow_hashtags(text)).metadata.get('tags')
         except Exception as e:  # noqa: BLE001 - any parser error means it cannot be checked
             raise ProposalError(f'cannot parse the source note to check it: {e}') from None
         if tags is None:

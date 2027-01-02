@@ -1044,10 +1044,9 @@ def check_paper_citation_metadata(vault_path: Optional[str]) -> CheckResult:
     label = "Paper citation metadata"
     if not vault_path:
         return CheckResult("SKIP", label, "skipped (no vault)")
-    import frontmatter
     from .ingest import (
         PAPER_FIELDS, SchemaConfigError, _configured_content_roots, link_reaches_skipped_dir,
-        connection_body, is_indexed_path, patch_frontmatter_flow_hashtags,
+        connection_body, is_indexed_path, loads_frontmatter, patch_frontmatter_flow_hashtags,
     )
 
     vault = Path(vault_path).resolve()
@@ -1097,7 +1096,7 @@ def check_paper_citation_metadata(vault_path: Optional[str]) -> CheckResult:
                 unreadable.append(rel.as_posix())
                 continue
             text = patch_frontmatter_flow_hashtags(data.decode("utf-8"))
-            post = frontmatter.loads(text)
+            post = loads_frontmatter(text)
         except Exception:  # noqa: BLE001 — ingest skips such a note too
             unreadable.append(rel.as_posix())
             continue

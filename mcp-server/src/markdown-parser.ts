@@ -505,6 +505,10 @@ export function splitConnectionLines(text: string): string[] {
   return lines;
 }
 
+// What may come before a frontmatter block: whitespace and byte order marks
+// (ingest.py _FRONTMATTER_LEAD).
+const FRONTMATTER_LEAD = PY_WHITESPACE + "\uFEFF";
+
 type FrontmatterKind = "yaml" | "json" | "toml";
 
 /** If a frontmatter boundary of `kind` starts at line start `p` of `s`,
@@ -527,17 +531,27 @@ function delimiterMatch(s: string, p: number, kind: FrontmatterKind): number {
   return lastNl >= q ? lastNl : -1;
 }
 
+/** True when the first line of `content`, after whitespace and byte order
+ * marks, opens a frontmatter block, whether or not a later line closes it. */
+function opensFrontmatter(content: string): boolean {
+  const norm = normalizeNewlines(content);
+  let lead = 0;
+  while (lead < norm.length && FRONTMATTER_LEAD.includes(norm[lead])) lead++;
+  const s = norm.slice(lead);
+  return (["yaml", "json", "toml"] as FrontmatterKind[]).some((k) => delimiterMatch(s, 0, k) !== -1);
+}
+
 /**
  * Length of the frontmatter block at the start of `content`, up to and
  * including its closing line's terminator: python-frontmatter's rule, which
  * ingest (the index) uses, written out in ingest.py note_body_offset and
  * here. Turn CRLF and CR into LF (normalizeNewlines; Python's text-mode
- * read does the same before ingest sees the file), strip Python whitespace,
- * detect YAML (`---`),
+ * read does the same before ingest sees the file), strip Python whitespace
+ * and, before the first other character, byte order marks, detect YAML (`---`),
  * then JSON (`{`), then TOML (`+++`) on the first line, and close at the next
- * boundary line. 0 when there is no frontmatter (a BOM before `---` means
- * none) or it is never closed. gray-matter's own split differs on `-----`,
- * `---foo`, leading blank lines and a BOM, so connection paths slice with
+ * boundary line. 0 when there is no frontmatter or it is never closed.
+ * gray-matter's own split differs on `-----`, `---foo`, leading blank lines,
+ * and a BOM followed by them, so connection paths slice with
  * this instead (connectionBody, noteBodyStartLine).
  * schema/frontmatter-boundary-parity.json pins both languages.
  */
@@ -545,7 +559,7 @@ export function frontmatterLength(content: string): number {
   // CR alone becomes LF too (same length, so offsets map back as below).
   const norm = normalizeNewlines(content);
   let lead = 0;
-  while (lead < norm.length && PY_WHITESPACE.includes(norm[lead])) lead++;
+  while (lead < norm.length && FRONTMATTER_LEAD.includes(norm[lead])) lead++;
   let end = norm.length;
   while (end > lead && PY_WHITESPACE.includes(norm[end - 1])) end--;
   const s = norm.slice(lead, end);
@@ -742,7 +756,7 @@ function patchFrontmatterFlowHashtags(content: string): string {
   const offset = frontmatterLength(content);
   const head = content.slice(0, offset);
   let lead = 0;
-  while (lead < head.length && PY_WHITESPACE.includes(head[lead])) lead++;
+  while (lead < head.length && FRONTMATTER_LEAD.includes(head[lead])) lead++;
   if (!head.startsWith("---", lead)) return content;
   const lines = head.split("\n");
   let patched = false;
@@ -814,8 +828,7 @@ export function parseNote(content: string): {
   // Connections come from ingest's reading of the file (scanNoteConnections,
   // the same edges as connectionBody + parseConnections), not gray-matter's
   // content, so get_note and the index agree on notes where the two
-  // frontmatter splits differ (`-----`, `---foo`, a BOM, leading blank
-  // lines). `body` stays gray-matter's: writers round-trip it.
+  // frontmatter splits differ (`-----`, `---foo`, leading blank lines). `body` stays gray-matter's: writers round-trip it.
   const { scan } = scanNoteConnections(patched);
   return {
     metadata: parsed.data as Record<string, unknown>,
@@ -839,7 +852,7 @@ const CLOSING_LINE_TAIL_RE = /^[ \t\v\f]*\n?$/;
 /**
  * Why parseNote's frontmatter (gray-matter's split) is not the block ingest
  * reads (frontmatterLength), or null when they are the same block. They
- * differ on a note that opens with a BOM, blank lines, `-----`, `---yaml`,
+ * differ on a note that opens with blank lines, `-----`, `---yaml`,
  * a JSON `{` line or a TOML `+++` line, and on one whose frontmatter closes
  * on a line like `-----` or `---foo`. Rewriting such a note from parseNote's
  * metadata and body would change the frontmatter ingest reads, so writers
@@ -852,9 +865,11 @@ export function frontmatterSplitMismatch(content: string): string | null {
   const ingest = frontmatterLength(patched);
   if (ours === ingest) return null;
   if (ours > 0 && ingest > ours && CLOSING_LINE_TAIL_RE.test(patched.slice(ours, ingest))) return null;
-  if (ours === 0) return "the index reads a frontmatter block at the start of the note that this server reads as body text";
+  // gray-matter drops one BOM even when it reads no block.
+  const bom = patched.startsWith("\uFEFF") ? 1 : 0;
+  if (ours === 0 || (ingest > 0 && ours === bom)) return "the index reads a frontmatter block at the start of the note that this server reads as body text";
   if (ingest === 0) {
-    return "this server reads a frontmatter block that the index does not (the note opens with a BOM or a line other than `---`)";
+    return "this server reads a frontmatter block that the index does not (the block never closes, or the note opens with a line other than `---`)";
   }
   return "this server and the index end the note's frontmatter at different lines";
 }
@@ -867,7 +882,7 @@ export function parseNoteForRewrite(content: string, action: string): ReturnType
   if (mismatch !== null) {
     throw new FrontmatterSplitError(
       `${action} refused: ${mismatch}, so rewriting it would change the frontmatter the index reads. ` +
-      "Edit the file so it opens with a plain `---` line (no BOM or blank lines before it) and its " +
+      "Edit the file so it opens with a plain `---` line (no blank lines before it) and its " +
       "frontmatter closes with a `---` line, then retry. Nothing was written.",
     );
   }
@@ -1082,12 +1097,12 @@ export function buildNote(
   // a YAML block would be merged into the frontmatter.
   let out = matter.stringify({ content }, metadata, YAML_ONLY);
   // With no metadata gray-matter writes no frontmatter block, and a body that
-  // opens with `---`, or with anything else ingest reads as frontmatter
-  // (frontmatterLength: blank lines then `---`, a JSON `{` block, a TOML
-  // `+++` block), would become the note's frontmatter, or be refused by the
-  // hub. An empty block keeps it body text.
+  // opens with `---`, or with a line that opens a block for ingest (blank
+  // lines then `---`, a JSON `{`, a TOML `+++`), would become the note's
+  // frontmatter, be refused by the hub, or, never closed, make ingest skip the
+  // note. An empty block keeps it body text.
   const empty = Object.keys(metadata).length === 0;
-  const wrap = empty && (/^\uFEFF*---/.test(content) || frontmatterLength(content) > 0);
+  const wrap = empty && (/^\uFEFF*---/.test(content) || opensFrontmatter(content));
   if (wrap) out = `---\n---\n${out}`;
   // Ingest must read exactly the block written: a `---` line, the YAML
   // (none when wrapping), a `---` line; or no block at all.

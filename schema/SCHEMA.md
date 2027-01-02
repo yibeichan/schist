@@ -245,9 +245,9 @@ viewer renders it unchanged. Frontmatter lines never count, even a YAML block
 scalar holding `## Connections`. Where the frontmatter ends follows the parser
 ingest uses (python-frontmatter): after stripping leading whitespace, a first
 line of three or more `-` (then only whitespace) opens it and the next line of
-three or more `-` closes it, so `-----` closes and `---foo` does not. A
-byte-order mark before the first `---` means the note has no frontmatter, and a
-note whose frontmatter is never closed is all body. Two other opening blocks
+three or more `-` closes it, so `-----` closes and `---foo` does not. Byte-order
+marks before the block are ignored, and a note whose frontmatter is never closed
+is all body. Two other opening blocks
 are also frontmatter, so their lines never count as body either. A JSON block
 opens with a first line that is exactly `{` or `}` and closes at the next line
 that is exactly `{` or `}`; ingest reads keys from it, so a nested object
@@ -258,9 +258,10 @@ lines of three or more `+`; ingest reads its keys with the standard library's
 is not valid TOML skips the note, as invalid YAML does: ingest does not index it
 under the default scope of its directory, which may be wider than the `scope`
 the block declared. If no frontmatter handler covers a leading `+++` block, the note is
-skipped too. An unclosed `+++` or `---` block, or one preceded by a UTF-8 byte
-order mark, is still not read as frontmatter, and its note is filed under its
-directory's default scope.
+skipped too. So is a note whose block (`---`, `+++`, or `{`) never closes while
+a later line sets `scope`: the key would not be read. Without such a line, the
+note is indexed and the whole text is its body, as for a note that starts with a
+`---` thematic break.
 `schema/frontmatter-boundary-parity.json` pins this rule in the CLI and the MCP
 server.
 
