@@ -5264,9 +5264,10 @@ describe("delete_note", () => {
     await seedEdgesDb(vault, [{ source: linker.id, target: target.id, type: "extends" }]);
 
     const refused = await delete_note(vault, { owner: TEST_AGENT, id: target.id }, config) as {
-      error: string; inbound_edges: Array<{ source: string }>;
+      error: string; message: string; inbound_edges: Array<{ source: string }>;
     };
     expect(refused.error).toBe("INBOUND_EDGES");
+    expect(refused.message).toContain("[[wikilink]] text stays");
     expect(refused.inbound_edges.map((e) => e.source)).toContain(linker.id);
     await expect(fs.access(path.join(vault, target.id))).resolves.toBeUndefined();
   }, 30000);

@@ -982,7 +982,8 @@ def context(args, vault_path: str, db_path: str):
         rows = db.execute(f"""
             SELECT c.slug, c.title, count(e.id) AS cnt{alias_col}
             FROM concepts c
-            LEFT JOIN edges e ON e.source = c.slug OR e.target = c.slug
+            LEFT JOIN edges e ON e.source IN (c.slug, 'concepts/' || c.slug || '.md')
+                              OR e.target IN (c.slug, 'concepts/' || c.slug || '.md')
             GROUP BY c.slug
             ORDER BY cnt DESC
             LIMIT 10
