@@ -25,6 +25,8 @@ import pytest
 
 from schist import git_ops, sync
 
+from .process_liveness import is_running
+
 
 class _FakeProc:
     """Stand-in for the Popen'd `git commit`: succeed, stall, or stall-once."""
@@ -160,13 +162,11 @@ def test_commit_real_stalled_post_commit_hook_reports_success_and_kills_chain(
     assert elapsed < 6, f"reap blocked on the orphan's pipe for {elapsed:.1f}s"
 
     # The hook chain was killed with the group — poll briefly for the SIGKILL
-    # to land and the reparented sh to be reaped.
+    # to land.
     hook_pid = int((tmp_path / "hookpid").read_text().strip())
     deadline = time.monotonic() + 3
     while time.monotonic() < deadline:
-        try:
-            os.kill(hook_pid, 0)
-        except ProcessLookupError:
+        if not is_running(hook_pid):
             break
         time.sleep(0.1)
     else:
@@ -805,9 +805,7 @@ def test_push_real_stalled_pre_receive_hook_kills_chain(
     hook_pid = int((tmp_path / "hookpid").read_text().strip())
     deadline = time.monotonic() + 3
     while time.monotonic() < deadline:
-        try:
-            os.kill(hook_pid, 0)
-        except ProcessLookupError:
+        if not is_running(hook_pid):
             break
         time.sleep(0.1)
     else:
@@ -828,9 +826,7 @@ def test_run_group_killable_takes_grandchildren_with_the_group(tmp_path) -> None
     grandchild = int(pidfile.read_text().strip())
     deadline = time.monotonic() + 3
     while time.monotonic() < deadline:
-        try:
-            os.kill(grandchild, 0)
-        except ProcessLookupError:
+        if not is_running(grandchild):
             break
         time.sleep(0.1)
     else:
