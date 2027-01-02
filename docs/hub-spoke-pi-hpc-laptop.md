@@ -41,8 +41,7 @@ Two options:
 
 ```bash
 # On Pi, create the bare hub
-schist init --hub \
-  --hub-path ~/git/vault.git \
+schist init --hub-path ~/git/vault.git \
   --name research \
   --participant pi \
   --participant laptop \
@@ -127,7 +126,7 @@ The mirror is read-only from the spokes' perspective. It exists as a backup and 
 
 ### Upgrading an existing hub: root `.gitignore` retrofit (one-time)
 
-Since #309, `schist init --hub` seeds a root `.gitignore` containing
+Since #309, `schist init --hub-path` seeds a root `.gitignore` containing
 `.schist/`, so the runtime SQLite state (`.schist/schist.db` and its WAL
 siblings) is never committed by a broad `git add`. **Hubs seeded before #309
 never gain this file automatically** (#362): spoke *clones* are retrofitted by
@@ -168,7 +167,7 @@ https://github.com/<you>/<vault-repo>.git
 git@github.com:<you>/<vault-repo>.git
 ```
 
-No `schist init --hub` needed. No ACL enforcement. Scope isolation is trust-based -- each spoke's `spoke.yaml` declares its scope, but nothing prevents a rogue push outside it. This is acceptable for a single-user setup where you control all spokes.
+No `schist init --hub-path` needed. No ACL enforcement. Scope isolation is trust-based -- each spoke's `spoke.yaml` declares its scope, but nothing prevents a rogue push outside it. This is acceptable for a single-user setup where you control all spokes.
 
 To upgrade to Option A later, set up the Pi hub and change each spoke's remote URL. No data migration needed.
 

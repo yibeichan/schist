@@ -54,8 +54,7 @@ On the machine you've chosen as the hub (e.g. a Pi, a shared server, any SSH
 box — not GitHub/GitLab SaaS, which don't run `pre-receive` hooks):
 
 ```bash
-schist init --hub \
-  --hub-path /srv/git/vault.git \
+schist init --hub-path /srv/git/vault.git \
   --name research-graph \
   --participant laptop \
   --participant hpc-cluster \
@@ -630,7 +629,7 @@ does **not** rewrite `authorized_keys` — re-pin the key after a rename;
 
 ACL changes are made **on the hub host**, against the bare repo, with the
 `schist hub` commands. Admin authority is filesystem access to the bare repo —
-the same trust level required to create the hub with `schist init --hub`. These
+the same trust level required to create the hub with `schist init --hub-path`. These
 commands commit `vault.yaml` directly via git plumbing, so they never go through
 the `pre-receive` hook.
 

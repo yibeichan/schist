@@ -263,7 +263,7 @@ def read_hub_vault(hub_path: Path) -> tuple[str, str]:
     if _git(hub_path, "rev-parse", "--is-bare-repository").stdout.strip() != "true":
         raise HubAdminError(
             f"{hub_path} is not a bare repository. Administer ACLs against the "
-            f"bare hub repo (the one created by `schist init --hub`)."
+            f"bare hub repo (the one created by `schist init --hub-path`)."
         )
     sha = _git(hub_path, "rev-parse", "HEAD").stdout.strip()
     text = _git(hub_path, "show", "HEAD:vault.yaml").stdout
