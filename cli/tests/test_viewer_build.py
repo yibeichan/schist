@@ -1249,6 +1249,8 @@ class TestSchistBuildCommand:
             '<!doctype html><meta http-equiv="Content-Security-Policy" '
             'content="script-src \'inline-script-hashes\'" />', encoding="utf-8")
         page.chmod(0o444)
+        if os.access(page, os.W_OK):
+            pytest.skip("running with permissions that ignore modes")
         monkeypatch.setattr(build, "INDEX_HTML", page)
         db = _persist(vault_db, tmp_path / "schist.db")
         build.write_site(db, tmp_path / "site")

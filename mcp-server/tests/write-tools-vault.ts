@@ -9,6 +9,7 @@ import * as path from "path";
 import * as os from "os";
 import { execFile as execFileCb } from "child_process";
 import { promisify } from "util";
+import { removeDirs } from "./remove-dirs.js";
 
 export const execFile = promisify(execFileCb);
 export const TEST_AGENT = "test-agent";
@@ -16,25 +17,23 @@ export const TEST_AGENT = "test-agent";
 const createdDirs = new Set<string>();
 const savedEnv: Record<string, string | undefined> = {};
 
-/** Set the identity env and stub ingestion (the real ingester runs un-awaited
- * and can write into .schist while the temp vault is being removed). */
+/** Set the identity env for a suite that calls the write tools. */
 export function useWriteToolEnv(): void {
   beforeAll(() => {
-    for (const k of ["SCHIST_AGENT_ID", "SCHIST_ALLOWED_AGENTS", "SCHIST_INGEST_BIN", "SCHIST_IDENTITY", "GL_USER"]) {
+    for (const k of ["SCHIST_AGENT_ID", "SCHIST_ALLOWED_AGENTS", "SCHIST_IDENTITY", "GL_USER"]) {
       savedEnv[k] = process.env[k];
     }
     delete process.env.SCHIST_ALLOWED_AGENTS;
     delete process.env.SCHIST_IDENTITY;
     delete process.env.GL_USER;
     process.env.SCHIST_AGENT_ID = TEST_AGENT;
-    process.env.SCHIST_INGEST_BIN = "true";
   });
   afterAll(async () => {
     for (const [k, v] of Object.entries(savedEnv)) {
       if (v === undefined) delete process.env[k];
       else process.env[k] = v;
     }
-    for (const dir of createdDirs) await fs.rm(dir, { recursive: true, force: true });
+    await removeDirs(createdDirs);
   });
 }
 

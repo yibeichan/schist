@@ -19,6 +19,7 @@ import { create_note, get_note, loadVaultConfig } from "../src/tools.js";
 import { resetSchemaCacheForTesting } from "../src/sqlite-reader.js";
 import * as sqliteReader from "../src/sqlite-reader.js";
 import { localIngestWrapperScript } from "./local-ingest-bin.js";
+import { removeDirs } from "./remove-dirs.js";
 
 const execFile = promisify(execFileCb);
 const TEST_AGENT = "test-agent";
@@ -72,9 +73,7 @@ afterAll(async () => {
   else process.env.SCHIST_AGENT_ID = envSnapshot.SCHIST_AGENT_ID;
   if (envSnapshot.SCHIST_INGEST_BIN === undefined) delete process.env.SCHIST_INGEST_BIN;
   else process.env.SCHIST_INGEST_BIN = envSnapshot.SCHIST_INGEST_BIN;
-  for (const dir of createdDirs) {
-    await fs.rm(dir, { recursive: true, force: true });
-  }
+  await removeDirs(createdDirs);
 });
 
 describe("create_note file_ref frontmatter", () => {

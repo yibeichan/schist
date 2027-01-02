@@ -24,11 +24,11 @@ import {
   add_connection,
   create_concept,
 } from "../src/tools.js";
+import { removeDirs } from "./remove-dirs.js";
 
 const execFile = promisify(execFileCb);
 
 const createdDirs = new Set<string>();
-const originalIngestBin = process.env.SCHIST_INGEST_BIN;
 
 async function makeTempVault(extraYaml = ""): Promise<string> {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), "schist-vw-identity-"));
@@ -58,18 +58,10 @@ async function makeTempVault(extraYaml = ""): Promise<string> {
 
 describe("#63 vault-write identity enforcement", () => {
   afterAll(async () => {
-    for (const dir of createdDirs) {
-      await fs.rm(dir, { recursive: true, force: true });
-    }
-    if (originalIngestBin === undefined) delete process.env.SCHIST_INGEST_BIN;
-    else process.env.SCHIST_INGEST_BIN = originalIngestBin;
+    await removeDirs(createdDirs);
   });
 
   beforeEach(() => {
-    // This suite tests identity and attribution, not ingestion. The real
-    // ingester runs un-awaited and can write into .schist while afterAll
-    // removes the temp vault, intermittently failing cleanup with ENOTEMPTY.
-    process.env.SCHIST_INGEST_BIN = "true";
     delete process.env.SCHIST_AGENT_ID;
     delete process.env.SCHIST_ALLOWED_AGENTS;
   });

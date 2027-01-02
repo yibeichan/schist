@@ -26,6 +26,7 @@ import Database from "better-sqlite3";
 import * as sqliteReader from "../src/sqlite-reader.js";
 import { localIngestWrapperScript } from "./local-ingest-bin.js";
 import { INDEX_SCHEMA_VERSION, resetSchemaCacheForTesting } from "../src/sqlite-reader.js";
+import { removeDirs } from "./remove-dirs.js";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -143,9 +144,7 @@ beforeAll(() => {
 afterAll(async () => {
   if (envSnapshot.SCHIST_INGEST_BIN === undefined) delete process.env.SCHIST_INGEST_BIN;
   else process.env.SCHIST_INGEST_BIN = envSnapshot.SCHIST_INGEST_BIN;
-  for (const dir of createdDirs) {
-    await fs.rm(dir, { recursive: true, force: true });
-  }
+  await removeDirs(createdDirs);
 });
 
 beforeEach(() => {

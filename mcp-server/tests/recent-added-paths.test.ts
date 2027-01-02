@@ -8,6 +8,7 @@ import * as path from "path";
 import * as os from "os";
 import { execFile as execFileCb } from "child_process";
 import { promisify } from "util";
+import { removeDirs } from "./remove-dirs.js";
 
 const execFile = promisify(execFileCb);
 const dirs: string[] = [];
@@ -33,7 +34,7 @@ async function vaultWith(files: string[][]): Promise<{ vault: string; shas: stri
 
 describe("recentAddedPaths (#699)", () => {
   afterAll(async () => {
-    for (const d of dirs) await fs.rm(d, { recursive: true, force: true });
+    await removeDirs(dirs);
   });
 
   test("non-ASCII names come back verbatim, not as quoted octal, and match the scope", async () => {

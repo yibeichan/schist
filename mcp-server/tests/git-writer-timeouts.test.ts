@@ -19,6 +19,7 @@ import * as path from "path";
 import * as os from "os";
 import { execFile as execFileCb } from "child_process";
 import { promisify } from "util";
+import { removeDirs } from "./remove-dirs.js";
 
 const execFile = promisify(execFileCb);
 
@@ -38,9 +39,7 @@ afterAll(async () => {
   else process.env.SCHIST_GIT_OP_TIMEOUT_MS = savedOpTimeout;
   if (savedCommitTimeout === undefined) delete process.env.SCHIST_GIT_COMMIT_TIMEOUT_MS;
   else process.env.SCHIST_GIT_COMMIT_TIMEOUT_MS = savedCommitTimeout;
-  for (const dir of createdDirs) {
-    await fs.rm(dir, { recursive: true, force: true });
-  }
+  await removeDirs(createdDirs);
 });
 
 async function makeTempVault(): Promise<string> {

@@ -186,6 +186,8 @@ def test_unsearchable_inherited_tmpdir_falls_back_to_system_tmp(
     env = os.environ.copy()
     env["TMPDIR"] = str(inaccessible_tmpdir)
     try:
+        if os.access(inaccessible_tmpdir, os.X_OK):
+            pytest.skip("running with permissions that ignore modes")
         result = subprocess.run(
             ["git", "commit", "-m", "test"],
             cwd=vault,
@@ -217,6 +219,8 @@ def test_readonly_inherited_tmpdir_falls_back_to_system_tmp(
     env = os.environ.copy()
     env["TMPDIR"] = str(readonly_tmpdir)
     try:
+        if os.access(readonly_tmpdir, os.W_OK):
+            pytest.skip("running with permissions that ignore modes")
         result = subprocess.run(
             ["git", "commit", "-m", "test"],
             cwd=vault,
@@ -461,6 +465,8 @@ def test_unreadable_hook_raises_distinct_error(tmp_path: Path) -> None:
     hook.chmod(0o000)  # unreadable
 
     try:
+        if os.access(hook, os.R_OK):
+            pytest.skip("running with permissions that ignore modes")
         with pytest.raises(HookReadError):
             _installed_hook_version(hook)
     finally:

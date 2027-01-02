@@ -16,6 +16,7 @@ import {
 } from "../src/tools.js";
 import { formatToolResult, OUTPUT_SCHEMAS } from "../src/output-contract.js";
 import { resetCursorForTesting } from "../src/protocol/index.js";
+import { removeDirs } from "./remove-dirs.js";
 
 // The advertised outputSchema is a contract with clients. For each read and
 // state tool below the real handler runs against a small fixture, its result
@@ -128,7 +129,7 @@ afterEach(() => {
 });
 
 afterAll(async () => {
-  for (const dir of createdDirs) await fs.rm(dir, { recursive: true, force: true });
+  await removeDirs(createdDirs);
 });
 
 describe("handler output validates against OUTPUT_SCHEMAS: memory and agent state (#690)", () => {

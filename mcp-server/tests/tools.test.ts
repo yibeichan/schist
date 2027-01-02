@@ -19,6 +19,7 @@ import { INDEX_SCHEMA_VERSION, memoryDbPath } from "../src/sqlite-reader.js";
 import { frontmatterLength, parseConnections, parseNote, isRoundTrippableTarget } from "../src/markdown-parser.js";
 import { localSchistWrapperScript, spawnHolder } from "./local-schist-bin.js";
 import { localIngestWrapperScript } from "./local-ingest-bin.js";
+import { removeDirs } from "./remove-dirs.js";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -40,9 +41,7 @@ afterAll(() => {
 const createdDirs = new Set<string>();
 
 afterAll(async () => {
-  for (const dir of createdDirs) {
-    await fs.rm(dir, { recursive: true, force: true });
-  }
+  await removeDirs(createdDirs);
 });
 
 async function makeTempVault(extraYaml = ""): Promise<string> {
@@ -5219,19 +5218,9 @@ describe("update_note", () => {
 // ---------------------------------------------------------------------------
 
 describe("delete_note", () => {
-  // create_note fires a background `schist-ingest` (triggerIngestion) that
-  // rebuilds .schist/schist.db. These tests hand-seed the edges table, so we
-  // pin the ingest binary to a no-op — otherwise the async rebuild races the
-  // seeded DB and inboundEdges intermittently reads an empty/half-built index.
-  let savedIngestBin: string | undefined;
-  beforeAll(() => {
-    savedIngestBin = process.env.SCHIST_INGEST_BIN;
-    process.env.SCHIST_INGEST_BIN = "/usr/bin/true";
-  });
-  afterAll(() => {
-    if (savedIngestBin === undefined) delete process.env.SCHIST_INGEST_BIN;
-    else process.env.SCHIST_INGEST_BIN = savedIngestBin;
-  });
+  // These tests hand-seed the edges table. They rely on the no-op ingester set
+  // by tests/setup-ingest-stub.cjs: a real background `schist-ingest` would
+  // rebuild .schist/schist.db over the seeded rows.
 
   it("deletes a note when the index reports no inbound edges", async () => {
     const vault = await makeTempVault();
@@ -6369,24 +6358,17 @@ describe("delete_note", () => {
 describe("delete_note / update_note ACL + sync-dirty enforcement (#119)", () => {
   let savedIdentity: string | undefined;
   let savedGlUser: string | undefined;
-  let savedIngestBin: string | undefined;
   beforeAll(() => {
     savedIdentity = process.env.SCHIST_IDENTITY;
     savedGlUser = process.env.GL_USER;
-    savedIngestBin = process.env.SCHIST_INGEST_BIN;
     delete process.env.SCHIST_IDENTITY;
     delete process.env.GL_USER;
-    // Pin ingest to a no-op so the cascade test's seeded edges aren't wiped by
-    // create_note's background rebuild (see delete_note describe for context).
-    process.env.SCHIST_INGEST_BIN = "/usr/bin/true";
   });
   afterAll(() => {
     if (savedIdentity === undefined) delete process.env.SCHIST_IDENTITY;
     else process.env.SCHIST_IDENTITY = savedIdentity;
     if (savedGlUser === undefined) delete process.env.GL_USER;
     else process.env.GL_USER = savedGlUser;
-    if (savedIngestBin === undefined) delete process.env.SCHIST_INGEST_BIN;
-    else process.env.SCHIST_INGEST_BIN = savedIngestBin;
   });
 
   // Note created in 'papers' while granted, then papers revoked to 'notes'-only.
@@ -7245,16 +7227,6 @@ describe("zero-hit diagnosis bounds its own work (#563)", () => {
 });
 
 describe("tool-level read-modify-writes under the vault lock (#724)", () => {
-  let savedIngestBin: string | undefined;
-  beforeAll(() => {
-    savedIngestBin = process.env.SCHIST_INGEST_BIN;
-    process.env.SCHIST_INGEST_BIN = "/usr/bin/true";
-  });
-  afterAll(() => {
-    if (savedIngestBin === undefined) delete process.env.SCHIST_INGEST_BIN;
-    else process.env.SCHIST_INGEST_BIN = savedIngestBin;
-  });
-
   async function seedSource(vault: string, rel: string, extra = ""): Promise<void> {
     await fs.mkdir(path.join(vault, "notes"), { recursive: true });
     await fs.writeFile(
