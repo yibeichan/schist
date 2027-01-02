@@ -908,7 +908,7 @@ describe("create_note date-prefix title rejection (#118)", () => {
     ) as { id: string; path: string; commitSha: string };
 
     expect(result.path).toBeDefined();
-    expect(result.path).toMatch(/2026-\d{2}-\d{2}-2026-retrospective\.md$/);
+    expect(result.path).toMatch(/\/\d{4}-\d{2}-\d{2}-2026-retrospective\.md$/);
   }, 30000);
 
   test("accepts title with a date that isn't at the start", async () => {
