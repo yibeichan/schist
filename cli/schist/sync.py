@@ -2086,8 +2086,8 @@ def _rebuild_index(vault_path: str, db_path: str) -> None:
     """Re-ingest from markdown. Never fatal to the sync that asked for it.
 
     The ingest is one transaction (see ingest._ingest_into): readers keep the
-    previous index until it commits, a failure leaves that index in place, and
-    `concept_aliases`, which only the index holds, is never copied.
+    previous index until it commits, and a failure leaves that index in place.
+    Ingest replaces a corrupt index, keeping the old file.
     """
     from .sqlite_query import _is_db_locked_error, _run_ingest
 

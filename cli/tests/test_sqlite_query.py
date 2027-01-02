@@ -643,52 +643,6 @@ def test_fts_search_tag_underscore_is_not_a_wildcard() -> None:
     assert [row["id"] for row in rows] == ["notes/a.md"]
 
 
-def test_corrupt_index_takes_its_wal_siblings_with_it(tmp_path: Path) -> None:
-    """#254: a -wal left at the index path is silently replayed into the next
-    DB file created there, so it moves aside with the corrupt index."""
-    from schist.sqlite_query import _set_aside_corrupt_index
-
-    db = tmp_path / "schist.db"
-    for suffix in ("", "-wal", "-shm"):
-        Path(f"{db}{suffix}").write_bytes(b"junk")
-
-    kept = _set_aside_corrupt_index(str(db))
-
-    for suffix in ("", "-wal", "-shm"):
-        assert not Path(f"{db}{suffix}").exists(), suffix
-        assert Path(f"{kept}{suffix}").read_bytes() == b"junk"
-
-
-def test_setting_aside_a_second_corrupt_index_keeps_the_first(tmp_path: Path) -> None:
-    from schist.sqlite_query import _set_aside_corrupt_index
-
-    db = tmp_path / "schist.db"
-    kept = []
-    for content in (b"first", b"second"):
-        db.write_bytes(content)
-        kept.append(Path(_set_aside_corrupt_index(str(db))))
-    assert [p.read_bytes() for p in kept] == [b"first", b"second"]
-
-
-def test_a_failed_set_aside_puts_the_files_back(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    from schist.sqlite_query import _set_aside_corrupt_index
-
-    db = tmp_path / "schist.db"
-    for suffix in ("", "-wal", "-shm"):
-        Path(f"{db}{suffix}").write_bytes(b"junk")
-    real = os.rename
-
-    def flaky(src, dst):
-        if str(src) == str(db):
-            raise OSError("nfs hiccup")
-        real(src, dst)
-
-    monkeypatch.setattr(os, "rename", flaky)
-    with pytest.raises(OSError):
-        _set_aside_corrupt_index(str(db))
-    assert sorted(p.name for p in tmp_path.iterdir()) == ["schist.db", "schist.db-shm", "schist.db-wal"]
-
-
 # ── #306: engine-level authorizer backstop ──────────────────────────────────
 
 

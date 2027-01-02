@@ -179,11 +179,12 @@ def _lock_is_held_elsewhere(db: Path) -> bool:
 
 
 def test_corrupt_index_is_replaced_while_the_lock_is_still_held(tmp_path: Path) -> None:
-    """_run_ingest moves a corrupt index aside and ingests again. A waiter that
+    """_run_ingest replaces a corrupt index by building a second one. A waiter that
     took the lock between the two would lose the files it had started."""
     from unittest.mock import patch
 
-    from schist.sqlite_query import _run_ingest, _set_aside_corrupt_index
+    from schist.ingest import _keep_copy
+    from schist.sqlite_query import _run_ingest
 
     vault, db = _make_vault(tmp_path)
     db.write_bytes(b"this is not a sqlite database " * 50)
@@ -191,9 +192,9 @@ def test_corrupt_index_is_replaced_while_the_lock_is_still_held(tmp_path: Path) 
 
     def spy(path):
         held.append(_lock_is_held_elsewhere(db))
-        return _set_aside_corrupt_index(path)
+        return _keep_copy(path)
 
-    with patch("schist.sqlite_query._set_aside_corrupt_index", spy):
+    with patch("schist.ingest._keep_copy", spy):
         _run_ingest(str(vault), str(db))
     assert held == [True]
     _assert_complete(db, 12)
@@ -278,18 +279,19 @@ def test_unserialized_rebuild_warns_once(tmp_path: Path, capsys, monkeypatch) ->
 def test_rebuild_index_holds_the_lock_for_the_whole_rebuild(tmp_path: Path) -> None:
     from unittest.mock import patch
 
+    from schist import ingest as ingest_mod
     from schist.sync import _rebuild_index
 
     vault, db = _make_vault(tmp_path)
     ingest(str(vault), str(db))
     seen: list[bool] = []
-    real_ingest = ingest
+    real_ingest = ingest_mod._ingest_locked
 
-    def spy_ingest(v, d, serialize=True):
+    def spy_ingest(v, d):
         seen.append(_lock_is_held_elsewhere(db))
-        return real_ingest(v, d, serialize=serialize)
+        real_ingest(v, d)
 
-    with patch("schist.ingest.ingest", spy_ingest):
+    with patch("schist.ingest._ingest_locked", spy_ingest):
         _rebuild_index(str(vault), str(db))
     assert seen == [True]
     _assert_complete(db, 12)
